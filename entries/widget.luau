@@ -66,6 +66,7 @@ local openMenu = nil    -- what the panel shows: a menu label or a reserved one
 local pendingReopenSince = nil
 local REOPEN_GRACE_MS = 800
 local TICK_MS = 250
+local wheelSequence = tonumber(noctalia.state.get("menuScrollSequence")) or 0
 
 -- bar fitting: a bar widget has no width to read, so the strip is
 -- budgeted from the output's logical width and the pills are measured
@@ -106,6 +107,17 @@ local function appName()
     if data.app ~= nil and data.app ~= "" then return data.app end
     if data.title ~= nil and data.title ~= "" then return data.title end
     return nil
+end
+
+local function focusedWindowKey(menu)
+    if type(menu) ~= "table" then return nil end
+    if menu.windowId ~= nil then
+        return "window:" .. tostring(menu.windowId)
+    end
+    local app = tostring(menu.app or "")
+    local title = tostring(menu.title or "")
+    if app == "" and title == "" then return nil end
+    return app .. "\0" .. title
 end
 
 local function showAppName()
@@ -225,6 +237,19 @@ local function onMenuClick(label)
     showMenu(label)
 end
 
+-- Like KDE's appmenu widget, moving across the top-level labels changes the
+-- open menu without closing the popup. This also makes hover navigation work
+-- while the panel is already open.
+local function onMenuHover(label)
+    if noctalia.getConfig("hover_navigation") == false or
+            noctalia.state.get("panelOpen") ~= true or openMenu == label then
+        return
+    end
+    openMenu = label
+    pendingReopenSince = nil
+    noctalia.state.set("openMenu", label)
+end
+
 -- clicking the app name behaves like macOS: it opens the application's
 -- own menu (About, Minimize, Maximize, Resize, Quit), or closes the popup
 -- when that menu is already showing
@@ -241,6 +266,25 @@ function onClick()
     openOrToggle()
 end
 
+-- Let the bar widget's wheel move through the open menu just like its Up/Down
+-- keys. The panel owns selection and reveals each newly selected row.
+function onScroll(axis, steps, _startsGesture)
+    if (axis ~= "vertical" and axis ~= "horizontal") or
+            noctalia.state.get("panelOpen") ~= true then
+        return
+    end
+    local count = math.floor(tonumber(steps) or 0)
+    if count == 0 then return end
+    local publishedSequence =
+            tonumber(noctalia.state.get("menuScrollSequence")) or 0
+    wheelSequence = math.max(wheelSequence, publishedSequence) + 1
+    noctalia.state.set("menuScrollSequence", wheelSequence)
+    noctalia.state.set("menuScroll", {
+        sequence = wheelSequence,
+        steps = count,
+    })
+end
+
 -- ----------------------------------------------------------------- render
 
 local function render()
@@ -248,6 +292,11 @@ local function render()
     local name = appName()
     if data == nil or (name == nil and #visibleMenus() == 0) then
         barWidget.setVisible(false)
+        pendingReopenSince = nil
+        if openMenu ~= APP_MENU then
+            openMenu = APP_MENU
+            noctalia.state.set("openMenu", APP_MENU)
+        end
         return
     end
 
@@ -259,8 +308,7 @@ local function render()
     if showAppName() then
         local tooltip = data.title
         if tooltip == nil or tooltip == "" then tooltip = name end
-        -- macOS style: the app name lights up while its own menu (or the
-        -- About view reached from it) is open
+        -- The app name lights up while its own menu (or the About view) is open.
         local appActive = panelOpen and
                 (openMenu == APP_MENU or openMenu == "__about__")
         table.insert(children, ui.row({
@@ -271,6 +319,9 @@ local function render()
             radius = getRadius(6),
             fill = appActive and litFill("0.16") or nil,
             onClick = function() openOrToggle() end,
+            onHover = function(state)
+                if state == "true" then onMenuHover(APP_MENU) end
+            end,
             tooltip = tooltip,
         }, {
             ui.label({
@@ -293,6 +344,9 @@ local function render()
             radius = getRadius(6),
             fill = active and litFill("0.16") or nil,
             onClick = function() onMenuClick(label) end,
+            onHover = function(state)
+                if state == "true" then onMenuHover(label) end
+            end,
             tooltip = label,
         }, {
             ui.label({ text = label,
@@ -334,11 +388,22 @@ end
 -- ------------------------------------------------------------- wiring
 
 noctalia.state.watch("menu", function(value)
+    local previousWindow = focusedWindowKey(data)
+    local nextWindow = focusedWindowKey(value)
     data = value
-    if data ~= nil then
-        -- a fresh application may not contain the remembered selection;
-        -- follow macOS and land on the application menu instead
+
+    if previousWindow ~= nextWindow then
+        -- A selection belongs to the window that created it. Do not carry it
+        -- into another window, even if both applications have a menu named File.
+        pendingReopenSince = nil
         if openMenu ~= APP_MENU then
+            openMenu = APP_MENU
+            noctalia.state.set("openMenu", APP_MENU)
+        end
+    elseif data ~= nil then
+        -- A refreshed tree for the same window may remove its selected menu.
+        if openMenu ~= APP_MENU and openMenu ~= OVERFLOW_MENU and
+                openMenu ~= "__about__" then
             local known = false
             for _, label in ipairs(visibleMenus()) do
                 if label == openMenu then
@@ -374,6 +439,10 @@ end)
 -- the popup would stay closed, so try exactly once more after a grace period
 function update()
     if pendingReopenSince == nil then return end
+    if data == nil or (appName() == nil and #visibleMenus() == 0) then
+        pendingReopenSince = nil
+        return
+    end
     if noctalia.state.get("panelOpen") == true then
         pendingReopenSince = nil
         return
