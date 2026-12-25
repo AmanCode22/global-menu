@@ -92,8 +92,8 @@ niri msg -j focused-window | python3 -c 'import json,sys; w=json.load(sys.stdin)
 - **State**. Start from one test window. Toggle a checkbox and change radio
   selection in the app. Refocus, then use app name → Load live menu state.
   Reopen the panel and compare both states. Disabled items must reject
-  clicks. Repeat after restarting the application. Hidden items must stay
-  disabled until a live read succeeds.
+  clicks. Repeat after restarting the application. Named lazy commands should show
+  Verify on use. Observed disabled commands must stay disabled.
 - **Nesting**. Use a harmless nested submenu. Open the panel, load state,
   select a child and check the result. Repeat with a pre-existing popup.
   Verify nothing closes a popup that the plugin did not open. Switch to a
@@ -121,3 +121,23 @@ niri msg -j focused-window | python3 -c 'import json,sys; w=json.load(sys.stdin)
   action after restart. Report sample count, median and p95 for each
   version and command, from user input to observed effect. Never count
   an accepted request or an absent dialog as visual success.
+
+
+### WorkBuddy shared-window regression
+
+For a first local developer checkout on Noctalia, use the built-in local
+source. A local copy overrides the managed source. Git will refuse to replace
+an existing nonempty checkout.
+
+```bash
+git clone --single-branch --branch feature/wayland-menu-discovery https://github.com/AmanCode22/global-menu.git "${XDG_DATA_HOME:-$HOME/.local/share}/noctalia/plugins/global-menu"
+```
+
+Restart Noctalia and enable Global Menu and Accessible menus. If an earlier
+draft saved an incomplete menu or failure lock, use Retry / refresh accessible
+menu once. Watch that Edit closes before Help opens and that the last popup
+closes. Restart WorkBuddy. Choose Help → Resource Usage directly without
+Load live menu state. Record the visible result and cancel any dialog.
+A failed owner check or changed route must not trigger a second action.
+For rollback move the local checkout outside the plugins directory and
+restart Noctalia to return to the managed copy.

@@ -126,7 +126,14 @@ def render(nodes, actions, parents=()):
             if not node.get('lazy'):
                 actions[key] = chain
         state = node.get('_state', set())
-        tree.append(dict(label=node.get('label') or 'Load menu state…', key=key,
+        # A closed lazy popup has unknown state. Offer a guarded request
+        # only for known labels, never for a disabled or unresolved route.
+        deferred = bool('_state' not in node and chain[0].get('bar')
+                        and any(p.get('lazy') or p.get('hidden') for p in chain)
+                        and all(p.get('label') and ('_state' not in p or
+                                {ENABLED, VISIBLE} <= p['_state']) for p in chain)
+                        and (children or key in actions))
+        tree.append(dict(deferred=deferred, label=node.get('label') or 'Load menu state…', key=key,
                          enabled=bool((children or key in actions) and node.get('label')
                                       and ENABLED in state and VISIBLE in state),
                          accel=binding(node.get('accel','')), children=children,
@@ -214,12 +221,12 @@ class Session:
         words = self.call(ref, 'GetState')
         return {i for i in range(len(words)*32) if int(words[i//32]) & (1 << (i%32))}
 
-    def walk(self, skip=None):
+    def walk(self):
         pending = deque([(self.root, [])])
         seen = set()
         while pending:
             ref, path = pending.popleft()
-            if (path and path[0] == skip) or ref in seen or ref[0] != self.root[0]:
+            if ref in seen or ref[0] != self.root[0]:
                 continue
             seen.add(ref)
             require(len(seen) <= 800 and len(path) <= 32, 'Menu too large')
@@ -349,24 +356,98 @@ class Session:
         require(self.action(ref, True))
         self.opened = True
 
-    def associated(self, popup, heading, label):
+    def associated(self, popup, heading, label, same_branch):
         # ATSPI_RELATION_POPUP_FOR and CONTROLLED_BY override any label.
         try:
             relations = self.call(popup, 'GetRelationSet')
         except dbus.exceptions.DBusException:
-            relations = []
+            return False
         owners = {(str(s or popup[0]), str(p)) for kind,refs in relations
                   if kind in (4,15) for s,p in refs}
         if owners:
             return owners == {heading}
+        # In the current window an unrelated menu can have the same name.
+        # Without an explicit relation also require an expanded heading.
+        if same_branch and 10 not in self.state(heading):
+            return False
         return bool(label) and self.name(popup) == label
 
     def popup(self, node, route):
         ref = self.at(route)
         if self.role(ref) not in (33,41) or SHOWING not in self.state(ref):
             return None
-        require(self.associated(ref, self.resolve(node), node['label']))
+        require(self.associated(ref, self.resolve(node), node['label'],
+                                route[0] == node['route'][0]))
         return ref
+
+    def sibling_popups(self, route):
+        """Inspect sibling containers along the route, including other popup windows.
+
+        The path to the heading is already known. Never walk other headings,
+        documents, lists, text controls or the contents of unowned menus.
+        """
+        queue = deque()
+        seen = set()
+        ref = self.root
+        for depth, index in enumerate(route):
+            seen.add(ref)
+            children = self.kids(ref)
+            if self.role(ref) not in (33, 34, 41):
+                for i, child in enumerate(children):
+                    if i != index and child[0] == self.root[0]:
+                        queue.append((child, route[:depth]+[i]))
+            require(len(queue) <= 800, 'Menu too large')
+            ref = children[index]
+            require(ref[0] == self.root[0])
+        while queue:
+            item, path = queue.popleft()
+            if item in seen or item == ref:
+                continue
+            seen.add(item)
+            require(len(seen) <= 800 and len(path) <= 32, 'Menu too large')
+            role = self.role(item)
+            if role in (33,41):
+                if SHOWING in self.state(item):
+                    yield item, path
+            elif role in (20,23,28,30,39,46,49,69,85,99):
+                for i, child in enumerate(self.kids(item)):
+                    if child[0] == self.root[0]:
+                        queue.append((child, path+[i]))
+                require(len(queue) <= 800, 'Menu too large')
+
+    def close_level(self, node, depth):
+        """Release only a menu opened here. Do not advance on uncertain cleanup."""
+        self.opened = False
+        self.key('Escape')
+
+        def closed():
+            try:
+                if 'popup' in node:
+                    ref = self.at(node['popup'])
+                    return self.role(ref) not in (33,41) or SHOWING not in self.state(ref)
+                heading = self.resolve(node)
+                return 10 not in self.state(heading) and not any(
+                    SHOWING in self.state(child) for child in self.kids(heading)
+                    if child[0] == self.root[0] and self.role(child) in ROLES)
+            except IndexError:
+                return True
+
+        poll(closed)
+        self.opened = depth > 0
+
+    def ensure_bar(self, node):
+        """Escape may also hide the menubar. Only reveal when absent."""
+        require(self.app == NOTION and node.get('bar'))
+        def visible():
+            ref = self.at(node['bar'])
+            return self.role(ref) == 34 and SHOWING in self.state(ref)
+        try:
+            if visible():
+                return
+        except IndexError:
+            pass
+        self.reveal()
+        poll(visible)
 
     def expand(self, node, depth=0):
         require(depth < 8, 'Menu too large')
@@ -376,12 +457,9 @@ class Session:
             ref = self.resolve(node)
             if self.kids(ref):
                 return ref, node['route']
-            # Detached Chromium menu windows are siblings of the main
-            # frame. Search those branches only, never the document tree.
-            candidates = []
-            for r, path, role in self.walk(skip=node['route'][0]):
-                if role in (33,41) and SHOWING in self.state(r) and self.associated(r, ref, node['label']):
-                    candidates.append((r,path))
+            candidates = [(r,path) for r,path in self.sibling_popups(node['route'])
+                          if self.associated(r, ref, node['label'],
+                                             path[0] == node['route'][0])]
             require(len(candidates) <= 1, 'Ambiguous window')
             return candidates[0] if candidates else None
 
@@ -394,12 +472,12 @@ class Session:
         # A history/window popup may contain only excluded dynamic rows.
         # Omit it without discarding other validated headings.
         self.expand_nested(node, depth+1)
+        self.close_level(node, depth)
 
     def expand_nested(self, node, depth):
         for child in node['children']:
             if child.get('lazy') and ENABLED in child['_state'] and SHOWING in child['_state']:
                 self.expand(child, depth)
-                self.key('Escape')
             elif child.get('children'):
                 self.expand_nested(child, depth+1)
 
@@ -429,6 +507,8 @@ class Session:
                           (self.work and command(node['label']) in ('Edit','Window','Help')))
                 if not (proven or node.get('lazy')) or ENABLED not in node['_state']:
                     continue
+                if hidden:
+                    self.ensure_bar(node)
                 self.expand(node)
             else:
                 self.expand_nested(node, 1)
@@ -455,22 +535,21 @@ class Session:
                         poll(lambda: self.kids(ref))
                 for child in node['children']:
                     visit(child)
-                if node.get('lazy') and not node.get('bar'):
-                    self.key('Escape')
+                if node.get('lazy'):
+                    self.close_level(node, 0 if node.get('bar') else 1)
             except (IndexError, Refused) as exc:
                 if reveal or str(exc) == 'Cancelled':
                     raise
                 node['_state'] = set()
 
-        if reveal and menus[0].get('hidden'):
-            self.reveal()
-            poll(lambda: self.at(menus[0]['bar']))
         for node in menus:
             if not node.get('bar'):
                 # Pre-upgrade records did not bind routes to a menu bar.
                 raise Refused('Refresh required')
-            if node.get('hidden') and not reveal:
-                continue
+            if node.get('hidden'):
+                if not reveal:
+                    continue
+                self.ensure_bar(node)
             require(node['route'][:-1] == node['bar'] and self.role(self.at(node['bar'])) == 34)
             visit(node)
         return menus
@@ -479,13 +558,13 @@ class Session:
         head, leaf = chain[0], chain[-1]
         require(len(chain) >= 2)
         if head.get('hidden'):
-            self.reveal()
-            poll(lambda: self.at(head['bar']))
+            self.ensure_bar(head)
         if 'bar' in head:
             require(head['route'][:-1] == head['bar'] and self.role(self.at(head['bar'])) == 34)
         for level,parent in enumerate(chain[:-1]):
             ref = self.resolve(parent)
-            require(ENABLED in self.state(ref))
+            live = self.state(ref)
+            require(ENABLED in live and ('bar' not in head or VISIBLE in live))
             lazy = parent.get('lazy') or ('bar' not in head and (self.work or self.app == NOTION))
             if not lazy:
                 child = chain[level + 1]

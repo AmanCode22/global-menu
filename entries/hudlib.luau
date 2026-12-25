@@ -34,7 +34,7 @@ end
 -- or children
 function M.usable(node)
     return type(node) == "table" and node.separator ~= true and
-            node.enabled ~= false
+            (node.enabled ~= false or node.deferred == true)
 end
 
 function M.hasChildren(node)

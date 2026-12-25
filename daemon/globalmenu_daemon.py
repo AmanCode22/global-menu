@@ -186,7 +186,7 @@ class CommandServer(BaseHTTPRequestHandler):
 
 
 def enabled_key(tree, key):
-    return any(n.get('enabled') and (n.get('key') == key or
+    return any((n.get('enabled') or n.get('deferred')) and (n.get('key') == key or
                enabled_key(n.get('children', []), key)) for n in tree)
 
 
@@ -609,7 +609,7 @@ class GlobalMenuDaemon(object):
         require(tree)
         self.last_tree, self.shortcut_actions = tree, actions
         self.source_name = 'atspi'
-        if any('_state' not in chain[-1] for chain in actions.values()):
+        if any(any(not n.get('label') for n in chain) for chain in actions.values()):
             self.status = 'Load live menu state'
 
     def _read_states(self, reveal):
@@ -617,7 +617,7 @@ class GlobalMenuDaemon(object):
             return
         record = Cache(self.data_dir, self.app_id).read()
         require(record and record['status'] == 'Ready')
-        self.access_busy = True
+        self.access_busy = True if reveal else 'passive'
         self.pending = self.worker.submit(self._access, self.generation, self.target,
                                           None, dict(refresh=record['menus'], reveal=reveal))
 
@@ -708,6 +708,12 @@ class GlobalMenuDaemon(object):
     # ------------------------------------------------------------- activate
 
     def activate(self, key):
+        # A passive state read cannot dispatch input. Supersede it rather
+        # than lose a click while its callback is waiting in the main loop.
+        if self.source_name == 'atspi' and self.access_busy == 'passive' and enabled_key(self.last_tree, key):
+            self.generation += 1
+            self.pending.cancel()
+            self.access_busy = False
         token, revision = self.generation, self.out.tree_seq
         def restored(remaining):
             if token != self.generation or revision != self.out.tree_seq:

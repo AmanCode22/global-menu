@@ -341,7 +341,7 @@ local function activate(item, index)
         render()
         return
     end
-    if item.enabled == false then return end
+    if item.enabled == false and not item.deferred then return end
     if item.view ~= nil then
         -- move to a synthetic surface (the About view)
         noctalia.state.set("openMenu", item.view)
@@ -373,11 +373,11 @@ local function renderRow(item, index, items)
                               orientation = "horizontal" })
     end
 
-    local enabled = item.enabled ~= false
+    local enabled = item.enabled ~= false or item.deferred == true
     local selected = index == selIndex
     local hovered = index == hoverIndex
     -- formatted by the daemon (accelLabel), shared with the HUD
-    local accel = item.accelLabel
+    local accel = item.deferred and "Verify on use" or item.accelLabel
     if accel == "" then accel = nil end
     local navigable = hasRealChildren(item)
 
@@ -717,7 +717,7 @@ function onKey(chord, pressed)
         activate(items[selIndex], selIndex)
     elseif chord == "Right" then
         local item = items[selIndex]
-        if item ~= nil and hasRealChildren(item) and item.enabled ~= false then
+        if item ~= nil and hasRealChildren(item) and (item.enabled ~= false or item.deferred) then
             activate(item, selIndex)
         end
     elseif chord == "Left" then

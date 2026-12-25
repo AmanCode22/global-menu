@@ -125,6 +125,11 @@ class Wire(unittest.TestCase):
         self.b.add('private',35,'Private title')
         self.b.objects['bar']['children'].append('history')
         self.b.objects['history']['on_open'] = lambda: self.b.objects['history'].update(children=['private'])
+        def dismiss(key):
+            self.assertEqual(key, 'Escape')
+            self.b.objects['history']['children'] = []
+            return True
+        self.s.keyer.send.side_effect = dismiss
         learned = self.s.learn()
         self.assertEqual(len(learned),1)
         self.assertNotIn('Private',json.dumps(a.persistent(learned)))
@@ -168,11 +173,18 @@ class Wire(unittest.TestCase):
         b.objects['nested']['on_open'] = lambda: b.objects['root'].update(
             children=['frame','popupWindow','secondWindow'])
 
+        def dismiss(key):
+            self.assertEqual(key, 'Escape')
+            b.objects['root']['children'].pop()
+            return True
+        self.s.keyer.send.side_effect = dismiss
+
     def test_detached_nested(self):
         self.detached()
         menus = self.s.learn()
         self.assertEqual(self.b.events,['heading','nested'])
-        self.b.objects['root']['children'] = ['frame']
+        self.assertEqual(self.b.objects['root']['children'], ['frame'])
+        self.assertEqual(self.s.keyer.send.call_count, 2)
         self.b.objects['print']['name'] = 'Print…'
         actions = {}
         a.render(a.persistent(menus),actions)
@@ -188,6 +200,158 @@ class Wire(unittest.TestCase):
         a.render(menus,actions)
         self.assertRaises(Refused,self.s.activate,next(iter(actions.values())))
         self.assertNotIn('print',self.b.events)
+
+    def workbuddy(self):
+        """Historical indices, synthetic containers, relations and transient IDs."""
+        b = self.b
+        self.s.work, self.s.app = True, 'WorkBuddy AI'
+        b.add('unused',43,'Private document')
+        parent = 'frame'
+        for i,index in enumerate([0,0,0,0,0,0,1,0]):
+            child = 'panel%d' % i
+            b.objects[parent]['children'] = ['unused'] * index + [child]
+            b.add(child,39,'')
+            parent = child
+        b.add('strip',39,'',['bar'])
+        b.objects['bar']['children'] = ['edit','unused','help']
+        b.add('edit',35,'Edit(E)',action='')
+        b.add('help',35,'Help(H)',action='')
+        b.add('doc',95,'',['unrelated'])
+        b.add('unrelated',41,'Help(H)',['private'])
+        b.add('private',35,'Private conversation')
+        b.add('resource',35,'Resource Usage',action='')
+        b.add('undo',35,'Undo(U) Ctrl+Z',action='')
+        b.add('sep',50,'')
+        b.add('diagnostics',35,'Diagnostics',action='')
+        b.add('editPopup',41,'',['undo'])
+        b.add('helpPopup',41,'',['diagnostics','sep','resource'])
+        base = ['strip','unused','unused','unused']
+        b.objects[parent]['children'] = base
+
+        def show(key):
+            self.assertEqual(b.objects[parent]['children'],base)
+            b.objects[parent]['children'] = base + [key+'Popup','doc']
+        for key in ('edit','help'):
+            b.objects[key+'Popup']['parent'] = key
+            b.objects[key]['on_open'] = lambda k=key: show(k)
+
+        def close(key):
+            self.assertEqual(key,'Escape')
+            b.events.append('Escape')
+            b.objects[parent]['children'] = base
+            return True
+        self.s.keyer.send.side_effect = close
+        return parent
+
+    def test_shared_window_routes_and_cleanup(self):
+        self.workbuddy()
+        menus = self.s.learn()
+        self.assertEqual(self.b.events,['edit','Escape','help','Escape'])
+        self.assertFalse(self.s.opened)
+        head = menus[1]
+        self.assertEqual(head['route'],[0,0,0,0,0,0,0,1,0,0,0,2])
+        leaf = head['children'][2]
+        self.assertEqual(leaf['route'],[0,0,0,0,0,0,0,1,0,4,2])
+        self.assertEqual(leaf['label'],'Resource Usage')
+        self.assertNotIn('Private',str(menus))
+
+    def test_workbuddy_warm_dispatch(self):
+        self.workbuddy()
+        saved = a.persistent(self.s.learn())
+        self.s.walk = Mock(side_effect=AssertionError('cached replay scanned'))
+        self.b.owner = ':1.99'
+        self.s.root = self.b.ref('root')
+        self.b.events.clear()
+        self.s.refresh(saved)
+        self.assertEqual(self.b.events,[])
+        d = gmd.GlobalMenuDaemon('/unused','')
+        d.config['accessibleMenus'] = True
+        d.target = (1,self.s.app,20,'start')
+        d.worker = Mock()
+        d._show_accessible(saved)
+        item = d.last_tree[1]['children'][2]
+        self.assertTrue(item['deferred'])
+        self.assertFalse(item['enabled'])
+        d._dispatch(item['key'])
+        chain = d.worker.submit.call_args.args[-1]
+        self.s.activate(chain)
+        self.assertEqual(self.b.events,['help','resource'])
+
+    def test_cached_disabled_resource_refused(self):
+        self.workbuddy()
+        menus = a.persistent(self.s.learn())
+        self.b.objects['resource']['state'] = {25,30}
+        self.s.refresh(menus)
+        actions = {}
+        tree = a.render(menus,actions)
+        key = tree[1]['children'][2]['key']
+        self.assertRaises(Refused,self.s.activate,actions[key])
+        self.assertNotIn('resource',self.b.events)
+
+    def test_manual_refresh_cleans_each_heading(self):
+        self.workbuddy()
+        menus = a.persistent(self.s.learn())
+        self.b.events.clear()
+        self.b.objects['resource']['state'] = {25,30}
+        self.s.refresh(menus,reveal=True)
+        self.assertEqual(self.b.events,['edit','Escape','help','Escape'])
+        item = a.render(menus,{})[1]['children'][2]
+        self.assertFalse(item['enabled'] or item['deferred'])
+
+    def test_same_label_without_relationship(self):
+        self.workbuddy()
+        popup = self.b.objects['editPopup']
+        popup.pop('parent')
+        popup['name'] = 'Edit(E)'
+        self.assertRaises(Refused,self.s.learn)
+        self.assertEqual(self.b.events,['edit'])
+
+    def test_click_supersedes_passive_read(self):
+        self.workbuddy()
+        saved = a.persistent(self.s.learn())
+        d = gmd.GlobalMenuDaemon('/unused','')
+        d.config['accessibleMenus'] = True
+        d.target = (1,self.s.app,20,'start')
+        d.worker = Mock()
+        d._show_accessible(saved)
+        d.access_busy = 'passive'
+        d.pending = old = Mock()
+        d.window = Mock(activated=True)
+        d._guard = Mock()
+        key = d.last_tree[1]['children'][2]['key']
+        with patch.object(gmd.GLib,'timeout_add',lambda delay,fn,*args:fn(*args)):
+            d.activate(key)
+        old.cancel.assert_called_once()
+        d.worker.submit.assert_called_once()
+        self.assertTrue(d.access_busy)
+        d._access_done(0,None,'Ready',saved)
+        self.assertTrue(d.access_busy)
+
+    def test_ambiguous_siblings(self):
+        parent = self.workbuddy()
+        b = self.b
+        b.add('twin',41,'',['private'])
+        b.objects['twin']['parent'] = 'edit'
+        show = b.objects['edit']['on_open']
+        def both():
+            show()
+            b.objects[parent]['children'].append('twin')
+        b.objects['edit']['on_open'] = both
+        self.assertRaisesRegex(Refused,'Ambiguous window',self.s.learn)
+
+    def test_wrong_sibling_relation(self):
+        self.workbuddy()
+        self.b.objects['editPopup'].update(parent='help',name='Edit(E)')
+        with self.assertRaises(Refused):
+            self.s.learn()
+        self.assertEqual(self.b.events,['edit'])
+
+    def test_cleanup_timeout_blocks_next_heading(self):
+        self.workbuddy()
+        self.s.keyer.send.side_effect = lambda key: True
+        with self.assertRaises(Refused):
+            self.s.learn()
+        self.assertEqual(self.b.events,['edit'])
 
     def test_accesskit(self):
         self.b.add('bar',63,'Toolbar',['control'])

@@ -224,11 +224,13 @@ next enable. Keep the directory if failure locks must survive.
 
 ### Cache and live state
 
-Cached commands start disabled. The daemon reads exposed roles, labels and
-state on focus and after dispatch. For closed or hidden popups choose the
-app name → **Load live menu state**. This closes the panel and may reveal
-the original menus. Reopen the menu when complete. Loading checks existing
-routes. Retry replaces the record and runs discovery again. Check and radio
+The daemon reads exposed roles, labels and state on focus and after
+dispatch. Named commands in a closed cached popup show **Verify on use**.
+Click directly to open and validate that route. Unknown state is distinct
+from an observed disabled command, which stays disabled. For fingerprint-only
+labels or to inspect current toggles before acting, choose the app name →
+**Load live menu state**. This closes the panel and may reveal original
+menus. Reopen the menu when complete. Loading checks existing routes. Retry replaces the record and runs discovery again. Check and radio
 indicators show the last observed state. Dispatch requires another live
 check. There is no continuous accessibility event subscription.
 
