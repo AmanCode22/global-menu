@@ -222,21 +222,39 @@ disable the plugin and remove only the accessible subdirectory of its
 Noctalia plugin data directory. This opts all apps back into discovery on
 next enable. Keep the directory if failure locks must survive.
 
-Records use a digest of the app ID, schema 1, status, a limited vocabulary
-of English command labels, role, child indices, shortcut hints and navigation
-counts. Writes replace private files atomically (0700 directory, 0600 files,
-256 KiB limit). No titles, live paths, bus connections, process IDs or
-enabled/checked snapshots belong there. Unknown commands, translated labels,
-some detached popups and dynamic menus may be absent. Cached controls are
-provisional. The daemon checks state before dispatch. A checkmark in a
-native menu can update live. A learned menu cannot promise live state.
-A request accepted by the bus or wtype is never proof of a visible effect.
+### Cache and live state
+
+Cached commands start disabled. The daemon reads exposed roles, labels and
+state on focus and after dispatch. For closed or hidden popups choose the
+app name → **Load live menu state**. This closes the panel and may reveal
+the original menus. Reopen the menu when complete. Loading checks existing
+routes. Retry replaces the record and runs discovery again. Check and radio
+indicators show the last observed state. Dispatch requires another live
+check. There is no continuous accessibility event subscription.
+
+Only descendants of a menu bar or a validated popup are candidates.
+English standard labels may be saved verbatim. Other commands, including
+translated labels, use salted fingerprints and must match the live label
+before display. A fingerprint supports comparison and does not make
+predictable text secret. Known dynamic groups and path-like labels are
+filtered. Avoid using discovery in apps that mix private data with ordinary
+commands under arbitrary headings. Dynamic menus, ambiguous popups and
+unsupported labels may be omitted.
+
+Schema 1 records include an app ID digest, status, roles, indices, shortcut
+hints and navigation counts. Files are replaced atomically (0700 directory,
+0600 files, 256 KiB limit). Live addresses, PIDs and checked or enabled
+state stay in memory. Earlier draft caches without menu bar evidence need
+a manual refresh. A successful request never proves a visible effect.
 
 For an optional WordCraft mapping in the existing user mapping directory,
 use a JSON file such as wordcraft.json with both shortcut and accessible
 menus enabled. The selector requires an exact application identifier and a
-unique live button or toggle with a named action. Only Zoom In and Zoom Out
-are allowed. Test on an empty document. No mapping ships enabled for it.
+unique live button or toggle with a named action. Set role 43 (button) or 62
+(toggle), an exact name and optionally action (click, press or activate,
+default click). Optional parent specifies the exact immediate parent role
+and name, for example `"parent":{"role":63,"name":"Toolbar"}`. Select only
+commands you intend to invoke. There is no fallback after a dispatch. Test on an empty document. No mapping ships enabled for it.
 
 ```json
 {"identifiers":["ai.storyteller.wordcraft"],"menus":[{"label":"View","items":[
@@ -256,12 +274,21 @@ The shell communicates by stream and authenticated loopback requests.
 Stale revisions are dropped. Keyboard input has a residual focus race between
 checking compositor state and wtype dispatch. Avoid switching during actions.
 
-Accessibility requires niri, a unique window and exact PID or matching
-Flatpak instance metadata. Proxies without readable matching metadata and
-XWayland satellite PIDs cannot prove identity. Native commands also refuse
-ambiguous same-app windows. Other compositors retain wlr tracking.
-Only Notion and WorkBuddy have experimental lazy heading actions. Generic
-learning requires a structured, already exposed menu bar. Notion navigation
-checks selection before Enter and only two tested zoom shortcuts are used.
-No generic unnamed leaf activation, arbitrary button harvesting, bulk
-Cache.GetItems dependency or automatic retries after uncertain dispatch.
+Accessibility requires niri, a unique focused process window and an
+exact PID or a verified Flatpak proxy. For a proxy, the daemon checks
+the app's Flatpak ID and instance, the proxy's listening socket FD and
+the bind-mounted socket inode through both process roots. Inaccessible
+procfs data, ambiguous owners and XWayland satellite PIDs fail closed.
+Native menus can distinguish same-ID windows in separate processes.
+For a shared PID, GTK app actions remain available. A GTK window action
+requires a verified active action group. Ambiguous D-BusMenu exports
+are refused. Other compositors retain wlr tracking.
+
+Generic discovery needs an exposed menubar. Menu roles and popup states
+support lazy opening. Only Notion gets automatic Alt reveal. Unnamed
+actions stay restricted to known applications. Notion navigation checks
+the selected command before Enter. Only its two tested zoom shortcuts
+are used for direct keyboard dispatch. No bulk Cache.GetItems dependency
+or automatic retry after uncertain dispatch.
+
+See the [implementation and evidence matrix](COMPATIBILITY.md).

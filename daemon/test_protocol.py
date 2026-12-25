@@ -113,6 +113,35 @@ class Wire(unittest.TestCase):
         self.b.objects['print']['name'] = 'Other action'
         self.assertRaises(Refused,self.s.activate,[saved[0],saved[0]['children'][0]])
 
+    def test_workbuddy_standalone_about(self):
+        self.s.work = True
+        self.b.add('about',33,'About(A)',action='')
+        self.b.objects['bar']['children'].append('about')
+        self.assertEqual(len(self.s.learn()),1)
+        self.assertEqual(self.b.events,[])
+
+    def test_only_dynamic_popup(self):
+        self.b.add('history',33,'History')
+        self.b.add('private',35,'Private title')
+        self.b.objects['bar']['children'].append('history')
+        self.b.objects['history']['on_open'] = lambda: self.b.objects['history'].update(children=['private'])
+        learned = self.s.learn()
+        self.assertEqual(len(learned),1)
+        self.assertNotIn('Private',json.dumps(a.persistent(learned)))
+        self.assertEqual(self.b.events,['history'])
+
+    def test_open_menu_is_untouched(self):
+        self.b.objects['heading']['state'].add(10)
+        self.assertRaises(Refused,self.s.learn)
+        self.assertFalse(self.s.opened)
+        self.assertEqual(self.b.events,[])
+
+    def test_hidden_target(self):
+        self.b.objects['print']['state'] = {8,25}
+        head = self.s.learn()[0]
+        self.assertRaises(Refused,self.s.activate,[head,head['children'][0]])
+        self.assertEqual(self.b.events,[])
+
     def test_live_state(self):
         self.b.add('radio',45,'Fit Width',state=ACTIVE|{4})
         self.b.add('check',8,'Show Grid',state={25,30})

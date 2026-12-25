@@ -569,7 +569,7 @@ class GtkProbe(object):
 
     def _introspect(self, bus_name, path):
         try:
-            obj = self.session.get_object(bus_name, path)
+            obj = self.session.get_object(bus_name, path, introspect=False)
             iface = dbus.Interface(obj, INTROSPECT_IFACE)
             return str(iface.Introspect(timeout=.5))
         except (dbus.exceptions.DBusException, ValueError):

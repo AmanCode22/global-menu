@@ -62,3 +62,62 @@ timings and visual result separately. Never post raw menu trees or titles.
    run `gsettings set org.appmenu.gtk-module.wayland always-show-inner-menu true`
    and restart the app. Roll back by disabling discovery or reinstalling the
    previous plugin version and restarting Noctalia.
+
+## PR 13 follow-up checks
+
+Use the feature branch build throughout. Verify the plugin directory in
+Noctalia before replacing any installed version. Back up the old plugin and
+custom mappings. Disable the plugin while changing files, then re-enable and
+check the app-name tooltip. From a clean checkout run the same offline suites
+as CI.
+
+```bash
+git switch feature/wayland-menu-discovery
+cd daemon
+python3 -m compileall -q .
+python3 test_daemon.py
+python3 -m unittest discover -v -p 'test_*.py'
+```
+
+For focus diagnostics, run the following, then focus the test window within
+three seconds. This avoids printing document titles.
+
+```bash
+sleep 3
+niri msg -j focused-window | python3 -c 'import json,sys; w=json.load(sys.stdin); print({k:w[k] for k in ("id","pid","app_id")})'
+```
+
+- **WorkBuddy**. Check Edit for Undo Ctrl+Z, Redo Ctrl+Y and Copy Ctrl+C.
+  Check a non-destructive Help command and record whether it opened.
+- **State**. Start from one test window. Toggle a checkbox and change radio
+  selection in the app. Refocus, then use app name → Load live menu state.
+  Reopen the panel and compare both states. Disabled items must reject
+  clicks. Repeat after restarting the application. Hidden items must stay
+  disabled until a live read succeeds.
+- **Nesting**. Use a harmless nested submenu. Open the panel, load state,
+  select a child and check the result. Repeat with a pre-existing popup.
+  Verify nothing closes a popup that the plugin did not open. Switch to a
+  blank editor during setup and again during navigation. Confirm no Down,
+  Enter or Escape reaches the editor. Inspect the interrupted app's status
+  after restarting Noctalia. Only Retry should start another discovery.
+- **Window identity**. Compare niri IDs and PIDs with two independent
+  processes sharing the same application ID. Activate a safe command from
+  each. Then open two windows in one process. Check GTK app actions and
+  any win.is-active export. Refuse ambiguous window actions.
+- **Flatpak**. With LocalSend or Notion focused, identify the actual app
+  PID as above. Inspect `flatpak ps --columns=instance,application,pid`
+  and `ps -C xdg-dbus-proxy -o pid,ppid,comm`. From daemon/ run the
+  check below with numeric process IDs in APP_PID and PROXY_PID. Compare
+  a matching and unrelated live proxy. This only probes socket ownership.
+  No elevation or sandbox overrides are required. A restricted /proc may
+  prevent verification.
+
+  ```bash
+  python3 -c 'import sys; from compatibility import proxy_socket; print(proxy_socket(*map(int,sys.argv[1:])))' "$APP_PID" "$PROXY_PID"
+  ```
+
+- **Timing**. Use a local screen recording or monotonic timestamps for
+  repeated trials. Separate first discovery, cached activation and first
+  action after restart. Report sample count, median and p95 for each
+  version and command, from user input to observed effect. Never count
+  an accepted request or an absent dialog as visual success.

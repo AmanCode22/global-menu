@@ -114,6 +114,8 @@ def render(nodes, actions, parents=()):
             continue
         valid(node)
         chain = parents + (node,)
+        if not parents and node.get('bar'):
+            require(node['route'][:-1] == node['bar'])
         if parents:
             parent = parents[-1]
             require(node['route'][:-1] == parent.get('popup', parent['route']))
@@ -389,7 +391,8 @@ class Session:
         node['lazy'] = True
         node['children'] = self.rows(parent, route, depth+1,
                                      command(node['label']) in ('History','Window','Bookmarks'))
-        require(any(not c.get('separator') for c in node['children']), 'No menubar')
+        # A history/window popup may contain only excluded dynamic rows.
+        # Omit it without discarding other validated headings.
         self.expand_nested(node, depth+1)
 
     def expand_nested(self, node, depth):
@@ -419,6 +422,8 @@ class Session:
             if 10 in node['_state']:
                 raise Refused('Cancelled')
             if not node['children']:
+                if self.work and command(node['label']) == 'About':
+                    continue
                 proven = ((self.app == NOTION and command(node['label']) in
                            ('File','Edit','View','History','Window','Help')) or
                           (self.work and command(node['label']) in ('Edit','Window','Help')))
@@ -497,9 +502,9 @@ class Session:
         state = self.state(ref)
         require({ENABLED, SHOWING, VISIBLE} <= state)
         accel = {'Zoom Out':'<Ctrl>minus','Actual Size':'<Ctrl>0'}.get(command(leaf['label']))
-        if self.app == NOTION and accel and command(head['label']) == 'View':
-            self.key('Escape')
+        if self.app == NOTION and accel and command(head['label']) == 'View' and self.opened:
             self.opened = False
+            self.key('Escape')
             self.key(accel)
             return
         if self.app != NOTION and self.action(ref):

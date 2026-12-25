@@ -450,7 +450,9 @@ class GtkBus(object):
     def __init__(self):
         self.paths = []
 
-    def get_object(self, service, path):
+    def get_object(self, service, path, introspect=True):
+        if service != "org.freedesktop.DBus":
+            assert not introspect, "GTK probe must not trigger automatic introspection"
         if '-' in path:
             raise ValueError('Invalid object path %r' % path)
         self.paths.append(path)
