@@ -84,83 +84,131 @@ class Registrar(object):
         self._pid_cache = {}         # sender -> pid
         self._no_menubar = {}        # sender -> time its probe failed
         self._discovered = {}        # app id -> (time, (sender, path))
-        self._objects = []
+        self._service = self._watch = None
+        self._owner = None
+        self._retry = self._timer = 0
+        self._active = self._pending = False
+        self._epoch = 0
 
-        self._observe_name_owner()
-        self._try_own()
-        if not self.owned:
-            self._adopt_external()
+    def snapshot(self):
+        """Detach all probe data on the owning thread, including cache keys."""
+        return dict(registrations=[(w, r.sender, r.menu_path)
+                                   for w, r in self.registrations.items()],
+                    caches=self.caches())
 
-    # ------------------------------------------------------------- owning
+    def caches(self):
+        return [self._pid_cache.copy(), self._no_menubar.copy(),
+                list(self._discovered.items())]
 
-    def _observe_name_owner(self):
-        bus = self.session
-        bus.add_signal_receiver(self._name_owner_changed, 'NameOwnerChanged',
-                                'org.freedesktop.DBus',
-                                'org.freedesktop.DBus',
-                                '/org/freedesktop/DBus')
+    def restore_caches(self, caches):
+        self._pid_cache, self._no_menubar, hits = caches
+        self._discovered = {tuple(k) if isinstance(k, list) else k: v
+                            for k, v in hits}
 
-    def _name_owner_changed(self, name, old, new):
-        if name == REGISTRAR_NAME:
-            self._log('registrar owner changed: %s -> %s' % (old, new))
-            self._retry_ownership()
+    def start(self):
+        if self._active:
+            return
+        self._active = True
+        self._watch = self.session.add_signal_receiver(
+            self._changed, 'NameOwnerChanged', 'org.freedesktop.DBus',
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', arg0=REGISTRAR_NAME)
+        self._reconcile()
 
-    def _retry_ownership(self):
-        # losing or gaining the name outside our control - re-evaluate once
-        if not self.owned and not self.external:
-            GLib.timeout_add(1000, self._try_own_once)
+    def _changed(self, *_):
+        # Signals can arrive after a newer transition. Ask the bus for truth.
+        if self._active and not self._retry:
+            self._retry = GLib.idle_add(self._reconcile)
 
-    def _try_own_once(self):
+    def _detach(self):
+        self._epoch += 1
+        self._pending = self.external = self.owned = False
+        self._owner = None
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        if self._service is not None:
+            self._service.remove_from_connection()
+            self._service = None
+        if self.registrations:
+            self._rebuild({})
+
+    def stop(self):
+        if not self._active:
+            return
+        self._active = False
+        if self._retry:
+            GLib.source_remove(self._retry)
+            self._retry = 0
+        if self._watch is not None:
+            self._watch.remove()
+            self._watch = None
+        owned = self.owned
+        self._detach()
+        if owned:
+            self.session.release_name(REGISTRAR_NAME)
+
+    def _reconcile(self):
+        self._retry = 0
+        if not self._active:
+            return False
         try:
-            self._try_own()
-            if not self.owned:
-                self._adopt_external()
-        except dbus.exceptions.DBusException as exc:
-            self._log('registrar ownership retry failed: %s' % exc)
+            # DO_NOT_QUEUE. An already-owned name is normal on a delayed signal.
+            result = self.session.request_name(REGISTRAR_NAME, 4)
+            if result in (1, 4):  # PRIMARY_OWNER, ALREADY_OWNER
+                if self._service is None:
+                    self._detach()
+                    try:
+                        self._service = _RegistrarService(self.session, self)
+                    except Exception:
+                        self.session.release_name(REGISTRAR_NAME)
+                        raise
+                    self.owned = True
+                    self._log('local registrar')
+            else:
+                owner = str(self.session.get_name_owner(REGISTRAR_NAME))
+                if self._owner != owner:
+                    self._detach()
+                    self._owner = owner
+                    self.external = True
+                    self._log('external registrar')
+                    self._timer = GLib.timeout_add(_POLL_EXTERNAL_MS, self._poll_external)
+                    self._poll_external()
+        except dbus.exceptions.DBusException:
+            # Lost the race between RequestName and GetNameOwner.
+            self._retry = GLib.timeout_add(250, self._reconcile)
         return False
 
-    def _try_own(self):
-        try:
-            bus_name = dbus.service.BusName(REGISTRAR_NAME, self.session,
-                                            do_not_queue=True)
-        except dbus.exceptions.DBusException as exc:
-            # another registrar (often appmenu-gtk-module or a daemon that
-            # survived a plugin restart) owns the name: adopt it instead of
-            # letting setup abort. _poll_external takes over if it dies.
-            self.owned = False
-            self._log('could not own %s: %s' % (REGISTRAR_NAME, exc))
-            return False
-        service = _RegistrarService(bus_name, self)
-        self._objects.append(service)
-        self.owned = True
-        self._log('owning %s' % REGISTRAR_NAME)
-        return True
-
-    def _adopt_external(self):
-        self.external = True
-        self._log('another registrar owns %s; adopting it' % REGISTRAR_NAME)
-        GLib.timeout_add(_POLL_EXTERNAL_MS, self._poll_external)
-        self._poll_external()
-
     def _poll_external(self):
-        if not self.external:
-            return False
-        try:
-            obj = self.session.get_object(REGISTRAR_NAME, REGISTRAR_PATH)
-            menus = obj.GetMenus(timeout=2)
-            fresh = {}
-            for window_id, (sender, path) in menus.items():
-                fresh[int(window_id)] = (str(sender), str(path))
+        if not self.external or self._pending:
+            return self.external
+        epoch = self._epoch
+        self._pending = True
+
+        def failed(_error):
+            if epoch == self._epoch:
+                self._pending = False
+                self._changed()
+
+        def received(menus):
+            if epoch != self._epoch:
+                return
+            self._pending = False
+            try:
+                rows = ((w, *pair) for w, pair in menus.items()) if isinstance(
+                    menus, dict) else menus
+                fresh = {int(w): (str(s), str(p)) for w, s, p in rows}
+            except (TypeError, ValueError):
+                return
             if fresh != {w: (r.sender, r.menu_path)
                          for w, r in self.registrations.items()}:
                 self._rebuild(fresh)
-        except dbus.exceptions.DBusException:
-            # external registrar went away - try to take over
-            self.external = False
-            self.registrations = {}
-            GLib.timeout_add(1000, self._try_own_once)
-            self.on_change()
-            return False
+
+        try:
+            obj = self.session.get_object(self._owner, REGISTRAR_PATH, introspect=False)
+            obj.GetMenus(dbus_interface=REGISTRAR_NAME, timeout=1,
+                         reply_handler=received, error_handler=failed)
+        except dbus.exceptions.DBusException as exc:
+            failed(exc)
         return True
 
     # -------------------------------------------------- registrar service
@@ -196,7 +244,8 @@ class Registrar(object):
     def _rebuild(self, mapping):
         self.registrations = {w: Registration(w, s, p)
                               for w, (s, p) in mapping.items()}
-        self.on_change()
+        if self._active:
+            self.on_change()
 
     # -------------------------------------------------------- identities
 

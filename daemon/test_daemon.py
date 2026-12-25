@@ -181,24 +181,19 @@ class FakeSession(object):
     def add_signal_receiver(self, *args, **kwargs):
         pass
 
+    def request_name(self, name, flags):
+        return 3
+
+    def get_name_owner(self, name):
+        return ':1.42'
+
     def get_object(self, *args, **kwargs):
-        return types.SimpleNamespace(GetMenus=lambda timeout=2: {})
+        return types.SimpleNamespace(GetMenus=lambda **kw: kw['reply_handler']([]))
 
 
-class NameTaken(Exception):
-    pass
-
-
-def _busy(*args, **kwargs):
-    raise NameTaken('name already owned')
-
-
-original = resolver.dbus.service.BusName
-resolver.dbus.service.BusName = _busy
-try:
-    registrar = resolver.Registrar(FakeSession())
-finally:
-    resolver.dbus.service.BusName = original
+registrar = resolver.Registrar(FakeSession())
+assert not registrar.external
+registrar.start()
 assert registrar.owned is False and registrar.external is True, \
     'must adopt an external registrar instead of aborting setup'
 print('registrar adoption OK')

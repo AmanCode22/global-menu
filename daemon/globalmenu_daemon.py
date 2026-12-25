@@ -53,11 +53,12 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import copy
+import fcntl
+from pathlib import Path
+import supervisor
 from concurrent.futures import ThreadPoolExecutor
 import accessible
 from compatibility import REASONS as accessible_reasons, Cache, Refused, require, focus, comm, unique_process_window, matches
-from native_probe import inspect_owner, DBUSMENU
 from fallback import FallbackMenu                 # noqa: E402
 from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
@@ -199,7 +200,11 @@ class GlobalMenuDaemon(object):
         self.data_dir = data_dir
         self.shortcuts_dir = shortcuts_dir
         self.verbose = verbose
-        self.debug = False
+        self.debug_flag = Path(data_dir) / 'debug.enabled'
+        self.debug = self.debug_flag.is_file()
+        self._stopping = self._ready = False
+        self._initial_id = self._watch_id = self._resolve_id = 0
+        self._death_watch = None
         self.revisions = {}
         self.target = self.window = None
 
@@ -267,9 +272,11 @@ class GlobalMenuDaemon(object):
         return name
 
     def setup(self):
-        DBusGMainLoop(set_as_default=True)
+        from dbus.mainloop.glib import threads_init
+        threads_init()
+        self.trace('startup')
         try:
-            self.session = dbus.SessionBus()
+            self.session = dbus.SessionBus(private=True, mainloop=DBusGMainLoop())
         except dbus.exceptions.DBusException as exc:
             self.out.line({'type': 'fatal', 'error':
                            'no session bus: %s' % exc})
@@ -279,7 +286,7 @@ class GlobalMenuDaemon(object):
         # Wait for the current shell configuration before touching AT-SPI.
         self.config['accessibleMenus'] = False
 
-        self.registrar = Registrar(self.session, on_change=self.resolve,
+        self.registrar = Registrar(self.session, on_change=self._schedule_resolve,
                                    log=self.log)
         self.gtk_probe = GtkProbe(self.session, log=self.log)
 
@@ -302,18 +309,32 @@ class GlobalMenuDaemon(object):
         self._watch_bus_deaths()
 
         if self.wayland is not None:
-            GLib.io_add_watch(self.wayland.get_watch_fd(), GLib.IO_IN,
+            self._watch_id = GLib.io_add_watch(self.wayland.get_watch_fd(), GLib.IO_IN,
                               self._on_wayland_watch)
 
         self._heartbeat_id = GLib.timeout_add(HEARTBEAT_MS, self._heartbeat)
+        self.registrar.start()
+        self._ready = True
+        self.trace('ready', registrar=self.registrar.owned)
         self._emit_hello()
         # publish the focused window's state (maximized/minimized/...)
         self._emit_window_state()
         # first resolve once things settle
-        GLib.timeout_add(600, self._initial_resolve)
+        self._initial_id = GLib.timeout_add(600, self._initial_resolve)
         return True
 
+    def _schedule_resolve(self):
+        if self._ready and not self._resolve_id:
+            self._resolve_id = GLib.idle_add(self._deferred_resolve)
+
+    def _deferred_resolve(self):
+        self._resolve_id = 0
+        if self._ready:
+            self.resolve()
+        return False
+
     def _initial_resolve(self):
+        self._initial_id = 0
         if not self.generation:
             self.resolve()
         return False
@@ -346,13 +367,13 @@ class GlobalMenuDaemon(object):
         thread.start()
 
     def _watch_bus_deaths(self):
-        self.session.add_signal_receiver(
+        self._death_watch = self.session.add_signal_receiver(
                 self._bus_name_vanished, 'NameOwnerChanged',
                 'org.freedesktop.DBus', 'org.freedesktop.DBus',
                 '/org/freedesktop/DBus')
 
     def _bus_name_vanished(self, name, old, new):
-        if name and not new and self.registrar:
+        if self._ready and name and not new and self.registrar:
             self.registrar.registrations_died(str(name))
             if self.reader and name in (getattr(self.reader, 'sender', None),
                                         getattr(self.reader, 'bus_name', None)):
@@ -364,7 +385,8 @@ class GlobalMenuDaemon(object):
         return True
 
     def _on_focus_changed(self, app_id, title):
-        self.resolve()
+        if self._ready:
+            self.resolve()
 
     def _on_windows_changed(self):
         GLib.idle_add(self._emit_window_state)
@@ -414,6 +436,8 @@ class GlobalMenuDaemon(object):
         GLib.idle_add(self._run_command, request)
 
     def _run_command(self, request):
+        if not self._ready:
+            return False
         try:
             self.handle_command(request)
         except Exception as exc:      # never die from a bad command
@@ -424,6 +448,13 @@ class GlobalMenuDaemon(object):
         cmd = request.get('cmd')
         if cmd == 'debug':
             self.debug = request.get('enabled') is True
+            try:
+                if self.debug:
+                    self.debug_flag.touch(mode=0o600)
+                else:
+                    self.debug_flag.unlink(missing_ok=True)
+            except OSError as exc:
+                self.out.line(dict(type='diagnostic', error='debug_flag', errno=exc.errno))
             self.trace('debug_started', socket=bool(os.getenv('NIRI_SOCKET')),
                        niri_cli=bool(shutil.which('niri')),
                        wtype=self.keyer.available(), accessible=self.config['accessibleMenus'])
@@ -507,10 +538,10 @@ class GlobalMenuDaemon(object):
         self.resolve_fallthrough(pending=True)
         if self.app_id or not self.wayland:
             self.pending = self.worker.submit(self._probe, token, self.app_id,
-                               dict(self.registrar.registrations))
+                               self.registrar.snapshot(), bool(self.wayland))
         return False
 
-    def _probe(self, token, app, registrations):
+    def _probe(self, token, app, snapshot, tracked):
         if token != self.generation:
             return
         target = match = gtk = None
@@ -533,47 +564,11 @@ class GlobalMenuDaemon(object):
             pid = target[2] if target else None
             if pid and comm(pid).startswith('xwayland-satell'):
                 pid = None
-            bus = dbus.SessionBus(private=True)
-            try:
-                probe = copy.copy(self.registrar)
-                probe.session = bus
-                probe.cancelled = lambda: token != self.generation
-                probe.registrations = registrations
-                for attr in ('_pid_cache','_discovered','_no_menubar'):
-                    setattr(probe, attr, getattr(probe, attr).copy())
-                if pid:
-                    hits = [r for r in registrations.values()
-                            if probe._sender_pid(r.sender) == pid]
-                    if len(hits) == 1:
-                        match = hits[0].sender, hits[0].menu_path
-                else:
-                    match = probe.match(app, '', bool(self.wayland))
-                if match:
-                    owner = str(bus.get_name_owner(match[0]))
-                    paths = inspect_owner(bus, owner, time.monotonic()+2, match[1])
-                    match = (owner, match[1]) if (match[1], DBUSMENU) in paths else None
-                if probe.cancelled():
-                    return
-                if not match and app:
-                    match = probe.discover_unregistered(app, pid)
-                    if probe.cancelled():
-                        return
-                    if not match and len(probe.module) == 1:
-                        owner, path = probe.module[0]
-                        gtk = dict(bus_name=owner, app_path='/org/appmenu/gtk',
-                                   win_path='/org/appmenu/gtk/window',
-                                   menubar_path=path, appmenu_path=None)
-                    if not match and not gtk:
-                        gtk = GtkProbe(bus).discover(app)
-                        if gtk:
-                            owner = str(bus.get_name_owner(gtk['bus_name']))
-                            if pid and probe._sender_pid(owner) != pid:
-                                gtk = None
-                            else:
-                                gtk['bus_name'] = owner
-                GLib.idle_add(self._cache_probe, token, probe)
-            finally:
-                bus.close()
+            result = supervisor.run(dict(native=dict(app=app, pid=pid, tracked=tracked,
+                                                     snapshot=snapshot)),
+                                    lambda: token == self.generation)
+            match, gtk = result['match'], result['gtk']
+            GLib.idle_add(self._cache_probe, token, result['caches'])
         except Exception as exc:
             self.trace('probe_failed', error=type(exc).__name__)
             match = gtk = None
@@ -584,10 +579,9 @@ class GlobalMenuDaemon(object):
             self.target = target
         return False
 
-    def _cache_probe(self, token, probe):
+    def _cache_probe(self, token, caches):
         if token == self.generation:
-            for attr in ('_pid_cache','_discovered','_no_menubar'):
-                setattr(self.registrar, attr, getattr(probe, attr))
+            self.registrar.restore_caches(caches)
         return False
 
     def _finish_probe(self, token, target, match, gtk):
@@ -698,23 +692,13 @@ class GlobalMenuDaemon(object):
                 time.sleep(.04)
             guard()
             require(target and unique_process_window(target), 'Ambiguous window')
-            session = accessible.Session(target, guard, self.keyer,
-                                         cancelled=lambda: token != self.generation)
-            try:
-                if cache:
-                    menus = session.learn()
-                    accessible.render(menus, {})
-                    guard()
-                elif isinstance(entry, dict) and 'refresh' in entry:
-                    menus = session.refresh(entry['refresh'], entry['reveal'])
-                    guard()
-                elif isinstance(entry, dict):
-                    session.control(entry['accesskit'])
-                else:
-                    session.activate(entry)
-                status = 'Ready'
-            finally:
-                session.cleanup()
+            request = dict(access=dict(target=target, learn=bool(cache), entry=entry))
+            menus = supervisor.run(request, lambda: token == self.generation, guard)['menus']
+            if cache:
+                accessible.render(menus, {})
+            if menus is not None:
+                guard()
+            status = 'Ready'
         except Refused as exc:
             self.trace('access_rejected', reason=str(exc))
             status = str(exc) if str(exc) in accessible_reasons else 'Cancelled'
@@ -788,8 +772,9 @@ class GlobalMenuDaemon(object):
                     stream.seek(0)
                     stream.truncate()
                 stream.write(json.dumps(record) + '\n')
-        except OSError:
-            pass
+        except OSError as exc:
+            self.debug = False
+            self.out.line(dict(type='diagnostic', error='debug_write', errno=exc.errno))
 
     def _bindings(self):
         """Compare command identity across display-only changes."""
@@ -971,8 +956,18 @@ class GlobalMenuDaemon(object):
             self.shutdown()
 
     def shutdown(self):
+        if self._stopping:
+            return
+        self._stopping = True
+        self._ready = False
+        self.trace('shutdown')
         self.generation += 1
-        self.worker.shutdown(wait=False, cancel_futures=True)
+        self.worker.shutdown(wait=True, cancel_futures=True)
+        for source in (self._heartbeat_id, self._initial_id, self._watch_id, self._resolve_id):
+            if source:
+                GLib.source_remove(source)
+        if self._death_watch:
+            self._death_watch.remove()
         if self.reader is not None:
             try:
                 self.reader.stop()
@@ -984,10 +979,10 @@ class GlobalMenuDaemon(object):
             self._http.shutdown()
             self._http.server_close()
             self._http = None
-        try:
-            os.unlink(os.path.join(self.data_dir, 'daemon.pid'))
-        except OSError:
-            pass
+        if self.registrar:
+            self.registrar.stop()
+        if self.session:
+            self.session.close()
 
 
 def main():
@@ -1001,19 +996,31 @@ def main():
     parser.add_argument('--verbose', action='store_true')
     args = parser.parse_args()
 
-    daemon = GlobalMenuDaemon(args.data, args.shortcuts, args.verbose)
-    if not daemon.setup():
-        return 1
-
-    # pid file so the plugin can stop us on exit
-    try:
-        os.makedirs(args.data, exist_ok=True)
-        with open(os.path.join(args.data, 'daemon.pid'), 'w') as handle:
-            handle.write(str(os.getpid()))
-    except OSError:
-        pass
-
-    daemon.run()
+    data = Path(args.data)
+    data.mkdir(parents=True, exist_ok=True)
+    with (data / 'daemon.lock').open('a') as lock:
+        # Noctalia sends TERM asynchronously and allows three seconds to exit.
+        for attempt in range(41):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 40:
+                    print('global-menu already running', file=sys.stderr)
+                    return 1
+                time.sleep(.1)
+        pid = data / 'daemon.pid'
+        daemon = GlobalMenuDaemon(args.data, args.shortcuts, args.verbose)
+        pid.write_text(str(os.getpid()))
+        try:
+            if not daemon.setup():
+                return 1
+            daemon.run()
+        finally:
+            try:
+                daemon.shutdown()
+            finally:
+                pid.unlink(missing_ok=True)
     return 0
 
 

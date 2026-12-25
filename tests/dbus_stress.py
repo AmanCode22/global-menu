@@ -1,0 +1,167 @@
+"""Run only under a fresh dbus-run-session. No desktop or input injection."""
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop, threads_init
+from gi.repository import GLib
+
+root = Path(__file__).resolve().parents[1] / 'daemon'
+sys.path.insert(0, str(root))
+from resolver import Registrar, REGISTRAR_NAME, REGISTRAR_PATH
+
+threads_init()
+loop = DBusGMainLoop()
+context = GLib.MainContext.default()
+
+
+def bus():
+    return dbus.SessionBus(private=True, mainloop=loop)
+
+
+def until(condition, seconds=5):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, condition
+        context.iteration(False)
+        time.sleep(.002)
+
+
+class External(dbus.service.Object):
+    pending = None
+    hold = False
+
+    @dbus.service.method(REGISTRAR_NAME, out_signature='a(uso)',
+                         async_callbacks=('reply', 'fail'))
+    def GetMenus(self, reply, fail):
+        self.pending = reply
+        if not self.hold:
+            reply([(42, self.connection.get_unique_name(), '/MenuBar/test')])
+
+
+class Menu(dbus.service.Object):
+    calls = 0
+
+    @dbus.service.method('com.canonical.dbusmenu', in_signature='iias',
+                         out_signature='u(ia{sv}av)')
+    def GetLayout(self, parent, depth, fields):
+        self.calls += 1
+        leaf = dbus.Struct((1, {'label': 'File'}, dbus.Array([], signature='v')),
+                           signature='ia{sv}av', variant_level=1)
+        return 1, (0, {}, [leaf])
+
+
+def ownership():
+    local = bus()
+    registrar = Registrar(local)
+    for i in range(24):
+        remote = bus()
+        external = External(remote, REGISTRAR_PATH)
+        assert remote.request_name(REGISTRAR_NAME, 4) == 1
+        external.hold = bool(i % 2)
+        registrar.start()
+        registrar.start()
+        assert registrar.external
+        until(lambda: external.pending is not None)
+        if not external.hold:
+            until(lambda: 42 in registrar.registrations)
+        remote.release_name(REGISTRAR_NAME)
+        until(lambda: registrar.owned)
+        if external.hold:
+            external.pending([(99, remote.get_unique_name(), '/stale')])
+        replies = []
+        obj = remote.get_object(REGISTRAR_NAME, REGISTRAR_PATH, introspect=False)
+        obj.RegisterWindow(dbus.UInt32(7), dbus.ObjectPath('/bar'),
+                           dbus_interface=REGISTRAR_NAME, reply_handler=lambda: replies.append(True),
+                           error_handler=lambda e: replies.append(False))
+        until(lambda: replies)
+        assert replies == [True] and set(registrar.registrations) == {7}
+        external.remove_from_connection()
+        remote.close()
+        registrar.stop()
+        registrar.stop()
+        assert not registrar.registrations
+    local.close()
+    print('24 ownership cycles including delayed replies passed')
+
+
+def post(hello, **data):
+    conn = http.client.HTTPConnection('127.0.0.1', hello['port'], timeout=2)
+    try:
+        conn.request('POST', '/cmd', json.dumps(data),
+                     {'Content-Type': 'application/json', 'X-GlobalMenu-Token': hello['token']})
+        assert json.loads(conn.getresponse().read())['ok']
+    finally:
+        conn.close()
+
+
+def lifecycle(data):
+    remote = bus()
+    external = External(remote, REGISTRAR_PATH)
+    menu = Menu(remote, '/MenuBar/test')
+    assert remote.request_name(REGISTRAR_NAME, 4) == 1
+    cmd = [sys.executable, '-X', 'faulthandler', '-u', str(root / 'globalmenu_daemon.py'),
+           '--data', str(data), '--shortcuts', str(root / 'shortcuts/apps')]
+    log = data / 'menu-debug.jsonl'
+    for i in range(4):
+        count = menu.calls
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0) as child:
+            try:
+                assert select.select([child.stdout], [], [], 6)[0]
+                hello = json.loads(child.stdout.readline())
+                assert hello['type'] == 'hello' and not hello['features']['registrar']
+                if not i:
+                    post(hello, cmd='debug', enabled=True)
+                    until(lambda: log.exists() and 'debug_started' in log.read_text())
+                else:
+                    assert log.read_text().count('"startup"') == i
+                until(lambda: menu.calls > count)
+                for _ in range(5):
+                    count = menu.calls
+                    for _ in range(6):
+                        post(hello, cmd='config', accessibleMenus=False)
+                    until(lambda: menu.calls > count)
+                if not i:
+                    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as other:
+                        until(lambda: other.poll() is not None, 7)
+                        assert other.returncode == 1 and not other.stdout.read()
+                    assert (data / 'daemon.pid').read_text() == str(child.pid)
+                    pings = []
+                    def heartbeat():
+                        if select.select([child.stdout], [], [], 0)[0]:
+                            if json.loads(child.stdout.readline())['type'] == 'ping':
+                                pings.append(time.monotonic())
+                        return len(pings) >= 6
+                    until(heartbeat, 30)
+                post(hello, cmd='config')
+                time.sleep(.02)
+            finally:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
+            assert child.returncode == 0 and not (data / 'daemon.pid').exists()
+    assert 'debug_started' in log.read_text()
+    menu.remove_from_connection()
+    external.remove_from_connection()
+    remote.close()
+    print('4 daemon lifetimes, real GetLayout calls', menu.calls, 'and 6 heartbeats passed')
+
+
+if __name__ == '__main__':
+    assert os.getenv('GLOBAL_MENU_TEST_BUS') == '1', 'Use the isolated test command'
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, WAYLAND_DISPLAY='unavailable')
+        os.environ.pop('NIRI_SOCKET', None)
+        ownership()
+        lifecycle(Path(tmp))
