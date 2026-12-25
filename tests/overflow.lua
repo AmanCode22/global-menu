@@ -1,0 +1,80 @@
+-- Load the real widget, panel and HUD in isolated environments.
+local state, watchers, config, bar, popup, request = {port=123,token="test"}, {}, {}, nil,nil,nil
+local vertical, width, height = false, 1000, 252
+local function set(k,v)
+    state[k]=v
+    for _,f in ipairs(watchers[k] or {}) do f(v) end
+end
+local function watch(k,f)
+    watchers[k]=watchers[k] or {}
+    table.insert(watchers[k], f)
+end
+local function noop() end
+local ui=setmetatable({}, {__index=function(_,kind)
+    return function(t,c) t.kind=kind; t.children=c or {}; return t end
+end})
+local panelEnv
+local api={
+    state={get=function(k) return state[k] end,set=set,watch=watch},
+    getConfig=function(k) return config[k] end,getSetting=noop,nowMs=function() return 123 end,
+    outputs=function() return {{name="other",width=30},{name="here",width=width,height=height,scale=2}} end,
+    setUpdateInterval=noop, json={encode=function(x)return x end},
+    togglePanel=function() panelEnv.onOpen() end,
+    http=function(req) request=req.body end
+}
+local function entry(name)
+    local env=setmetatable({noctalia=api,ui=ui,
+        panel={render=function(x)popup=x end,close=function()
+            assert(request, "panel closed before submitting command")
+            panelEnv.onClose()
+        end},
+        barWidget={isVertical=function()return vertical end,outputName=function()return "here" end,
+            setVisible=noop, render=function(x) bar=x end}}, {__index=_G})
+    local fn=assert(loadfile("entries/"..name..".luau","t",env))
+    return env,fn()
+end
+local w=entry("widget")
+panelEnv=entry("panel")
+local function menu(id)
+    local t={}
+    for i,label in ipairs({"File","Edit","View","Tools","Window","Help"}) do
+        t[i]={label=label,key=label,enabled=true,children={{label="Sub",children={{label="Cmd",key="key"..i,enabled=true}}}}}
+    end
+    set("menu",{app="app",appName="Test",source="shortcut",tree=t,id=id})
+end
+local function arrow()
+    for _,v in ipairs(bar.children) do if v.key=="menu-more" then return v end end
+end
+local function rows()return popup.children[#popup.children].children end
+menu(1)
+assert(not arrow(), "outputs already use logical pixels")
+width=400
+w.update()
+assert(arrow() and state.overflow.total==4, "reserve arrow space")
+config.max_menus=1
+w.onConfigChanged()
+assert(state.overflow.total==5)
+arrow().onClick()
+assert(#rows()==5)
+menu(2)
+assert(state.openMenu=="__overflow__" and #rows()==5)
+rows()[5].onClick()
+rows()[1].onClick()
+rows()[1].onClick()
+assert(request.id==2 and request.key=="key6" and request.cmd=="activate")
+config.max_menus=0
+config.bar_max_width=40
+w.onConfigChanged()
+assert(arrow() and state.overflow.total==6)
+config.bar_max_width=0
+vertical=true
+w.update()
+assert(arrow() and state.overflow.total==3)
+height=800
+w.update()
+assert(not arrow() and state.overflow.total==0)
+local _,hud=entry("hudlib")
+local result=hud.leafRow(state.menu,{label="Example",key="Menu:sub",path=""},true)
+hud.activate(result.id)
+assert(request.id==2 and request.key=="Menu:sub")
+print("Widget, overflow, panel and HUD callbacks passed")

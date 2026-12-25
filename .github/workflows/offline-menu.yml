@@ -21,3 +21,16 @@ jobs:
           python -m compileall -q .
           python test_daemon.py
           python -m unittest discover -v -p 'test_*.py'
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run widget, panel and HUD callback harness
+        run: |
+          if ! command -v lua5.4 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y lua5.4
+          fi
+          lua5.4 tests/overflow.lua

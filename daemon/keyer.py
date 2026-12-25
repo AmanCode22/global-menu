@@ -107,7 +107,7 @@ class Keyer(object):
             timer.daemon = True
             timer.start()
         else:
-            self._activate_action(bus_name, object_path, action, target,
+            return self._activate_action(bus_name, object_path, action, target,
                                   fallback_accel)
 
     def _activate_action(self, bus_name, object_path, action, target,
@@ -117,8 +117,7 @@ class Keyer(object):
         except ImportError:
             self._log('gio unavailable; typing accelerator instead of '
                       'activating %r' % action)
-            self._fallback_type(fallback_accel)
-            return
+            return self._fallback_type(fallback_accel)
         parameters = [] if target is None else [GLib.Variant('i', int(target))]
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -127,7 +126,7 @@ class Keyer(object):
                           GLib.Variant('(sava{sv})',
                                        (action, parameters, {})),
                           None, Gio.DBusCallFlags.NONE, 2000, None)
-            return
+            return True
         except Exception as exc:
             self._log('action %r failed on %s: %s'
                       % (action, bus_name, exc))
@@ -135,7 +134,7 @@ class Keyer(object):
 
     def _fallback_type(self, accel):
         if accel:
-            self.send(accel)
+            return self.send(accel)
 
     def down(self, count, guard):
         """One subprocess per short batch. Recheck focus inside the lock."""

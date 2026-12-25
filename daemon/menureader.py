@@ -173,14 +173,14 @@ class DbusMenuReader(BaseReader):
             except Exception:
                 pass
             try:
-                self.interface.Event(item_id, 'opened', 'not used',
+                self.interface.Event(item_id, 'opened', dbus.Int32(0, variant_level=1),
                                      dbus.UInt32(time.time()), timeout=CLIENT_TIMEOUT)
                 item = self.interface.GetLayout(
                         item_id, -1, dbus.Array(signature='s'),
                         timeout=CLIENT_TIMEOUT)[1]
                 # qt apps stay in menu open state and stop taking keys
                 # unless the menu is closed again
-                self.interface.Event(item_id, 'closed', 'not used',
+                self.interface.Event(item_id, 'closed', dbus.Int32(0, variant_level=1),
                                      dbus.UInt32(time.time()), timeout=CLIENT_TIMEOUT)
             except dbus.exceptions.DBusException:
                 pass
@@ -225,7 +225,9 @@ class DbusMenuReader(BaseReader):
 
     def _activate_action(self, selection, action):
         try:
-            self.interface.Event(action, 'clicked', 0, 0, timeout=CLIENT_TIMEOUT)
+            self.interface.Event(dbus.Int32(action), 'clicked',
+                                 dbus.Int32(0, variant_level=1), dbus.UInt32(0),
+                                 timeout=CLIENT_TIMEOUT)
             return True
         except dbus.exceptions.DBusException:
             return False

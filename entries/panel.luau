@@ -106,7 +106,6 @@ end
 
 local function postCommand(body)
     body.id = data and data.id
-    panel.close()
     local port = getPort()
     if port == nil then return end
     noctalia.http({
@@ -118,6 +117,7 @@ local function postCommand(body)
         },
         body = noctalia.json.encode(body),
     }, function() end)
+    panel.close()
 end
 
 local function features()
@@ -262,12 +262,14 @@ local function buildAppMenu()
 end
 
 local function buildOverflowMenu()
-    local list = noctalia.state.get("overflow")
+    local snapshot = noctalia.state.get("overflow")
     local items = {}
-    if type(list) == "table" then
-        for _, label in ipairs(list) do
-            if type(label) == "string" and label ~= "" then
-                items[#items + 1] = { label = label, openMenuLabel = label }
+    if data and snapshot and snapshot.id == data.id then
+        local index = 0
+        for _, node in ipairs(data.tree or {}) do
+            if not node.separator and node.label and node.label ~= "" then
+                index = index + 1
+                if index > snapshot.count then table.insert(items, node) end
             end
         end
     end
@@ -672,7 +674,7 @@ function render()
     end
 
     local rows = {}
-    local maxItems = 400
+    local maxItems = mode == MODE_OVERFLOW and #items or 400
     for index, item in ipairs(items) do
         if index > maxItems then break end
         rows[#rows + 1] = renderRow(item, index, items)
@@ -741,7 +743,13 @@ end
 
 -- assigns the forward-declared local above so early helpers see it
 function syncFromState()
+    local previous = data
     data = noctalia.state.get("menu")
+    if previous and data and (previous.app ~= data.app or previous.source ~= data.source) then
+        nav = nil
+        depthLabels = {}
+        selIndex = 1
+    end
     local selection = noctalia.state.get("openMenu")
     local nextMode = modeForLabel(selection)
     if nextMode ~= mode then
@@ -824,6 +832,18 @@ end)
 noctalia.state.watch("window", function(_value)
     -- window state drives the app menu's checkmarks and enabled rows
     if mode == MODE_APP or mode == MODE_ABOUT then
+        syncFromState()
+        render()
+    end
+end)
+
+noctalia.state.watch("overflow", function(value)
+    if data and mode == MODE_OVERFLOW and value and value.id == data.id then
+        if specialRoot and #specialRoot ~= value.total then
+            nav = {}
+            depthLabels = {}
+            selIndex = 1
+        end
         syncFromState()
         render()
     end

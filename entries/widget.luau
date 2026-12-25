@@ -88,15 +88,6 @@ local function visibleMenus()
             table.insert(labels, node.label)
         end
     end
-    -- 0 (the default) shows every top-level menu; the width budget below
-    -- decides what fits, so labels are only dropped when a cap is set on
-    -- purpose
-    local maxMenus = tonumber(noctalia.getConfig("max_menus")) or 0
-    if maxMenus > 0 then
-        while #labels > maxMenus do
-            table.remove(labels)
-        end
-    end
     return labels
 end
 
@@ -106,6 +97,12 @@ local function appName()
     if data.app ~= nil and data.app ~= "" then return data.app end
     if data.title ~= nil and data.title ~= "" then return data.title end
     return nil
+end
+
+local function pillName()
+    local name = appName() or ""
+    if data and data.status == "Setting up" then return "Setting up global menu for " .. name .. "…" end
+    return name
 end
 
 local function showAppName()
@@ -142,7 +139,7 @@ end
 -- the width the menu strip may occupy: an explicit bar_max_width wins;
 -- otherwise half of this bar's output width in logical px
 local function barBudget()
-    if barWidget.isVertical() then return nil end
+    local vertical = barWidget.isVertical()
     local cfg = tonumber(noctalia.getConfig("bar_max_width")) or 0
     if cfg > 0 then return cfg end
 
@@ -155,7 +152,7 @@ local function barBudget()
         for _, output in ipairs(outputs) do
             if type(output) == "table" and output.width ~= nil and
                     (outName == nil or output.name == outName) then
-                logical = tonumber(output.width) or 0
+                logical = tonumber(vertical and output.height or output.width) or 0
                 break
             end
         end
@@ -165,30 +162,36 @@ local function barBudget()
 end
 
 -- split the menus into labels that fit and labels that overflow
+local lastGeometry = nil
+local function geometry()
+    return table.concat({ tostring(barBudget()), tostring(barWidget.isVertical()),
+        tostring(noctalia.getConfig("max_menus")), tostring(showAppName()) }, "|")
+end
+
 local function layoutLabels()
     local menus = visibleMenus()
     local budget = barBudget()
-    if budget == nil then return menus, {} end
-
+    local vertical = barWidget.isVertical()
+    local cap = tonumber(noctalia.getConfig("max_menus")) or 0
+    local arrow = vertical and 14 or 14 + 2 * PILL_PAD_H
+    local limit = math.max(1, budget - arrow - PILL_GAP - 2 * PILL_PAD_H)
     local used = 0
-    if showAppName() and appName() ~= nil then
-        used = pillWidth(appName(), true) + PILL_GAP
+    if showAppName() then
+        used = vertical and 20 or math.min(pillWidth(pillName(), true), limit + 2 * PILL_PAD_H)
     end
-
-    local visible = {}
-    local overflow = {}
+    local visible, overflow = {}, {}
     for index, label in ipairs(menus) do
-        local w = pillWidth(label, false) + PILL_GAP
-        if #visible > 0 and used + w > budget then
-            for tail = index, #menus do
-                table.insert(overflow, menus[tail])
-            end
-            break
+        local extent = vertical and 20 or pillWidth(label, false)
+        local nextSize = used + (used > 0 and PILL_GAP or 0) + extent
+        local reserve = index < #menus and (arrow + PILL_GAP) or 0
+        if #overflow > 0 or (cap > 0 and index > cap) or nextSize + reserve > budget then
+            table.insert(overflow, label)
+        else
+            used = nextSize
+            table.insert(visible, label)
         end
-        used = used + w
-        table.insert(visible, label)
     end
-    return visible, overflow
+    return visible, overflow, limit, budget, used
 end
 
 -- point the popup at a menu and make sure it is open. When it is already
@@ -251,7 +254,12 @@ local function render()
 
     local container = barWidget.isVertical() and ui.column or ui.row
     local panelOpen = noctalia.state.get("panelOpen") == true
-    local visible, overflow = layoutLabels()
+    lastGeometry = geometry()
+    local visible, overflow, limit, budget, used = layoutLabels()
+    local snapshot = { id = data.id, count = #visible, total = #overflow }
+    local function publishOverflow()
+        noctalia.state.set("overflow", snapshot)
+    end
     local children = {}
 
     if showAppName() then
@@ -272,7 +280,7 @@ local function render()
             tooltip = tooltip,
         }, {
             ui.label({
-                text = data.status == "Setting up" and ("Setting up global menu for " .. name .. "…") or name,
+                text = pillName(), maxLines = 1, maxWidth = limit,
                 fontWeight = "bold",
                 color = appActive and litForeground() or accentRole(),
             }),
@@ -308,7 +316,7 @@ local function render()
             paddingH = PILL_PAD_H,
             radius = getRadius(6),
             fill = moreActive and litFill("0.16") or nil,
-            onClick = function() onMenuClick(OVERFLOW_MENU) end,
+            onClick = function() publishOverflow(); onMenuClick(OVERFLOW_MENU) end,
             tooltip = "More menus",
         }, {
             ui.glyph({
@@ -318,11 +326,14 @@ local function render()
         }))
     end
 
-    -- publish the overflowed labels for the panel's » surface
-    local overflowKey = table.concat(overflow, "\n")
+    local overflowKey = tostring(data.id) .. "|" .. lastGeometry .. "|" .. tostring(#visible)
     if overflowKey ~= lastOverflowKey then
         lastOverflowKey = overflowKey
-        noctalia.state.set("overflow", #overflow > 0 and overflow or nil)
+        publishOverflow()
+        if noctalia.state.get("menuDebug") then
+            noctalia.state.set("layoutDebug", {cmd="layout", budget=budget, used=used,
+                visible=#visible, overflow=#overflow, vertical=barWidget.isVertical()})
+        end
     end
 
     barWidget.setVisible(true)
@@ -336,7 +347,7 @@ noctalia.state.watch("menu", function(value)
     if data ~= nil then
         -- a fresh application may not contain the remembered selection;
         -- follow macOS and land on the application menu instead
-        if openMenu ~= APP_MENU then
+        if openMenu ~= APP_MENU and openMenu ~= OVERFLOW_MENU then
             local known = false
             for _, label in ipairs(visibleMenus()) do
                 if label == openMenu then
@@ -370,7 +381,17 @@ end)
 
 -- self-healing for the close+reopen round: if the reopen request was lost
 -- the popup would stay closed, so try exactly once more after a grace period
+function onConfigChanged()
+    render()
+end
+
+noctalia.state.watch("menuDebug", function()
+    lastOverflowKey = nil
+    render()
+end)
+
 function update()
+    if data and lastGeometry ~= geometry() then render() end
     if pendingReopenSince == nil then return end
     if noctalia.state.get("panelOpen") == true then
         pendingReopenSince = nil

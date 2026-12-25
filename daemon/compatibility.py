@@ -21,9 +21,13 @@ def require(condition, reason='Refresh required'):
 def focus():
     if not os.getenv('NIRI_SOCKET'):
         return None
-    win = json.loads(subprocess.check_output(
-        ['niri', 'msg', '-j', 'focused-window'], timeout=.35,
-        stderr=subprocess.DEVNULL))
+    try:
+        raw = subprocess.check_output(['niri', 'msg', '-j', 'focused-window'],
+                                      timeout=.35, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        # A shell service may inherit the socket without the CLI in PATH.
+        return None
+    win = json.loads(raw)
     require(win and win.get('pid') and win.get('app_id'), 'No focused application')
     pid = int(win['pid'])
     start = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]

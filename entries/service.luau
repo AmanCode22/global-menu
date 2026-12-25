@@ -91,7 +91,7 @@ local function onLine(line)
             cmd = "config",
             shortcutMenus = noctalia.getConfig("shortcut_menus") == true,
             fallbackMenus = noctalia.getConfig("fallback_menus") == true,
-        accessibleMenus = noctalia.getConfig("accessible_menus") == true,
+            accessibleMenus = noctalia.getConfig("accessible_menus") == true,
         }))
     elseif kind == "menu" then
         lastPingMs = noctalia.nowMs()
@@ -242,8 +242,19 @@ function onConfigChanged()
     }))
 end
 
+noctalia.state.watch("layoutDebug", function(value)
+    if value and noctalia.state.get("menuDebug") then
+        postCommand(noctalia.json.encode({cmd="layout", budget=value.budget, used=value.used,
+            visible=value.visible, overflow=value.overflow, vertical=value.vertical}))
+    end
+end)
+
 function onIpc(event, payload)
-    if event == "refresh" then
+    if event == "debug-on" or event == "debug-off" then
+        local enabled = event == "debug-on"
+        postCommand(noctalia.json.encode({cmd="debug", enabled=enabled}))
+        noctalia.state.set("menuDebug", enabled)
+    elseif event == "refresh" then
         postCommand('{"cmd":"refresh"}')
     elseif event == "reload-shortcuts" then
         postCommand('{"cmd":"reloadShortcuts"}')
