@@ -35,11 +35,11 @@
     },
     "max_menus": {
       "label": "Menu labels in the bar",
-      "description": "Maximum top-level menu labels shown before truncation; 0 shows every menu."
+      "description": "Maximum top-level menu labels shown before overflow; 0 uses the size budget alone."
     },
     "bar_max_width": {
       "label": "Menu bar width budget",
-      "description": "Maximum width in px for the app name and menu labels before the rest moves under the » button; 0 fits to half of the screen width."
+      "description": "Maximum width in px for the app name and menu labels before the rest moves under the » button; 0 fits to half of the logical output width or vertical height."
     }
   }
 }

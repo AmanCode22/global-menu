@@ -37,6 +37,13 @@ under a » button instead of being cut off.
   are found on their own D-Bus connection. Applications that do none of
   this fall back to curated shortcut menus or window/session actions.
 
+## Desktop troubleshooting
+
+See [Fedora and niri regression checks](DESKTOP_REGRESSIONS.md) for safe
+updates, debug-on and debug-off IPC, overflow, GTK module inspection and
+optional original menu hiding. Leave the original menu visible until you
+have verified native command activation.
+
 ## Usage
 
 Once enabled, open Noctalia's settings and add the **Global Menu** (`menubar`)
@@ -114,15 +121,15 @@ plugin row); the two widget settings are edited where the widget is added.
 | `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
 | `highlight_color` | `select` | `primary` | Theme color for the open menu's label and the hovered or selected row: `primary`, `secondary` or `tertiary`. |
 | `highlight_style` | `select` | `tint` | `tint` shades the highlight faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. |
-| `max_menus` | `int` (widget) | `0` | Hard cap on top-level menu labels in the bar; `0` shows every menu. |
-| `bar_max_width` | `int` (widget) | `0` | Max width in px for the app name and menu labels before the rest moves under »; `0` fits to half of the screen width. |
+| `max_menus` | `int` (widget) | `0` | Maximum directly visible headings. Remaining menus move under ». Zero uses the size budget alone. |
+| `bar_max_width` | `int` (widget) | `0` | Max width in px for the app name and menu labels before the rest moves under »; `0` fits to half of the logical output width (height on vertical bars). |
 
 Corner radii of the menu labels and rows follow the shell's roundness setting
 (`shell.corner_radius_scale`), so a square shell gets square menus.
 
 ## IPC
 
-The service entry accepts two events (services have no output, so target
+The service entry accepts refresh, reload-shortcuts, debug-on and debug-off events (services have no output, so target
 `all`):
 
 ```sh

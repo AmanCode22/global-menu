@@ -434,14 +434,18 @@ class GlobalMenuDaemon(object):
             return
         if cmd == 'activate':
             revision = request.get('id')
+            if not self.revisions:
+                self.trace('no_published_menu')
+                return
             if type(revision) is float and revision.is_integer():
                 revision = int(revision)
             self.trace('received', requested=revision if type(revision) is int else -1)
             if not isinstance(request.get('key'), str) or type(revision) is not int:
                 self.trace('invalid_request')
                 return
-            if not self._valid_revision(revision, request.get('key')):
-                self.trace(self._revision_error(revision, request.get('key')))
+            reason = self._revision_error(revision, request.get('key'))
+            if reason:
+                self.trace(reason)
                 return
         if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu') and request.get('id') != self.out.tree_seq:
             return
@@ -806,7 +810,7 @@ class GlobalMenuDaemon(object):
     def _revision_error(self, revision, key):
         previous = self.revisions.get(revision)
         if not previous:
-            return 'expired_revision'
+            return None if revision == self.out.tree_seq == 0 else 'expired_revision'
         generation, source, bindings = previous
         if generation != self.generation:
             return 'generation_changed'
@@ -816,16 +820,9 @@ class GlobalMenuDaemon(object):
             return 'unknown_key'
         if bindings[key] != self._bindings().get(key):
             return 'action_replaced'
-        return 'disabled_or_hidden'
-
-    def _valid_revision(self, revision, key):
-        previous = self.revisions.get(revision)
-        if not previous:
-            return revision == self.out.tree_seq == 0
-        generation, source, bindings = previous
-        return (generation == self.generation and source == self.source_name
-                and key in bindings and bindings[key] == self._bindings().get(key)
-                and enabled_key(self.last_tree, key))
+        if not enabled_key(self.last_tree, key):
+            return 'disabled_or_hidden'
+        return None
 
     def activate(self, key):
         if self.source_name == 'atspi' and self.access_busy == 'passive' and enabled_key(self.last_tree, key):
@@ -840,8 +837,14 @@ class GlobalMenuDaemon(object):
             if token != self.generation:
                 self.trace('generation_changed')
                 return False
-            if not self._valid_revision(revision, key):
-                self.trace(self._revision_error(revision, key))
+            if isinstance(self.reader, DbusMenuReader) and self.reader.layout_dirty:
+                self.trace('layout_pending' if remaining else 'layout_timeout')
+                if remaining:
+                    GLib.timeout_add(50, restored, remaining-1)
+                return False
+            reason = self._revision_error(revision, key)
+            if reason:
+                self.trace(reason)
                 return False
             try:
                 self._guard(token, self.target)
@@ -888,7 +891,8 @@ class GlobalMenuDaemon(object):
             self.trace('action_resolved')
             self._guard(self.generation, self.target)
             accepted = reader.activate(key)
-            self.trace('native_request', accepted=bool(accepted))
+            self.trace('native_request', accepted=bool(accepted),
+                       error=None if accepted else getattr(reader, 'dispatch_error', 'rejected'))
             if accepted:
                 GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
         elif source in ('shortcut', 'atspi'):

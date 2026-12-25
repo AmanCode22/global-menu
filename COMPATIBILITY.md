@@ -31,7 +31,7 @@ implies live desktop validation. See [manual checks](LIVE_CHECKS.md).
 | 7. ExcaliApp and inner menu | Partial | GTK module discovery, per-process launch and recovery documented. Inner hiding left to supported module settings. Native Wayland Tauri unverified. |
 | 7. FeatherPad, Mousepad, GNOME Text Editor, Ptyxis, Zed and mpv | Missing | No new live regression evidence for these apps. Existing backends and mappings retained. |
 | 8. Offline suites and CI | Implemented | Original daemon script plus unittest discovery, Python 3.11–3.13. Tests use production resolver, cache, menu reader, dispatch, protocol and focus code. |
-| 8. Shell runtime integration | Missing | Luau and real panel, HUD, popup and restoration tests require Noctalia. Python-side revision and focus tests are offline only. |
+| 8. Shell runtime integration | Partial | Production widget, panel and HUD callbacks exercised in a Lua harness with simulated host APIs. Mousepad, Chrome and overflow regressions require [desktop retesting](DESKTOP_REGRESSIONS.md). |
 | 8. Desktop benchmarks | Missing | No new desktop p50/p95, cold/warm or restart samples. Historical test-kit timings are not branch results. |
 | 8. Documentation and rollback | Implemented | README, LIVE_CHECKS, matrix and draft PR. No merge. |
 

@@ -117,6 +117,30 @@ class Activation(unittest.TestCase):
         iface.GetLayout.assert_not_called()
         iface.Event.assert_called_once_with(('i',7,{}),'clicked',('i',0,{'variant_level':1}),('u',0),timeout=.5)
 
+    def test_layout_signal_waits_then_revalidates(self):
+        key = self.native()
+        self.click(key)
+        self.d.reader.layout_dirty = True
+        self.queue.pop(0)()
+        self.d.reader.interface.Event.assert_not_called()
+        self.d.reader.layout_dirty = False
+        self.d.status = 'Ready'
+        self.d.emit_current()
+        with patch.object(gmd.dbus,'Int32',create=True), patch.object(gmd.dbus,'UInt32'):
+            self.queue.pop(0)()
+            self.d.reader.interface.Event.assert_called_once()
+
+    def test_missing_cli_uses_active_wlr_only(self):
+        import compatibility
+        with patch.dict(compatibility.os.environ,NIRI_SOCKET='/not-a-real-socket'), patch.object(
+                compatibility.subprocess,'check_output',side_effect=FileNotFoundError):
+            self.assertIsNone(compatibility.focus())
+            self.focus.side_effect = compatibility.focus
+            key = self.mapped('google-chrome')
+            self.click(key)
+            self.queue.pop(0)()
+            self.run.assert_called_once()
+
     def test_replaced_native_id(self):
         key = self.native()
         self.click(key)

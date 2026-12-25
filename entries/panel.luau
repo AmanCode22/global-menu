@@ -104,8 +104,8 @@ local function appName()
     return nil
 end
 
-local function postCommand(body)
-    body.id = data and data.id
+local function postCommand(body, revision)
+    body.id = revision or (data and data.id)
     local port = getPort()
     if port == nil then return end
     noctalia.http({
@@ -332,7 +332,7 @@ end
 
 -- ------------------------------------------------------------- activation
 
-local function activate(item, index)
+local function activate(item, index, revision)
     if item == nil or item.separator == true then return end
     selIndex = index
     if hasRealChildren(item) then
@@ -360,10 +360,10 @@ local function activate(item, index)
     end
     if item.action ~= nil then
         -- synthetic command: window control or app-menu action
-        postCommand(item.action)
+        postCommand(item.action, revision)
         return
     end
-    postCommand({ cmd = "activate", key = item.key or item.label or "" })
+    postCommand({ cmd = "activate", key = item.key or item.label or "" }, revision)
 end
 
 -- ----------------------------------------------------------------- render
@@ -443,6 +443,7 @@ local function renderRow(item, index, items)
         }))
     end
 
+    local revision = data and data.id
     return ui.row({
         key = "it-" .. tostring(#(nav or {})) .. "-" .. tostring(index),
         height = ROW_HEIGHT,
@@ -451,7 +452,7 @@ local function renderRow(item, index, items)
         radius = getRadius(ROW_RADIUS),
         fill = fill,
         paddingH = ROW_PAD_H,
-        onClick = function() activate(item, index) end,
+        onClick = function() activate(item, index, revision) end,
         onHover = function(state)
             if state == "true" then
                 if hoverIndex ~= index then

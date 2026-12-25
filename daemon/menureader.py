@@ -121,6 +121,7 @@ class DbusMenuReader(BaseReader):
         self.menu_path = menu_path
         self.interface = None
         self.results = None
+        self.layout_dirty = False
 
     def start(self):
         try:
@@ -142,6 +143,7 @@ class DbusMenuReader(BaseReader):
             self.results = self.interface.GetLayout(
                     0, -1, dbus.Array(signature='s'), timeout=CLIENT_TIMEOUT)
             self.clear()
+            self.layout_dirty = False
             self.lazy_until = time.monotonic() + .5
             self.collect_entries(self.results[1])
         except dbus.exceptions.DBusException:
@@ -218,6 +220,7 @@ class DbusMenuReader(BaseReader):
             self.schedule_refresh(0)
 
     def layout_updated(self, revision, parent):
+        self.layout_dirty = True
         self.schedule_refresh()
 
     def on_activation_requested(self, item_id, event_id):
@@ -229,7 +232,11 @@ class DbusMenuReader(BaseReader):
                                  dbus.Int32(0, variant_level=1), dbus.UInt32(0),
                                  timeout=CLIENT_TIMEOUT)
             return True
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            code = exc.get_dbus_name().rsplit('.', 1)[-1]
+            self.dispatch_error = code if code in (
+                'UnknownObject', 'UnknownMethod', 'InvalidArgs', 'AccessDenied',
+                'NoReply', 'Timeout', 'ServiceUnknown', 'NameHasNoOwner') else 'dbus_error'
             return False
 
 
@@ -305,7 +312,11 @@ class GtkMenuReader(BaseReader):
                                dbus.Dictionary({}, signature='sv'),
                                timeout=CLIENT_TIMEOUT)
             return True
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            code = exc.get_dbus_name().rsplit('.', 1)[-1]
+            self.dispatch_error = code if code in (
+                'UnknownObject', 'UnknownMethod', 'InvalidArgs', 'AccessDenied',
+                'NoReply', 'Timeout', 'ServiceUnknown', 'NameHasNoOwner') else 'dbus_error'
             return False
 
     # org.gtk.Menus --------------------------------------------------------

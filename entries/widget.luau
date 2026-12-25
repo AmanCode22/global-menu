@@ -58,7 +58,7 @@ end
 local APP_MENU = "__app__"
 local OVERFLOW_MENU = "__overflow__"
 
-local data = nil        -- last published menu snapshot
+local data = noctalia.state.get("menu")
 local openMenu = nil    -- what the panel shows: a menu label or a reserved one
 
 -- a close+reopen round in flight (re-anchoring the popup under a newly
@@ -256,7 +256,8 @@ local function render()
     local panelOpen = noctalia.state.get("panelOpen") == true
     lastGeometry = geometry()
     local visible, overflow, limit, budget, used = layoutLabels()
-    local snapshot = { id = data.id, count = #visible, total = #overflow }
+    local output = barWidget.outputName() or ""
+    local snapshot = { id = data.id, count = #visible, total = #overflow, output = output }
     local function publishOverflow()
         noctalia.state.set("overflow", snapshot)
     end
@@ -316,7 +317,12 @@ local function render()
             paddingH = PILL_PAD_H,
             radius = getRadius(6),
             fill = moreActive and litFill("0.16") or nil,
-            onClick = function() publishOverflow(); onMenuClick(OVERFLOW_MENU) end,
+            onClick = function()
+                if data and snapshot.id == data.id then
+                    publishOverflow()
+                    onMenuClick(OVERFLOW_MENU)
+                end
+            end,
             tooltip = "More menus",
         }, {
             ui.glyph({
@@ -329,7 +335,10 @@ local function render()
     local overflowKey = tostring(data.id) .. "|" .. lastGeometry .. "|" .. tostring(#visible)
     if overflowKey ~= lastOverflowKey then
         lastOverflowKey = overflowKey
-        publishOverflow()
+        local active = noctalia.state.get("overflow")
+        if not panelOpen or openMenu ~= OVERFLOW_MENU or not active or active.output == output then
+            publishOverflow()
+        end
         if noctalia.state.get("menuDebug") then
             noctalia.state.set("layoutDebug", {cmd="layout", budget=budget, used=used,
                 visible=#visible, overflow=#overflow, vertical=barWidget.isVertical()})
