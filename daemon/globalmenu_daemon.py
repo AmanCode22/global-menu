@@ -734,9 +734,13 @@ class GlobalMenuDaemon(object):
         except Exception as exc:
             self.trace('access_error', error=type(exc).__name__)
             status = 'Discovery failed' if cache else 'Refresh required'
-        GLib.idle_add(self._access_done, token, cache, status, menus)
+        replace_surface = bool(not cache and menus and (
+            (isinstance(entry, list) and entry and entry[0].get('surface') == 'tabs') or
+            (isinstance(entry, dict) and entry.get('reveal') and
+             any(n.get('surface') for n in entry.get('refresh', [])))))
+        GLib.idle_add(self._access_done, token, cache, status, menus, replace_surface)
 
-    def _access_done(self, token, cache, status, menus):
+    def _access_done(self, token, cache, status, menus, replace_surface=False):
         if token != self.generation:
             return False
         self.access_busy = False
@@ -746,6 +750,9 @@ class GlobalMenuDaemon(object):
             if cache:
                 cache.write(status, accessible.persistent(menus) if status == 'Ready' else None)
             if menus and status == 'Ready':
+                if replace_surface:
+                    accessible.render(menus, {})
+                    Cache(self.data_dir, self.app_id).write('Ready', accessible.persistent(menus))
                 self._show_accessible(menus)
             elif not cache and self.source_name == 'atspi' and status == 'Ready':
                 self._read_states(False)

@@ -25,9 +25,9 @@ implies live desktop validation. See [manual checks](LIVE_CHECKS.md).
 | 6. Enabled, checked and radio states | Partial | Live reads on learn, focus, manual load and after dispatch. Named lazy commands validate on use. Fingerprint-only hidden labels still need a live read. No continuous AT-SPI state event stream. |
 | 6. Accelerators and named actions | Partial | Space, tab and GetActions hints parsed. Verified Notion zoom accelerators, named direct actions and narrowly scoped unnamed actions. Other accelerator hints are display-only. |
 | 6. Guided navigation | Partial | Bounded Down batches, focus guards and selected/focused, enabled, visible and showing target check before Enter. No blind second dispatch. Keyboard layout, focus races and desktop timing remain unverified. |
-| 6. AccessKit | Implemented | Explicit mapping only, exact app ID, unique role/name, optional parent and named action. No automatic ribbon or Flutter button conversion. |
+| 6. AccessKit / generic command surfaces | Partial | Explicit selectors plus automatic visible toolbar, nested group, zoom-pair, standard command-panel and verified ribbon-tab discovery. Explicit tab selection reads the next surface; no automatic tab cycling. Uncertain content is refused. Desktop validation pending. |
 | 7. Notion and WorkBuddy | Partial | Exact WorkBuddy label and shared-branch route fixtures, synthetic nested Chromium popups, verified cleanup between headings and batched navigation covered. Actual popup associations and Resource Usage visual result pending. |
-| 7. WordCraft, DeckCraft, ArtCraft and LocalSend | Partial | Optional selectors and proxy handling. No inferred command maps, DeckCraft or ArtCraft activation evidence. |
+| 7. WordCraft, DeckCraft, ArtCraft and LocalSend | Partial | Framework-independent visible command discovery and optional selectors, proxy handling. Earlier standalone WordCraft action evidence is not integrated validation; DeckCraft and ArtCraft activation remain unverified. |
 | 7. ExcaliApp and inner menu | Partial | GTK module discovery, per-process launch and recovery documented. Inner hiding left to supported module settings. Native Wayland Tauri unverified. |
 | 7. FeatherPad, Mousepad, GNOME Text Editor, Ptyxis, Zed and mpv | Missing | No new live regression evidence for these apps. Existing backends and mappings retained. |
 | 8. Offline suites and CI | Implemented | Original daemon script plus unittest discovery, Python 3.11–3.14. Fedora 44 integration runs dbus-run-session, GLib, dbus-python and fixture applications. Tests use production resolver, cache, menu reader, dispatch, protocol and focus code. |
@@ -47,3 +47,7 @@ instead of an adapter. This mapping describes scope, not 25 additional passes.
 | Six activation guards | Window changes, stale routes, disabled and hidden states, mismatched owner and positive dispatch are exercised through the live-code paths. |
 | Three retry cases | No implicit second dispatch on timeout or acceptance. Guided input is allowed after no suitable action was found before dispatch. |
 | Four identity cases | Exact PID, satellite rejection and unverified or verified proxy checks. Socket fixture uses synthetic listener and app mount paths. |
+
+## Orbit upstream check (2026-12-26)
+
+The upstream default branch's latest commits remain [fc2150e (#35)](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e) and [716011c (#36)](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2), dated December 15. Their applicable discovery/fallback ideas are already adapted above; no new upstream commits were found. GNOME-specific UI code is not copied into Noctalia.

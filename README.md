@@ -268,10 +268,20 @@ toolbar. Generic window-chrome panels can provide a View menu if they expose
 a unique Zoom In / Zoom Out pair. It does not invoke controls during discovery,
 open arbitrary tabs, scan document content as commands or persist unrecognized
 labels in plaintext. Cached activation rechecks the parent route and named
-action. This first automatic path is intentionally limited to visible controls;
-ribbons whose commands are hidden behind tabs may still need a mapping.
-Retry discovery once for previously failed applications. Actual WordCraft
-coverage must be checked on a live desktop.
+action. Automatic discovery also recognizes groups nested in true toolbars,
+checkboxes, radio controls, and conventionally named command panels with
+multiple standard controls. A generic panel only exposes recognized standard
+commands; a verified toolbar can expose unknown labels, fingerprinted at rest.
+An accessible page-tab list is treated as a command ribbon only with
+explicit ribbon evidence or standard headings alongside a sibling toolbar.
+Selecting a recognized command tab in the global menu reads the newly visible
+controls and updates the structural cache. Load live menu state explicitly
+rediscovers the current surface. Setup never cycles through tabs or clicks
+arbitrary buttons. Document tabs, dynamic containers and ambiguous groups are
+refused. This remains framework-independent and intentionally incomplete:
+a ribbon that exposes neither sufficient roles nor structural evidence may
+require an explicit mapping. Retry discovery once for previously failed
+applications. Actual Craft coverage must be checked on a live desktop.
 
 For an optional WordCraft mapping in the existing user mapping directory,
 use a JSON file such as wordcraft.json with both shortcut and accessible

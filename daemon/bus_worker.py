@@ -61,11 +61,25 @@ def access(target, learn, entry):
         if learn:
             return session.learn()
         if isinstance(entry, dict) and 'refresh' in entry:
+            if entry['reveal'] and any(n.get('surface') for n in entry['refresh']):
+                # Explicit live-state load discovers the current ribbon page.
+                guard()
+                return session.learn_surfaces(list(session.walk()))
             return session.refresh(entry['refresh'], entry['reveal'])
         if isinstance(entry, dict):
             session.control(entry['accesskit'])
         else:
             session.activate(entry)
+            if entry and entry[0].get('surface') == 'tabs':
+                # Only a user-selected tab can cause this lazy read. No
+                # automatic tab cycling, and never repeat a dispatched click.
+                try:
+                    guard()
+                    time.sleep(.12)
+                    guard()
+                    return session.learn_surfaces(list(session.walk()))
+                except (Refused, dbus.exceptions.DBusException, IndexError):
+                    return None
     finally:
         session.cleanup()
 

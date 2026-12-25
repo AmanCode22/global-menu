@@ -432,6 +432,84 @@ class Wire(unittest.TestCase):
         self.assertRaises(Refused,self.s.learn)
         self.assertEqual(b.events,[])
 
+    def test_generic_file_surface_without_app_mapping(self):
+        b = self.b
+        b.add('bar',39,'File',['save','print','recent','private','toggle'])
+        b.add('save',62,'Save')
+        b.add('print',62,'Print')
+        b.add('recent',39,'Recent',['private'])
+        b.add('private',43,'Private customer')
+        b.add('toggle',62,'Options')
+        menus = self.s.learn()
+        self.assertEqual(b.events,[])
+        self.assertEqual(menus[0]['surface'],'group')
+        self.assertEqual([n['label'] for n in menus[0]['children']],
+                         ['Save','Print','Options'])
+        saved = a.persistent(menus)
+        self.assertNotIn('Private customer',json.dumps(saved))
+        self.s.refresh(saved)
+        self.s.activate([saved[0],saved[0]['children'][0]])
+        b.objects['bar']['name'] = 'Recent'
+        self.assertRaises(Refused,self.s.activate,[saved[0],saved[0]['children'][0]])
+        self.assertEqual(b.events,['save'])
+
+    def test_nested_toolbar_group_and_checkbox(self):
+        b = self.b
+        b.add('bar',63,'',['group'])
+        b.add('group',99,'Formatting',['check','radio'])
+        b.add('check',7,'Custom option',state=ACTIVE|{4})
+        b.add('radio',44,'Other option')
+        menus = self.s.learn()
+        self.assertEqual(menus[0]['surface'],'toolbar_group')
+        actions = {}
+        tree = a.render(menus,actions)
+        self.assertEqual(tree[0]['children'][0]['toggleType'],'checkmark')
+        self.assertTrue(tree[0]['children'][0]['toggleState'])
+        self.assertEqual(tree[0]['children'][1]['toggleType'],'radio')
+        self.s.activate(next(iter(actions.values())))
+        b.objects['bar']['name'] = 'Recent Documents'
+        self.assertRaises(Refused,self.s.activate,next(iter(actions.values())))
+        self.assertEqual(b.events,['check'])
+
+    def test_ribbon_tabs_explicit_action_and_lazy_discovery(self):
+        b = self.b
+        b.add('bar',39,'Window',['tabs','toolbar'])
+        b.add('tabs',38,'Ribbon',['home','insert'])
+        b.add('home',37,'Home',state=ACTIVE|{23})
+        b.add('insert',37,'Insert')
+        b.add('toolbar',63,'',['bold'])
+        b.add('bold',43,'Bold')
+        def change():
+            b.objects['home']['state'].discard(23)
+            b.objects['insert']['state'].add(23)
+            b.add('picture',43,'Insert Picture')
+            b.objects['toolbar']['children']=['picture']
+        b.objects['insert']['on_open']=change
+        menus = self.s.learn()
+        self.assertEqual(b.events,[])
+        tabs = next(n for n in menus if n['surface']=='tabs')
+        self.s.activate([tabs,tabs['children'][0]])
+        self.assertEqual(b.events,[])
+        self.s.activate([tabs,tabs['children'][1]])
+        self.assertEqual(b.events,['insert'])
+        menus = self.s.learn_surfaces(list(self.s.walk()))
+        toolbar = next(n for n in menus if n['surface']=='toolbar')
+        self.assertEqual(toolbar['children'][0]['label'],'Insert Picture')
+        self.s.activate([toolbar,toolbar['children'][0]])
+        self.assertEqual(b.events,['insert','picture'])
+
+    def test_document_tabs_and_generic_panel_refused(self):
+        b = self.b
+        b.add('bar',39,'Window',['tabs','group'])
+        b.add('tabs',38,'Tabs',['private','other'])
+        b.add('private',37,'Private presentation')
+        b.add('other',37,'Second document')
+        b.add('group',39,'Content',['save','print'])
+        b.add('save',43,'Save')
+        b.add('print',43,'Print')
+        self.assertRaises(Refused,self.s.learn)
+        self.assertEqual(b.events,[])
+
     def test_accesskit(self):
         self.b.add('bar',63,'Toolbar',['control'])
         self.b.add('control',62,'Show Outline')
