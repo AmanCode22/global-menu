@@ -143,3 +143,28 @@ Load live menu state. Record the visible result and cancel any dialog.
 A failed owner check or changed route must not trigger a second action.
 For rollback move the local checkout outside the plugins directory and
 restart Noctalia to return to the managed copy.
+
+
+## Craft observations and focused read-only probe
+
+In the earlier test kit (not this PR's integrated backend), WordCraft 0.22.0
+reported native Wayland and its niri and AT-SPI PIDs matched exactly.
+The File screen exposed 65 objects with no traditional menu roles, named
+click actions for some commands, and empty actions for unavailable commands.
+Under XWayland the compositor PID instead belonged to xwayland-satellite.
+The earlier Zoom In test returned true and visually zoomed under XWayland
+(91.7 ms including lookup); Back unexpectedly created or entered a new
+document and is not a recommended test. DeckCraft exposed 59 objects on
+its home screen under XWayland. These are observations from the standalone
+test kit, not proof of integrated activation or performance.
+
+For repeatable, read-only diagnostics:
+
+    python3 tools/probe-accessibility.py
+
+The probe requires an exact focused PID, reports role/action counts and a
+small fixed allowlist of command names, never prints document titles or
+arbitrary labels, and never executes commands or changes accessibility
+settings. A missing root under XWayland or a Flatpak proxy does not prove
+the app lacks accessibility. A partial traversal cannot prove absence of a
+menubar. For Tauri, see [the minimal native-menu fixture](tests/tauri-menu-fixture/README.md).

@@ -49,6 +49,14 @@ def binding(raw):
 
 
 def split_label(raw):
+    # egui/AccessKit often appends a list of shortcuts in parentheses.
+    # Only remove it if every entry is a recognized binding; preserve
+    # literal parenthetical text and unknown platform-specific glyphs.
+    match = re.fullmatch(r'(.+?)\s+\(([^()]*)\)', raw.strip())
+    if match:
+        hints = [binding(part) for part in match[2].split(',')]
+        if hints and all(hints):
+            return match[1].strip(), hints[0]
     parts = raw.strip().rsplit(None, 1)
     if len(parts) == 2 and binding(parts[1]):
         return parts[0].strip(), binding(parts[1])

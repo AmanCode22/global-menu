@@ -96,6 +96,28 @@ class Wire(unittest.TestCase):
                 self.s.activate([head,leaf])
         self.assertEqual(self.b.events,['print']*6)
 
+    def test_accesskit_parenthesized_accelerators(self):
+        for raw, expected, hint in [
+            ('Save (Ctrl+S, Alt+2)', 'Save', '<Ctrl>S'),
+            ('Home (Alt+1)', 'Home', '<Alt>1'),
+            ('Start from Beginning (Ctrl+Shift+Enter, Alt+6)',
+             'Start from Beginning', '<Ctrl><Shift>Enter'),
+            ('Export (Alt+3)', 'Export', '<Alt>3'),
+            ('Search commands (⇧⌘P)', 'Search commands (⇧⌘P)', ''),
+            ('Open (Recent)', 'Open (Recent)', ''),
+            ('Save (Ctrl+S, custom)', 'Save (Ctrl+S, custom)', ''),
+            ('Copy(C) Ctrl+C', 'Copy(C)', '<Ctrl>C'),
+        ]:
+            with self.subTest(raw=raw):
+                self.assertEqual(a.split_label(raw), (expected, hint))
+        # Explicit mappings still require the exact raw name, not the
+        # normalized display label. Unknown shortcuts remain untrusted.
+        self.b.add('bar', 63, 'Toolbar', ['control'])
+        self.b.add('control', 43, 'Export (Alt+3)')
+        self.s.control(dict(role=43, name='Export (Alt+3)'))
+        self.assertRaises(Refused, self.s.control, dict(role=43, name='Export'))
+        self.assertEqual(self.b.events, ['control'])
+
     def test_generic_and_private(self):
         self.b.objects['heading'].update(name='Werkzeuge',children=['print','recent','path'])
         self.b.objects['print']['name'] = 'Bild drehen'
