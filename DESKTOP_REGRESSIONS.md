@@ -7,7 +7,7 @@ possible causes. No desktop success is assumed.
 ## Update the existing local checkout
 
 ```bash
-cd "${XDG_DATA_HOME:-$HOME/.local/share}/noctalia/plugins/global-menu" &&
+cd ~/noctalia-plugins/global-menu &&
 git switch feature/wayland-menu-discovery &&
 git pull --ff-only origin feature/wayland-menu-discovery
 ```
@@ -16,6 +16,68 @@ Restart Noctalia to reload both the Luau entries and Python process.
 This leaves plugin settings, custom mappings and accessible records in place.
 Do not clear the cache or reset Git. If the fast-forward fails check
 `git status` for local edits. Leave inner menus visible during testing.
+
+## Reproduce the isolation test
+
+On Fedora 44, check for the system bindings and test runner. The script
+installs nothing. The CI job installs python3, python3-dbus,
+python3-gobject-base, dbus-daemon and dbus-tools in a Fedora 44 container.
+
+```bash
+cd ~/noctalia-plugins/global-menu
+python3 -c 'import sys, dbus, gi; print(sys.version, dbus.__version__)'
+command -v dbus-run-session
+bash tests/stress.sh
+```
+
+The script creates a disposable session bus and temporary home, disables
+desktop targeting in the test processes and uses Python allocator checks,
+fatal GLib criticals and faulthandler. Run it as your normal user. Never
+run the Python fixture directly on your desktop bus. For a longer run use
+`for i in {1..10}; do bash tests/stress.sh || break; done` in Bash.
+
+One run cycles the registrar 24 times including stale replies and connection
+loss, simulates 80 focus events through the bridge, and checks a separate
+application process receives a native click. A fixture provides real D-Bus
+AT-SPI interfaces for four accepted and four refused actions. Four daemon
+starts exercise debug persistence, repeated discovery, duplicate launch,
+six heartbeats in the first process and TERM during work.
+One "global-menu already running" rejection is intentional. No real
+compositor, user application or keyboard injection participates.
+
+## Validate the desktop before testing hiding
+
+Restart Noctalia after updating. Confirm the loaded checkout in the shell
+log. Enable diagnostics below, then monitor the data directory for two
+minutes in a second Bash terminal. Adjust the directory if your installation
+uses another state root. You can locate it with
+`find "${XDG_STATE_HOME:-$HOME/.local/state}/noctalia" -path '*/global-menu/daemon.pid'`.
+
+```bash
+data="${XDG_STATE_HOME:-$HOME/.local/state}/noctalia/plugins/data/amancode22/global-menu"
+pid=$(cat "$data/daemon.pid") &&
+for i in {1..30}; do
+    test "$(cat "$data/daemon.pid")" = "$pid" && kill -0 "$pid" || break
+    ps -p "$pid" -o pid,etimes,rss
+    sleep 4
+done
+grep -E '"event": "(startup|ready|heartbeat|shutdown|bus_disconnected|probe_failed)"' "$data/menu-debug.jsonl" | tail -35
+```
+
+First leave accessibility off. Alternate between Mousepad and Chrome,
+open and dismiss panels, use the HUD and change focus mid-request.
+Expect one PID, advancing elapsed time and heartbeats about four seconds
+apart. Check that the shell reports no allocator errors or heartbeat loss.
+Reload the plugin three times separately. Expect one replacement PID per
+reload and no duplicate registrar errors. Repeat with accessibility on,
+then try previously cached menus. Do not clear locks to make the test pass.
+
+The watchdog stops after three consecutive short failures. Reload after
+collecting diagnostics. If IPC cannot reach startup, create the marker in
+the actual plugin data directory with `touch "$data/debug.enabled"` and
+reload. Remove it with debug-off or, while stopped, with
+`rm -f "$data/debug.enabled"`. Noctalia's IPC acknowledgement alone
+does not prove that the daemon processed the command.
 
 ## Collect one short trace
 
@@ -35,7 +97,8 @@ noctalia msg plugin amancode22/global-menu:service all debug-off
 tail -n 60 "$log"
 ```
 
-The private file is opt-in per daemon run and rotates by truncation at
+Logging is opt-in and stays enabled across restarts until debug-off.
+The private file rotates by truncation at
 roughly 1 MiB. It uses an app ID digest, backend, counts, sequence numbers,
 flags and reason codes. It excludes tokens, titles, action labels, keystrokes,
 object paths, process lists and raw exception strings. Debug-off stops
@@ -125,7 +188,10 @@ Module support varies by toolkit and app. Chrome, GTK4 and arbitrary web
 menus cannot be hidden using this GTK3 procedure.
 
 **Keep always-show-inner-menu true until native commands work reliably.**
-It was intentionally set true in earlier tests. This keeps the inside menu
+The latest normal launches had always-show-inner-menu false and the
+module was absent from both process environments and memory maps. A profile
+script on disk does not establish inheritance. Treat this separately from
+the D-Bus lifecycle failure. The earlier test set the preference true. This keeps the inside menu
 visible even when the module exports one. Only after verifying native
 activation for affected apps, optionally allow the module to hide menus
 when a registrar exists. This is a shared preference, not a per-app check.

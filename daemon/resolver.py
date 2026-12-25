@@ -140,11 +140,12 @@ class Registrar(object):
             GLib.source_remove(self._retry)
             self._retry = 0
         if self._watch is not None:
-            self._watch.remove()
+            if self.session.get_is_connected():
+                self._watch.remove()
             self._watch = None
         owned = self.owned
         self._detach()
-        if owned:
+        if owned and self.session.get_is_connected():
             self.session.release_name(REGISTRAR_NAME)
 
     def _reconcile(self):

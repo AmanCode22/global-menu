@@ -33,6 +33,31 @@ class Activation(unittest.TestCase):
         self.run = stub(gmd.subprocess,'run',return_value=SimpleNamespace(returncode=0))
         d.debug = True
 
+    def test_owner_exit_during_snapshot(self):
+        d = self.d
+        d.registrar = gmd.Registrar(None)
+        d.registrar._pid_cache[':1.4'] = 123
+        d.registrar._discovered[('app', 123)] = (1, (':1.4', '/bar'))
+        snapshot = json.loads(json.dumps(d.registrar.snapshot()))
+        d._ready = True
+        d._departed = set()
+        d._bus_name_vanished(':1.4', ':1.4', '')
+        d._cache_probe(d.generation, snapshot['caches'])
+        self.assertEqual(d.registrar._pid_cache, {})
+        self.assertEqual(d.registrar._discovered, {})
+        d.mapping = None
+        d._finish_probe(d.generation, None, [':1.4', '/bar'], None)
+        self.assertIsNone(d.reader)
+
+    def test_debug_survives_restart_until_disabled(self):
+        d = self.d
+        d.handle_command(dict(cmd='debug', enabled=True))
+        other = gmd.GlobalMenuDaemon(d.data_dir, '')
+        self.assertTrue(other.debug)
+        other.handle_command(dict(cmd='debug', enabled=False))
+        self.assertFalse(d.debug_flag.exists())
+        other.shutdown()
+
     def mapped(self, app):
         d = self.d
         d.app_id = d.window.app_id = app

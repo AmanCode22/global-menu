@@ -205,6 +205,7 @@ class GlobalMenuDaemon(object):
         self._stopping = self._ready = False
         self._initial_id = self._watch_id = self._resolve_id = 0
         self._death_watch = None
+        self._departed = None
         self.revisions = {}
         self.target = self.window = None
 
@@ -382,10 +383,12 @@ class GlobalMenuDaemon(object):
 
     def _bus_name_vanished(self, name, old, new):
         if self._ready and name and not new and self.registrar:
+            if self._departed is not None:
+                self._departed.add(str(name))
             self.registrar.registrations_died(str(name))
             if self.reader and name in (getattr(self.reader, 'sender', None),
                                         getattr(self.reader, 'bus_name', None)):
-                self.resolve()
+                self._schedule_resolve()
 
     def _on_wayland_watch(self, _fd, _condition):
         if self.wayland:
@@ -411,6 +414,7 @@ class GlobalMenuDaemon(object):
         return False
 
     def _heartbeat(self):
+        self.trace('heartbeat', registrar=self.registrar.owned)
         self.out.line({'type': 'ping', 't': int(time.time() * 1000)})
         return True
 
@@ -545,7 +549,9 @@ class GlobalMenuDaemon(object):
         self.mapping = (self.store.match(self._shortcut_identifiers())
                         if self.app_id and self.config['shortcutMenus'] else None)
         self.resolve_fallthrough(pending=True)
+        self._departed = None
         if self.app_id or not self.wayland:
+            self._departed = set()
             self.pending = self.worker.submit(self._probe, token, self.app_id,
                                self.registrar.snapshot(), bool(self.wayland))
         return False
@@ -595,11 +601,20 @@ class GlobalMenuDaemon(object):
     def _cache_probe(self, token, caches):
         if token == self.generation:
             self.registrar.restore_caches(caches)
+            # A snapshot can predate NameOwnerChanged, including the helper's
+            # own exit. Never resurrect its PID, negative or positive hits.
+            for name in self._departed or ():
+                self.registrar.registrations_died(name)
         return False
 
     def _finish_probe(self, token, target, match, gtk):
         if token != self.generation:
             return False
+        departed, self._departed = self._departed or (), None
+        if match and match[0] in departed:
+            match = None
+        if gtk and gtk['bus_name'] in departed:
+            gtk = None
         self.trace('probe_complete', niri=bool(target), registered_or_exported=bool(match), gtk=bool(gtk))
         self.target = target
         if target and target[1] != self.app_id:
@@ -989,7 +1004,7 @@ class GlobalMenuDaemon(object):
         for source in (self._heartbeat_id, self._initial_id, self._watch_id, self._resolve_id):
             if source:
                 GLib.source_remove(source)
-        if self._death_watch is not None:
+        if self._death_watch is not None and self.session.get_is_connected():
             self._death_watch.remove()
         if self.reader is not None:
             try:

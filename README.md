@@ -273,8 +273,15 @@ commands you intend to invoke. There is no fallback after a dispatch. Test on an
 
 ### Design notes and limits
 
-The native probe runs on a worker connection with short introspection calls
-and a generation check before publication. It adapts the PID and timeout
+The companion initializes D-Bus threading before starting other threads.
+Only the main connection attaches to GLib. The registrar starts after setup
+and tracks the current owner using signals and asynchronous GetMenus calls.
+Native and AT-SPI discovery run in disposable Python subprocesses with
+synchronous private connections. A single supervisor passes JSON snapshots,
+checks generation and focus, and reaps cancelled helpers. No live proxy,
+service object or GLib connection crosses that boundary. This adds process
+startup cost. Run `bash tests/stress.sh` for the
+[isolated bus test and desktop checklist](DESKTOP_REGRESSIONS.md). It adapts the PID and timeout
 ideas of [Orbit #36](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2)
 and immediate fallback behavior of [Orbit #35](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e)
 to the Python and Luau bridge. There is no GNOME extension dependency.

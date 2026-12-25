@@ -80,9 +80,15 @@ def ownership():
         until(lambda: external.pending is not None)
         if not external.hold:
             until(lambda: 42 in registrar.registrations)
-        remote.release_name(REGISTRAR_NAME)
+        if i % 4 == 3:
+            # Destroy the owner while the method reply is outstanding.
+            external.remove_from_connection()
+            remote.close()
+            remote = bus()
+        else:
+            remote.release_name(REGISTRAR_NAME)
         until(lambda: registrar.owned)
-        if external.hold:
+        if i % 4 == 1:
             external.pending([(99, remote.get_unique_name(), '/stale')])
         replies = []
         obj = remote.get_object(REGISTRAR_NAME, REGISTRAR_PATH, introspect=False)
@@ -91,7 +97,8 @@ def ownership():
                            error_handler=lambda e: replies.append(False))
         until(lambda: replies)
         assert replies == [True] and set(registrar.registrations) == {7}
-        external.remove_from_connection()
+        if i % 4 != 3:
+            external.remove_from_connection()
         remote.close()
         registrar.stop()
         registrar.stop()
@@ -309,6 +316,7 @@ def lifecycle(data):
                     raise
             assert child.returncode == 0 and not (data / 'daemon.pid').exists()
     assert 'debug_started' in log.read_text()
+    assert log.read_text().count('"heartbeat"') >= 6
     menu.remove_from_connection()
     external.remove_from_connection()
     remote.close()

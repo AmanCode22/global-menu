@@ -28,8 +28,18 @@ def run(request, current, guard=None):
     with subprocess.Popen([sys.executable, '-X', 'faulthandler', script],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
-            child.stdin.write(payload)
-            child.stdin.flush()
+            # A large snapshot can fill a pipe while the interpreter starts.
+            # Keep cancellation and the deadline active during the write too.
+            fd = child.stdin.fileno()
+            os.set_blocking(fd, False)
+            remaining = memoryview(payload)
+            while remaining:
+                require(current(), 'Cancelled')
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                if select.select([], [fd], [], .05)[1]:
+                    remaining = remaining[os.write(fd, remaining):]
+            os.set_blocking(fd, True)
             buffer = bytearray()
             while True:
                 require(current(), 'Cancelled')
