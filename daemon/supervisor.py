@@ -9,6 +9,11 @@ import time
 from compatibility import Refused, require
 
 
+class WorkerError(Exception):
+    def __init__(self, result):
+        self.details = result
+
+
 def unpack(node):
     if '_state' in node:
         node['_state'] = set(node['_state'])
@@ -51,7 +56,7 @@ def run(request, current, guard=None):
                 if 'refused' in result:
                     raise Refused(result['refused'])
                 if 'error' in result:
-                    raise RuntimeError(result['error'])
+                    raise WorkerError(result)
                 return result
         finally:
             if child.poll() is None:

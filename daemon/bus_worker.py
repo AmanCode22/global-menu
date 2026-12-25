@@ -86,5 +86,7 @@ if __name__ == '__main__':
     except Refused as exc:
         result = dict(refused=str(exc))
     except Exception as exc:
-        result = dict(error=type(exc).__name__)
+        import traceback
+        where = traceback.extract_tb(exc.__traceback__)[-1]
+        result = dict(error=type(exc).__name__, line=where.lineno, method=where.name)
     print(json.dumps(result, default=list), flush=True)

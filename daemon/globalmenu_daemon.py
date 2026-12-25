@@ -525,6 +525,7 @@ class GlobalMenuDaemon(object):
 
     def resolve(self):
         self.generation += 1
+        self.trace('resolve', registrations=len(self.registrar.registrations))
         self.revisions.clear()
         if self.pending is not None:
             self.pending.cancel()
@@ -576,7 +577,11 @@ class GlobalMenuDaemon(object):
                                     lambda: token == self.generation)
             match, gtk = result['match'], result['gtk']
             GLib.idle_add(self._cache_probe, token, result['caches'])
+        except supervisor.WorkerError as exc:
+            self.trace('probe_failed', **exc.details)
         except Exception as exc:
+            if token != self.generation:
+                return
             self.trace('probe_failed', error=type(exc).__name__)
             match = gtk = None
         GLib.idle_add(self._finish_probe, token, target, match, gtk)
@@ -614,7 +619,8 @@ class GlobalMenuDaemon(object):
                     return self._reader_changed_idle()
                 GLib.timeout_add(1200, self._late_check, reader)
                 return False
-            except Exception:
+            except Exception as exc:
+                self.trace('reader_failed', error=type(exc).__name__)
                 reader.stop()
                 self.reader = None
         return self.resolve_fallthrough()

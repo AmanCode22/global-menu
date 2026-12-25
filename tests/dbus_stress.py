@@ -96,6 +96,39 @@ def ownership():
     print('24 ownership cycles including delayed replies passed')
 
 
+def focus_changes(data):
+    from globalmenu_daemon import GlobalMenuDaemon
+    from waybridge import WaylandBridge, Toplevel
+    daemon = GlobalMenuDaemon(str(data), str(root / 'shortcuts/apps'))
+    daemon.out.line = lambda _msg: None  # never print the handshake
+    assert daemon.setup() and daemon.registrar.owned
+    bridge = WaylandBridge(on_focus=daemon._on_focus_changed)
+    daemon.wayland = daemon.fallback.wayland = bridge
+    bridge.manager_id = 1
+    daemon.debug = True
+    try:
+        for i in range(80):
+            window = Toplevel(i)
+            window.activated = True
+            window.app_id = 'org.test.Focus' + str(i % 2)
+            bridge.toplevels = {i: window}
+            bridge.focused_wid = i
+            bridge._enqueue('focus', None)
+            bridge.drain()
+            context.iteration(False)
+            time.sleep(.005)
+        log = data / 'menu-debug.jsonl'
+        until(lambda: any(row['event'] == 'probe_complete' and
+                          row['generation'] == daemon.generation for row in
+                          map(json.loads, log.read_text().splitlines())), 9)
+        assert daemon.window is window and daemon.app_id == window.app_id
+        daemon.resolve()
+    finally:
+        daemon.shutdown()
+        daemon.shutdown()
+    print('80 simulated focus events through WaylandBridge and real discovery passed')
+
+
 def post(hello, **data):
     conn = http.client.HTTPConnection('127.0.0.1', hello['port'], timeout=2)
     try:
@@ -147,6 +180,10 @@ def lifecycle(data):
                     until(heartbeat, 30)
                 post(hello, cmd='config')
                 time.sleep(.02)
+            except Exception:
+                if log.exists():
+                    print(log.read_text()[-2200:])
+                raise
             finally:
                 child.terminate()
                 try:
@@ -168,4 +205,5 @@ if __name__ == '__main__':
         os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, WAYLAND_DISPLAY='unavailable')
         os.environ.pop('NIRI_SOCKET', None)
         ownership()
+        focus_changes(Path(tmp))
         lifecycle(Path(tmp))
