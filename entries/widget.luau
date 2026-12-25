@@ -140,7 +140,7 @@ local function pillWidth(text, bold)
 end
 
 -- the width the menu strip may occupy: an explicit bar_max_width wins;
--- otherwise half of this bar's output width in logical px, clamped
+-- otherwise half of this bar's output width in logical px
 local function barBudget()
     if barWidget.isVertical() then return nil end
     local cfg = tonumber(noctalia.getConfig("bar_max_width")) or 0
@@ -155,15 +155,13 @@ local function barBudget()
         for _, output in ipairs(outputs) do
             if type(output) == "table" and output.width ~= nil and
                     (outName == nil or output.name == outName) then
-                local scale = tonumber(output.scale) or 1
-                if scale < 1 then scale = 1 end
-                logical = (tonumber(output.width) or 0) / scale
+                logical = tonumber(output.width) or 0
                 break
             end
         end
     end
     if logical == nil or logical <= 0 then return 640 end
-    return math.clamp(logical * 0.5, 300, 1000)
+    return logical * 0.5
 end
 
 -- split the menus into labels that fit and labels that overflow
