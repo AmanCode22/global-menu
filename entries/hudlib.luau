@@ -92,7 +92,7 @@ function M.leafRow(menu, item, showPath)
     if item.accel ~= nil and item.accel ~= "" then
         title = title .. "   (" .. item.accel .. ")"
     end
-    return { id = item.key, title = title, icon = menu.app, glyph = "menu-2" }
+    return { id = tostring(menu.id) .. ":" .. item.key, title = title, icon = menu.app, glyph = "menu-2" }
 end
 
 -- the leaf item record for a single tree node
@@ -152,7 +152,8 @@ end
 
 function M.activate(key)
     if key ~= nil and key ~= "" then
-        postCommand({ cmd = "activate", key = key })
+        local id, selection = key:match("^(%d+):(.+)$")
+        if id then postCommand({ cmd = "activate", id = tonumber(id), key = selection }) end
     end
 end
 

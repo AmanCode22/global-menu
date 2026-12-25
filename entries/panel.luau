@@ -105,6 +105,7 @@ local function appName()
 end
 
 local function postCommand(body)
+    body.id = data and data.id
     local port = getPort()
     if port == nil then return end
     noctalia.http({
@@ -198,6 +199,19 @@ local function buildAppMenu()
     items[#items + 1] = { label = "About " .. name, view = "__about__",
                           fontWeight = "bold" }
     items[#items + 1] = { separator = true }
+    if data and noctalia.getConfig("accessible_menus") == true then
+        local status = data.status or ""
+        if status ~= "" then
+            items[#items + 1] = { label = status, enabled = false }
+        end
+        if status == "Setting up" then
+            items[#items + 1] = { label = "Cancel discovery", action = { cmd = "clearMenu" } }
+        else
+            items[#items + 1] = { label = "Retry / refresh accessible menu", action = { cmd = "retryMenu" } }
+            items[#items + 1] = { label = "Clear accessible menu", action = { cmd = "clearMenu" } }
+        end
+        items[#items + 1] = { separator = true }
+    end
     items[#items + 1] = { label = "Minimize",
                           action = { cmd = "window", action = "minimize" },
                           enabled = tl and win.minimized ~= true }
@@ -340,12 +354,12 @@ local function activate(item, index)
     end
     if item.action ~= nil then
         -- synthetic command: window control or app-menu action
-        postCommand(item.action)
         panel.close()
+        postCommand(item.action)
         return
     end
-    postCommand({ cmd = "activate", key = item.key or item.label or "" })
     panel.close()
+    postCommand({ cmd = "activate", key = item.key or item.label or "" })
 end
 
 -- ----------------------------------------------------------------- render
@@ -508,6 +522,7 @@ end
 local function sourceText()
     local source = data ~= nil and data.source or nil
     if source == "dbusmenu" then return "Application menu (D-Bus)" end
+    if source == "atspi" then return "Accessibility cache" end
     if source == "gtk" then return "GTK menu bar" end
     if source == "shortcut" then return "Shortcut mapping" end
     if source == "fallback" then return "Built-in fallback" end

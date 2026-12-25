@@ -298,7 +298,7 @@ class Registrar(object):
 
     # ------------------------------------------------ unregistered menus
 
-    def discover_unregistered(self, app_id):
+    def discover_unregistered(self, app_id, focused_pid=None):
         """Qt applications on compositors without KDE's appmenu Wayland
         protocol hide their menubar and export it at /MenuBar/<n>, but
         never call RegisterWindow, so the registrar never hears of them.
@@ -310,11 +310,14 @@ class Registrar(object):
         as soon as its bus name vanishes (registrations_died), so refocusing
         the app does not repeat the ListNames/Introspect/GetLayout round."""
         now = time.monotonic()
-        cached = self._discovered.get(app_id)
+        self.deadline = now + 2
+        self.module = []
+        cache_key = (app_id, focused_pid) if focused_pid else app_id
+        cached = self._discovered.get(cache_key)
         if cached is not None:
             if now - cached[0] < DISCOVERED_TTL:
                 return cached[1]
-            del self._discovered[app_id]
+            del self._discovered[cache_key]
 
         exact, loose = self._wanted(app_id)
         if not exact and not loose:
@@ -330,6 +333,8 @@ class Registrar(object):
         # the menubar with more top-level menus wins
         best, rank = None, (0, 0)
         for name in names:
+            if time.monotonic() >= self.deadline:
+                return None
             name = str(name)
             if not name.startswith(':'):
                 continue
@@ -338,8 +343,10 @@ class Registrar(object):
             pid = self._sender_pid(name)
             if not pid:
                 continue
+            if focused_pid and pid != focused_pid:
+                continue
             identity = self._identity_for_pid(pid)
-            tier = 2 if identity & exact else 1 if identity & loose else 0
+            tier = 3 if focused_pid else 2 if identity & exact else 1 if identity & loose else 0
             if not tier:
                 continue
             found = False
@@ -348,35 +355,36 @@ class Registrar(object):
                 if count is None:
                     continue
                 found = True
+                if focused_pid and best and best != (name, path):
+                    return None
                 if (tier, count) > rank:
                     best, rank = (name, path), (tier, count)
             if not found:
                 # a hung or menu-less process: do not ask it again soon
                 self._no_menubar[name] = now
         if best:
-            self._discovered[app_id] = (now, best)
+            self._discovered[cache_key] = (now, best)
             self._log('unregistered menubar %s %s for %s'
                       % (best[0], best[1], app_id))
         return best
 
     def _menubar_paths(self, name):
+        from native_probe import inspect_owner, DBUSMENU
         try:
-            obj = self.session.get_object(name, '/MenuBar',
-                                          introspect=False)
-            xml = str(obj.Introspect(
-                    dbus_interface='org.freedesktop.DBus.Introspectable',
-                    timeout=1))
-        except dbus.exceptions.DBusException:
+            paths = inspect_owner(self.session, name, self.deadline)
+        except Exception:
             return []
-        return ['/MenuBar/' + node
-                for node in re.findall(r'<node name="(\d+)"', xml)]
+        for path, kind in paths:
+            if kind != DBUSMENU:
+                self.module.append((name, path))
+        return [p for p,k in paths if k == DBUSMENU]
 
     def _top_level_count(self, name, path):
         try:
             obj = self.session.get_object(name, path, introspect=False)
             layout = obj.GetLayout(0, 1, dbus.Array([], signature='s'),
                                    dbus_interface='com.canonical.dbusmenu',
-                                   timeout=1)
+                                   timeout=.5)
             return len(layout[1][2])
         except (dbus.exceptions.DBusException, IndexError, TypeError):
             return None

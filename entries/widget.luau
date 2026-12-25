@@ -255,7 +255,7 @@ local function render()
     local children = {}
 
     if showAppName() then
-        local tooltip = data.title
+        local tooltip = (data.title or name or "") .. " · " .. (data.source or "none")
         if tooltip == nil or tooltip == "" then tooltip = name end
         -- macOS style: the app name lights up while its own menu (or the
         -- About view reached from it) is open
@@ -272,7 +272,7 @@ local function render()
             tooltip = tooltip,
         }, {
             ui.label({
-                text = name,
+                text = data.status == "Setting up" and ("Setting up global menu for " .. name .. "…") or name,
                 fontWeight = "bold",
                 color = appActive and litForeground() or accentRole(),
             }),

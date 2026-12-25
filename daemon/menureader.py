@@ -125,7 +125,7 @@ class DbusMenuReader(BaseReader):
 
     def start(self):
         try:
-            obj = self.session.get_object(self.sender, self.menu_path)
+            obj = self.session.get_object(self.sender, self.menu_path, introspect=False)
             self.interface = dbus.Interface(obj, 'com.canonical.dbusmenu')
             for signal, handler in (
                     ('ItemsPropertiesUpdated', self.on_actions_changed),
@@ -142,6 +142,7 @@ class DbusMenuReader(BaseReader):
         try:
             self.results = self.interface.GetLayout(
                     0, -1, dbus.Array(signature='s'), timeout=CLIENT_TIMEOUT)
+            self.clear()
             self.collect_entries(self.results[1])
         except dbus.exceptions.DBusException:
             traceback.print_exc()
@@ -166,7 +167,7 @@ class DbusMenuReader(BaseReader):
         menu_item = DbusAppMenuItem(item, labels)
         menu_path = labels
 
-        if 'children-display' in item[1]:
+        if 'children-display' in item[1] and not item[2]:
             item_id = item[0]
             try:
                 self.interface.AboutToShow(item_id, timeout=CLIENT_TIMEOUT)

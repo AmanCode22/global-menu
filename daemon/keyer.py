@@ -89,7 +89,7 @@ class Keyer(object):
             timer.daemon = True
             timer.start()
         else:
-            self._type(mods, key)
+            return self._type(mods, key)
         return True
 
     def activate_action(self, bus_name, object_path, action, target=None,
@@ -132,7 +132,7 @@ class Keyer(object):
         except Exception as exc:
             self._log('action %r failed on %s: %s'
                       % (action, bus_name, exc))
-        self._fallback_type(fallback_accel)
+        # Delivery is uncertain after a call. Never send a second command.
 
     def _fallback_type(self, accel):
         if accel:
@@ -151,8 +151,9 @@ class Keyer(object):
                         argv, capture_output=True, timeout=5)
         except (OSError, subprocess.SubprocessError) as exc:
             self._log('wtype failed: %s' % exc)
-            return
+            return False
         if result.returncode != 0:
             self._log('wtype exit %d: %s' % (
                     result.returncode,
                     result.stderr.decode('utf-8', 'replace').strip()))
+        return result.returncode == 0

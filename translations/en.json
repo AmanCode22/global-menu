@@ -8,6 +8,10 @@
       "label": "Shortcut menus",
       "description": "Show curated menus for applications that export none. Clicking an item sends its keyboard shortcut to the window (needs wtype)."
     },
+    "accessible_menus": {
+      "label": "Accessible menus (experimental)",
+      "description": "Learn menus once on niri and allow mapped AccessKit commands. May open menus and send keys. Requires an enabled accessibility bus."
+    },
     "fallback_menus": {
       "label": "Fallback menus",
       "description": "Show window and session actions when the application exports no menu at all."

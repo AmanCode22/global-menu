@@ -49,6 +49,11 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import copy
+from concurrent.futures import ThreadPoolExecutor
+import accessible
+from compatibility import Cache, Refused, require, focus, comm
+from native_probe import inspect_owner, DBUSMENU
 from fallback import FallbackMenu                 # noqa: E402
 from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
@@ -78,11 +83,11 @@ class StdoutBridge(object):
             sys.stdout.write(data + '\n')
             sys.stdout.flush()
 
-    def emit_menu(self, app_id, title, source, tree, app_name=''):
+    def emit_menu(self, app_id, title, source, tree, app_name='', status=''):
         self.tree_seq += 1
         header = {'type': 'menu', 'app': app_id or '', 'title': title or '',
                   'appName': app_name or '', 'source': source,
-                  'id': self.tree_seq}
+                  'id': self.tree_seq, 'status': status}
         try:
             body = json.dumps(tree)
         except (TypeError, ValueError):
@@ -179,6 +184,11 @@ class CommandServer(BaseHTTPRequestHandler):
         self._reply({'ok': True})
 
 
+def enabled_key(tree, key):
+    return any(n.get('enabled') and (n.get('key') == key or
+               enabled_key(n.get('children', []), key)) for n in tree)
+
+
 class GlobalMenuDaemon(object):
 
     def __init__(self, data_dir, shortcuts_dir, verbose=False):
@@ -206,7 +216,10 @@ class GlobalMenuDaemon(object):
         self._app_names = {}
         self._last_window_state = None
 
-        self.config = {'shortcutMenus': True, 'fallbackMenus': True}
+        self.generation = 0
+        self.status = ''
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.config = {'accessibleMenus': False, 'shortcutMenus': True, 'fallbackMenus': True}
         self._http = None
         self._heartbeat_id = 0
         self._resolving = False
@@ -362,7 +375,7 @@ class GlobalMenuDaemon(object):
                 stored = json.load(handle)
             if isinstance(stored, dict):
                 self.config.update({k: bool(stored[k]) for k in
-                                    ('shortcutMenus', 'fallbackMenus')
+                                    ('shortcutMenus', 'fallbackMenus', 'accessibleMenus')
                                     if k in stored})
         except (OSError, ValueError):
             pass
@@ -389,10 +402,19 @@ class GlobalMenuDaemon(object):
 
     def handle_command(self, request):
         cmd = request.get('cmd')
-        if cmd == 'activate':
+        if cmd in ('activate', 'retryMenu', 'clearMenu') and request.get('id') != self.out.tree_seq:
+            return
+        if cmd in ('retryMenu', 'clearMenu') and self.app_id:
+            cache = Cache(self.data_dir, self.app_id)
+            if cmd == 'retryMenu':
+                cache.path.unlink(missing_ok=True)
+            else:
+                cache.write('Cleared')
+            self.resolve()
+        elif cmd == 'activate':
             self.activate(request.get('key', ''))
         elif cmd == 'config':
-            for key in ('shortcutMenus', 'fallbackMenus'):
+            for key in ('shortcutMenus', 'fallbackMenus', 'accessibleMenus'):
                 if key in request:
                     self.config[key] = bool(request[key])
             self._save_config()
@@ -416,139 +438,186 @@ class GlobalMenuDaemon(object):
     # -------------------------------------------------------------- resolve
 
     def resolve(self):
-        app_id, title = (None, None)
-        toplevels_available = False
-        if self.wayland:
-            toplevels_available = self.wayland.has_toplevels()
-            app_id, title = self.wayland.focused_summary()
+        self.generation += 1
+        token = self.generation
+        if self.reader:
+            self.reader.stop()
+        self.reader = None
+        self.target = None
+        self.status = ''
+        self.app_id, self.app_title = (self.wayland.focused_summary()
+                                       if self.wayland else (None, None))
+        self.window = self.wayland.focused_window() if self.wayland else None
+        self.app_name = self._display_app_name(self.app_id)
+        self.mapping = (self.store.match(self._shortcut_identifiers())
+                        if self.app_id and self.config['shortcutMenus'] else None)
+        self.resolve_fallthrough(pending=True)
+        if self.app_id or not self.wayland:
+            self.worker.submit(self._probe, token, self.app_id,
+                               dict(self.registrar.registrations))
+        return False
 
-        match = self.registrar.match(app_id, title, toplevels_available) \
-                if self.registrar else None
-        if match is None and self.registrar and app_id:
-            match = self.registrar.discover_unregistered(app_id)
-
-        source = None
-        reader = None
-
-        if match:
-            sender, path = match
-            reader = DbusMenuReader(self.session, sender, path,
-                                    on_changed=self._reader_changed)
-            source = 'dbusmenu'
-        else:
-            probed = self.gtk_probe.discover(app_id) if app_id else None
-            if probed:
-                reader = GtkMenuReader(
-                        self.session, probed['bus_name'], probed['app_path'],
-                        probed['win_path'], probed['menubar_path'],
-                        probed['appmenu_path'],
-                        on_changed=self._reader_changed)
-                source = 'gtk'
-
-        if self.reader is not None and self.reader is not reader:
+    def _probe(self, token, app, registrations):
+        if token != self.generation:
+            return
+        target = match = gtk = None
+        try:
+            target = focus()
+            require(not target or target[1] == app)
+            pid = target[2] if target else None
+            if pid and comm(pid).startswith('xwayland-satell'):
+                pid = None
+            bus = dbus.SessionBus(private=True)
             try:
-                self.reader.stop()
-            except Exception:
-                pass
-        self.reader = reader
-        self.source_name = source or 'none'
-        self.app_id = app_id
-        self.app_title = title
-        self.app_name = self._display_app_name(app_id)
-        self.shortcut_actions = {}
-        self.last_tree = []
+                probe = copy.copy(self.registrar)
+                probe.session = bus
+                probe.registrations = registrations
+                for attr in ('_pid_cache','_discovered','_no_menubar'):
+                    setattr(probe, attr, getattr(probe, attr).copy())
+                if pid:
+                    hits = [r for r in registrations.values()
+                            if probe._sender_pid(r.sender) == pid]
+                    if len(hits) == 1:
+                        match = hits[0].sender, hits[0].menu_path
+                else:
+                    match = probe.match(app, '', bool(self.wayland))
+                if match:
+                    owner = str(bus.get_name_owner(match[0]))
+                    paths = inspect_owner(bus, owner, time.monotonic()+2, match[1])
+                    match = (owner, match[1]) if (match[1], DBUSMENU) in paths else None
+                if not match and app:
+                    match = probe.discover_unregistered(app, pid)
+                    if not match and len(probe.module) == 1:
+                        owner, path = probe.module[0]
+                        gtk = dict(bus_name=owner, app_path='/org/appmenu/gtk',
+                                   win_path='/org/appmenu/gtk/window',
+                                   menubar_path=path, appmenu_path=None)
+                    if not match and not gtk:
+                        gtk = GtkProbe(bus).discover(app)
+                        if gtk:
+                            owner = str(bus.get_name_owner(gtk['bus_name']))
+                            if pid and probe._sender_pid(owner) != pid:
+                                gtk = None
+                            else:
+                                gtk['bus_name'] = owner
+                GLib.idle_add(self._cache_probe, token, probe)
+            finally:
+                bus.close()
+        except Exception:
+            match = gtk = None
+        GLib.idle_add(self._finish_probe, token, target, match, gtk)
 
-        if reader is not None:
+    def _cache_probe(self, token, probe):
+        if token == self.generation:
+            for attr in ('_pid_cache','_discovered','_no_menubar'):
+                setattr(self.registrar, attr, getattr(probe, attr))
+        return False
+
+    def _finish_probe(self, token, target, match, gtk):
+        if token != self.generation:
+            return False
+        self.target = target
+        reader = None
+        if match:
+            reader = DbusMenuReader(self.session, *match, on_changed=self._reader_changed)
+        elif gtk:
+            reader = GtkMenuReader(self.session, **gtk, on_changed=self._reader_changed)
+        if reader:
+            self.reader = reader
+            self.native_source = 'dbusmenu' if match else 'gtk'
             try:
                 reader.start()
                 reader.refresh()
                 if not reader.empty():
-                    self.last_tree = self.tree_payload(reader)
-                    self.emit_current()
-                    return False
-                # menu source exists but exports nothing yet; give it a
-                # short grace period before falling through
-                GLib.timeout_add(1200, self._late_check, reader, source)
+                    return self._reader_changed_idle()
+                GLib.timeout_add(1200, self._late_check, reader)
                 return False
             except Exception:
-                self.log('reader failed for %s' % app_id)
-                try:
-                    reader.stop()
-                except Exception:
-                    pass
-                if self.reader is reader:
-                    self.reader = None
-                self.source_name = 'none'
+                reader.stop()
+                self.reader = None
+        return self.resolve_fallthrough()
 
-        if app_id:
-            if self.config['shortcutMenus']:
-                mapping = self.store.match(self._shortcut_identifiers())
-                if mapping and mapping.get('blank'):
-                    self.emit_current()
-                    return False
-                if mapping:
-                    tree, actions = self.store.build_tree(mapping)
-                    if tree:
-                        self.source_name = 'shortcut'
-                        self.last_tree = tree
-                        self.shortcut_actions = actions
-                        self.emit_current()
-                        return False
+    def _late_check(self, reader):
+        if reader is self.reader and reader.empty():
+            return self.resolve_fallthrough()
+        return False
+
+    def resolve_fallthrough(self, pending=False):
+        self.last_tree, self.shortcut_actions = [], {}
+        self.source_name = 'none'
+        if self.mapping:
+            if not self.mapping.get('blank'):
+                self.last_tree, self.shortcut_actions = self.store.build_tree(self.mapping)
+                self.source_name = 'shortcut'
+        elif self.app_id:
             if self.config['fallbackMenus']:
-                tree, actions = self.fallback.build_tree()
-                if tree:
-                    self.source_name = 'fallback'
-                    self.last_tree = tree
-                    self.fallback.actions = actions
-                    self.emit_current()
-                    return False
-
+                self.last_tree, self.fallback.actions = self.fallback.build_tree()
+                self.source_name = 'fallback'
+            if not pending and self.config['accessibleMenus']:
+                self._accessible_menu()
         self.emit_current()
         return False
 
-    def _late_check(self, reader, source):
-        if self.reader is not reader:
-            return False
-        if reader.empty():
-            self.resolve_fallthrough()
-        else:
-            self.last_tree = self.tree_payload(reader)
-            self.emit_current()
-        return False
+    def _accessible_menu(self):
+        try:
+            cache = Cache(self.data_dir, self.app_id)
+            record = cache.read()
+            if record is None:
+                cache.write('Interrupted')
+                self.status = 'Setting up'
+                self.worker.submit(self._access, self.generation, self.target, cache, None)
+            else:
+                self.status = record['status']
+                if self.status == 'Ready':
+                    actions = {}
+                    tree = accessible.render(record['menus'], actions)
+                    require(tree)
+                    self.last_tree, self.shortcut_actions = tree, actions
+                    self.source_name = 'atspi'
+        except Exception:
+            self.status = 'Refresh required'
 
-    def resolve_fallthrough(self):
-        """The live reader produced nothing; replace it with lower sources."""
-        self.app_id, self.app_title = (None, None)
-        if self.wayland:
-            self.app_id, self.app_title = self.wayland.focused_summary()
-        self.app_name = self._display_app_name(self.app_id)
-        app_id = self.app_id
-        if self.reader is not None:
+    def _guard(self, token, target):
+        require(token == self.generation and self.window and self.window.activated
+                and self.window is self.wayland.focused_window(), 'Cancelled')
+        require(target == focus() and token == self.generation, 'Cancelled')
+
+    def _access(self, token, target, cache, entry):
+        guard = lambda: self._guard(token, target)
+        status, menus = 'Discovery failed', None
+        try:
+            guard()
+            require(target and sum(w.app_id == self.app_id
+                    for w in list(self.wayland.toplevels.values())) == 1, 'Ambiguous window')
+            session = accessible.Session(target, guard, self.keyer)
             try:
-                self.reader.stop()
+                if cache:
+                    menus = session.learn()
+                    accessible.render(menus, {})
+                    guard()
+                elif isinstance(entry, dict):
+                    session.control(entry['accesskit'])
+                else:
+                    session.activate(entry)
+                status = 'Ready'
+            finally:
+                session.cleanup()
+        except Refused as exc:
+            status = str(exc)
+        except Exception:
+            status = 'Discovery failed' if cache else 'Refresh required'
+        GLib.idle_add(self._access_done, token, cache, status, menus)
+
+    def _access_done(self, token, cache, status, menus):
+        if token != self.generation:
+            return False
+        if cache:
+            try:
+                cache.write(status, menus if status == 'Ready' else None)
+                return self.resolve_fallthrough()
             except Exception:
-                pass
-            self.reader = None
-        if app_id and self.config['shortcutMenus']:
-            mapping = self.store.match(self._shortcut_identifiers())
-            if mapping and not mapping.get('blank'):
-                tree, actions = self.store.build_tree(mapping)
-                if tree:
-                    self.source_name = 'shortcut'
-                    self.last_tree = tree
-                    self.shortcut_actions = actions
-                    self.emit_current()
-                    return False
-        if self.config['fallbackMenus']:
-            tree, actions = self.fallback.build_tree()
-            if tree:
-                self.source_name = 'fallback'
-                self.last_tree = tree
-                self.fallback.actions = actions
-                self.emit_current()
-                return False
-        self.source_name = 'none'
-        self.last_tree = []
+                status = 'Refresh required'
+        self.status = status
         self.emit_current()
         return False
 
@@ -563,6 +632,10 @@ class GlobalMenuDaemon(object):
 
     def _reader_changed_idle(self):
         if self.reader is not None and not self.reader.empty():
+            if self.source_name != self.native_source:
+                self.generation += 1
+                self.status = ''
+            self.source_name = self.native_source
             self.last_tree = self.tree_payload(self.reader)
             self.emit_current()
         return False
@@ -577,40 +650,52 @@ class GlobalMenuDaemon(object):
     # ------------------------------------------------------------- activate
 
     def activate(self, key):
-        key = str(key)
+        token = self.generation
+        def restored(remaining):
+            if token != self.generation:
+                return False
+            if self.window and not self.window.activated:
+                if remaining:
+                    GLib.timeout_add(40, restored, remaining-1)
+                return False
+            try:
+                self._guard(token, self.target)
+                self._dispatch(str(key))
+            except Exception:
+                self.status = 'Cancelled'
+                self.emit_current()
+            return False
+        GLib.timeout_add(60, restored, 10)
+
+    def _dispatch(self, key):
         source = self.source_name
-        if source == 'dbusmenu' or source == 'gtk':
-            if self.reader is not None:
-                if self.reader.activate(key):
-                    GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS,
-                                     self._reemit_after_activate)
-        elif source == 'shortcut':
+        if source in ('dbusmenu', 'gtk'):
+            reader = self.reader
+            old = reader.actions.get(key)
+            target = getattr(reader, 'targets', {}).get(key)
+            reader.refresh()
+            require(old is not None and reader.actions.get(key) == old
+                    and getattr(reader, 'targets', {}).get(key) == target)
+            require(enabled_key(self.tree_payload(reader), key))
+            self._guard(self.generation, self.target)
+            if reader.activate(key):
+                GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
+        elif source in ('shortcut', 'atspi'):
             entry = self.shortcut_actions.get(key)
-            if entry:
-                accel = entry.get('accel') or ''
-                action = entry.get('action') or ''
-                if action and self.app_id and '.' in self.app_id:
-                    # activate on the application's own action bus; the
-                    # keyer falls back to typing the accelerator if the
-                    # app refuses the action or has no action bus
-                    app_path = '/' + self.app_id.replace('.', '/')
-                    # the plugin closes its panel first; give focus a
-                    # moment to land back on the window before firing
-                    self.keyer.activate_action(
-                            self.app_id, app_path, action,
-                            target=entry.get('target'),
-                            fallback_accel=accel, delay_ms=250)
-                elif accel:
-                    # the plugin closes its panel first; give focus a
-                    # moment to land back on the window before typing
-                    self.keyer.send(accel, delay_ms=250)
+            require(entry)
+            if source == 'atspi' or 'accesskit' in entry:
+                require(self.config['accessibleMenus'])
+                self.worker.submit(self._access, self.generation, self.target, None, entry)
+            elif entry.get('action') and '.' in self.app_id:
+                self.keyer.activate_action(self.app_id, '/' + self.app_id.replace('.', '/'),
+                                           entry['action'], target=entry.get('target'))
+            elif entry.get('accel'):
+                require(self.keyer.send(entry['accel']))
         elif source == 'fallback':
             action = self.fallback.actions.get(key)
             if action:
-                kind, name = action
-                self.fallback.execute(kind, name)
-                GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS,
-                                 self._reemit_after_activate)
+                self.fallback.execute(*action)
+                GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
 
     def _reemit_after_activate(self):
         if self.reader is not None:
@@ -631,7 +716,7 @@ class GlobalMenuDaemon(object):
         source = self.source_name if self.last_tree else 'none'
         _add_accel_labels(self.last_tree)
         self.out.emit_menu(app, title, source, self.last_tree,
-                           self.app_name or '')
+                           self.app_name or '', self.status)
 
     # ------------------------------------------------------------------ run
 
@@ -650,6 +735,8 @@ class GlobalMenuDaemon(object):
             self.shutdown()
 
     def shutdown(self):
+        self.generation += 1
+        self.worker.shutdown(wait=False, cancel_futures=True)
         if self.reader is not None:
             try:
                 self.reader.stop()

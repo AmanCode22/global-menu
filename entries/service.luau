@@ -91,6 +91,7 @@ local function onLine(line)
             cmd = "config",
             shortcutMenus = noctalia.getConfig("shortcut_menus") == true,
             fallbackMenus = noctalia.getConfig("fallback_menus") == true,
+        accessibleMenus = noctalia.getConfig("accessible_menus") == true,
         }))
     elseif kind == "menu" then
         lastPingMs = noctalia.nowMs()
@@ -107,7 +108,7 @@ local function onLine(line)
                 local menu = {
                     app = msg.app, title = msg.title,
                     appName = msg.appName,
-                    source = msg.source, id = msg.id,
+                    status = msg.status, source = msg.source, id = msg.id,
                 }
                 pendingChunks.menu = menu
                 local raw = table.concat(pendingChunks.body, "")
@@ -125,7 +126,7 @@ local function onLine(line)
             publish({
                 app = msg.app, title = msg.title,
                 appName = msg.appName,
-                source = msg.source, tree = msg.tree or {}, id = msg.id,
+                status = msg.status, source = msg.source, tree = msg.tree or {}, id = msg.id,
             })
         end
     elseif kind == "ping" then
@@ -237,6 +238,7 @@ function onConfigChanged()
         cmd = "config",
         shortcutMenus = noctalia.getConfig("shortcut_menus") == true,
         fallbackMenus = noctalia.getConfig("fallback_menus") == true,
+        accessibleMenus = noctalia.getConfig("accessible_menus") == true,
     }))
 end
 
