@@ -335,7 +335,7 @@ class Registrar(object):
         # the menubar with more top-level menus wins
         best, rank = None, (0, 0)
         for name in names:
-            if time.monotonic() >= self.deadline:
+            if getattr(self, 'cancelled', lambda: False)() or time.monotonic() >= self.deadline:
                 return None
             name = str(name)
             if not name.startswith(':'):
@@ -512,11 +512,35 @@ class GtkProbe(object):
         xml = self._introspect(bus_name, win_dir)
         if not xml:
             return None
-        for number in re.findall(r'name=["\'](\d+)["\']', xml):
-            candidate = win_dir + '/' + number
+        numbers = re.findall(r'name=["\'](\d+)["\']', xml)
+        if len(numbers) == 1:
+            candidate = win_dir + '/' + numbers[0]
             if self._introspect(bus_name, candidate) is not None:
                 return candidate
+        if 1 < len(numbers) <= 12:
+            return self.active_window(bus_name, win_dir, numbers)
         return None
+
+    def active_window(self, bus_name, win_dir, numbers):
+        """Some applications expose a boolean win.is-active GAction."""
+        active = []
+        deadline = time.monotonic() + .5
+        for number in numbers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            path = win_dir + '/' + number
+            try:
+                obj = self.session.get_object(bus_name, path, introspect=False)
+                actions = dbus.Interface(obj, 'org.gtk.Actions')
+                _, _, state = actions.Describe('is-active', timeout=remaining)
+                if len(state) != 1 or not isinstance(state[0], dbus.Boolean):
+                    return None
+                if state[0]:
+                    active.append(path)
+            except dbus.exceptions.DBusException:
+                return None
+        return active[0] if len(active) == 1 else None
 
     def _find_menu_paths(self, bus_name, app_path):
         candidates = []
@@ -547,7 +571,7 @@ class GtkProbe(object):
         try:
             obj = self.session.get_object(bus_name, path)
             iface = dbus.Interface(obj, INTROSPECT_IFACE)
-            return str(iface.Introspect(timeout=2))
+            return str(iface.Introspect(timeout=.5))
         except (dbus.exceptions.DBusException, ValueError):
             # ValueError: the app id yields an invalid object path
             return None

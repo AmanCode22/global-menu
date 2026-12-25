@@ -148,7 +148,8 @@ def poll(read, timeout=.35):
 
 
 class Session:
-    def __init__(self, target, guard, keyer):
+    def __init__(self, target, guard, keyer, cancelled=lambda: False):
+        self.cancelled = cancelled
         self.app, pid = target[1:3]
         self.work = self.app.lower().replace(' ', '') == WORK
         self.guard, self.keyer = guard, keyer
@@ -163,6 +164,13 @@ class Session:
         finally:
             session.close()
         self.bus = dbus.bus.BusConnection(str(address))
+        try:
+            self._select_root(pid)
+        except Exception:
+            self.bus.close()
+            raise
+
+    def _select_root(self, pid):
         registry = ('org.a11y.atspi.Registry', '/org/a11y/atspi/accessible/root')
         roots = []
         for ref in self.kids(registry):
@@ -171,6 +179,8 @@ class Session:
                                   'GetConnectionUnixProcessID', ref[0], iface='org.freedesktop.DBus')
                 if matches(self.app, pid, int(owner)):
                     roots.append(ref)
+            except Refused:
+                raise
             except dbus.exceptions.DBusException:
                 continue
         require(len(roots) == 1, 'Ambiguous window')
@@ -451,6 +461,12 @@ class Session:
             self.reveal()
             poll(lambda: self.at(menus[0]['bar']))
         for node in menus:
+            if not node.get('bar'):
+                # Pre-upgrade records did not bind routes to a menu bar.
+                raise Refused('Refresh required')
+            if node.get('hidden') and not reveal:
+                continue
+            require(node['route'][:-1] == node['bar'] and self.role(self.at(node['bar'])) == 34)
             visit(node)
         return menus
 
@@ -462,10 +478,14 @@ class Session:
             poll(lambda: self.at(head['bar']))
         if 'bar' in head:
             require(head['route'][:-1] == head['bar'] and self.role(self.at(head['bar'])) == 34)
-        for parent in chain[:-1]:
+        for level,parent in enumerate(chain[:-1]):
             ref = self.resolve(parent)
             require(ENABLED in self.state(ref))
-            if parent.get('lazy') or ('bar' not in head and (self.work or self.app == NOTION)):
+            lazy = parent.get('lazy') or ('bar' not in head and (self.work or self.app == NOTION))
+            if not lazy:
+                child = chain[level + 1]
+                lazy = SHOWING not in self.state(self.resolve(child))
+            if lazy:
                 self.open(parent)
                 if 'popup' in parent:
                     poll(lambda: self.popup(parent, parent['popup']))

@@ -231,6 +231,81 @@ class Platform(unittest.TestCase):
             self.assertEqual(run.call_args.args[0],['wtype']+['-k','Down']*5)
             run.assert_called_once()
 
+    def test_same_id_native_dispatch(self):
+        d = gmd.GlobalMenuDaemon('/unused','')
+        d.app_id = 'example'
+        d.wayland = Mock(toplevels={1:Mock(app_id='example'),2:Mock(app_id='example')})
+        d.target = (2,'example',40,'123')
+        d.source_name = 'dbusmenu'
+        d.reader = Mock(sender=':1.77',actions={'Print':34},targets={})
+        d.registrar = Mock()
+        d.registrar._sender_pid.return_value = 40
+        d.tree_payload = Mock(return_value=[dict(key='Print',enabled=True)])
+        d._guard = Mock()
+        with patch.object(gmd,'comm',return_value='native'), patch.object(
+                gmd,'unique_process_window',return_value=True), patch('compatibility.comm',return_value='native'):
+            d._dispatch('Print')
+            d.registrar._sender_pid.return_value = 41
+            self.assertRaises(Refused,d._dispatch,'Print')
+        d.reader.activate.assert_called_once_with('Print')
+
+    def test_gtk_action_proof(self):
+        import resolver
+        probe = resolver.GtkProbe(Mock())
+        with patch.object(resolver.dbus,'Interface',create=True) as interface, patch.object(
+                resolver.dbus,'Boolean',bool,create=True):
+            describe = interface.return_value.Describe
+            describe.side_effect = [(True,'',[False]),(True,'',[True])]
+            self.assertEqual(probe.active_window('owner','/window',['2','3']),'/window/3')
+            describe.side_effect = [(True,'',[True]),(True,'',[True])]
+            self.assertIsNone(probe.active_window('owner','/window',['2','3']))
+
+    def test_panel_focus_return_and_switch(self):
+        d = gmd.GlobalMenuDaemon('/unused','')
+        d.target = None
+        d.window = Mock(activated=False)
+        d.wayland = Mock()
+        d.wayland.focused_window.return_value = d.window
+        d._dispatch = Mock()
+        queue = []
+        def timer(delay, fn, *args):
+            queue.append(lambda:fn(*args))
+        with patch.object(gmd.GLib,'timeout_add',timer),patch.object(gmd,'focus',return_value=None):
+            d.activate('A')
+            queue.pop()()
+            d._dispatch.assert_not_called()
+            d.window.activated = True
+            queue.pop()()
+            d.activate('B')
+            d.generation += 1
+            queue.pop()()
+        d._dispatch.assert_called_once_with('A')
+
+    def test_cleanup_switch(self):
+        s = object.__new__(a.Session)
+        s.guard = Mock(side_effect=Refused('Cancelled'))
+        s.opened = True
+        s.bus = Mock()
+        s.keyer = Mock()
+        self.assertRaises(Refused,s.cleanup)
+        s.keyer.send.assert_not_called()
+        s.bus.close.assert_called_once()
+
+    def test_live_failure_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = gmd.GlobalMenuDaemon(tmp,'')
+            d.app_id = 'example'
+            d.emit_current = Mock()
+            d.target = None
+            d.worker = Mock()
+            d._accessible_menu()
+            d.generation += 1
+            cache = gmd.Cache(tmp,d.app_id)
+            d._access_done(0,cache,'Ready',[])
+            self.assertEqual(cache.read()['status'],'Interrupted')
+            d._accessible_menu()
+            d.worker.submit.assert_called_once()
+
     def test_pending_cancel(self):
         d = gmd.GlobalMenuDaemon('/unused','')
         d.pending = old = Mock()

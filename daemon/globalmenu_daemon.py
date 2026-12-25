@@ -20,10 +20,11 @@ Menus come from (in order of preference, per focused application):
   2. org.gtk.Menus           (GTK applications exporting a menubar)
   3. shortcut mappings       (curated menus whose items activate GTK
                              actions or synthesize keystrokes)
-  4. fallback                (window + session actions)
+  4. accessibility           (opt-in, niri only)
+  5. fallback                (window + session actions)
 
-Window tracking uses wlr-foreign-toplevel-management only - no
-compositor-specific IPC anywhere.
+Window tracking uses wlr-foreign-toplevel-management with additional
+focus validation through niri IPC when available.
 """
 
 import argparse
@@ -491,6 +492,7 @@ class GlobalMenuDaemon(object):
             try:
                 probe = copy.copy(self.registrar)
                 probe.session = bus
+                probe.cancelled = lambda: token != self.generation
                 probe.registrations = registrations
                 for attr in ('_pid_cache','_discovered','_no_menubar'):
                     setattr(probe, attr, getattr(probe, attr).copy())
@@ -505,8 +507,12 @@ class GlobalMenuDaemon(object):
                     owner = str(bus.get_name_owner(match[0]))
                     paths = inspect_owner(bus, owner, time.monotonic()+2, match[1])
                     match = (owner, match[1]) if (match[1], DBUSMENU) in paths else None
+                if probe.cancelled():
+                    return
                 if not match and app:
                     match = probe.discover_unregistered(app, pid)
+                    if probe.cancelled():
+                        return
                     if not match and len(probe.module) == 1:
                         owner, path = probe.module[0]
                         gtk = dict(bus_name=owner, app_path='/org/appmenu/gtk',
@@ -630,8 +636,8 @@ class GlobalMenuDaemon(object):
                 time.sleep(.04)
             guard()
             require(target and unique_process_window(target), 'Ambiguous window')
-            session = accessible.Session(target, guard, self.keyer)
-            session.cancelled = lambda: token != self.generation
+            session = accessible.Session(target, guard, self.keyer,
+                                         cancelled=lambda: token != self.generation)
             try:
                 if cache:
                     menus = session.learn()
@@ -727,8 +733,14 @@ class GlobalMenuDaemon(object):
                 self.wayland.toplevels.values()))
             if self.target and not comm(self.target[2]).startswith('xwayland-satell'):
                 owner = reader.sender if source == 'dbusmenu' else reader.bus_name
-                require(unique_process_window(self.target) and
-                        matches(self.app_id, self.target[2], self.registrar._sender_pid(owner)),
+                require(matches(self.app_id, self.target[2], self.registrar._sender_pid(owner)),
+                        'Ambiguous window')
+                if not unique_process_window(self.target):
+                    require(source == 'gtk', 'Ambiguous window')
+                    action = reader.actions.get(key, '')
+                    require(action.startswith('app.') or (
+                        action.startswith('win.') and reader.win_path and
+                        self.gtk_probe._find_window_path(owner, reader.app_path) == reader.win_path),
                         'Ambiguous window')
             else:
                 require(same_app == 1, 'Ambiguous window')
@@ -744,6 +756,8 @@ class GlobalMenuDaemon(object):
         elif source in ('shortcut', 'atspi'):
             entry = self.shortcut_actions.get(key)
             require(entry)
+            if source == 'atspi':
+                require(enabled_key(self.last_tree, key))
             if source == 'atspi' or 'accesskit' in entry:
                 require(self.config['accessibleMenus'])
                 if self.access_busy:
