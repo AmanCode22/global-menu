@@ -106,6 +106,7 @@ end
 
 local function postCommand(body)
     body.id = data and data.id
+    panel.close()
     local port = getPort()
     if port == nil then return end
     noctalia.http({
@@ -354,11 +355,9 @@ local function activate(item, index)
     end
     if item.action ~= nil then
         -- synthetic command: window control or app-menu action
-        panel.close()
         postCommand(item.action)
         return
     end
-    panel.close()
     postCommand({ cmd = "activate", key = item.key or item.label or "" })
 end
 

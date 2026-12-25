@@ -264,10 +264,12 @@ class Registrar(object):
         for wanted in (exact, loose):
             if not wanted:
                 continue
-            for registration in self.registrations.values():
-                if self._identity_for(registration) & wanted:
-                    best = registration
-                    break
+            candidates = [r for r in self.registrations.values()
+                          if self._identity_for(r) & wanted]
+            if len(candidates) > 1:
+                return None
+            if candidates:
+                best = candidates[0]
             if best is not None:
                 break
 
@@ -359,7 +361,7 @@ class Registrar(object):
                     return None
                 if (tier, count) > rank:
                     best, rank = (name, path), (tier, count)
-            if not found:
+            if not found and not self.module:
                 # a hung or menu-less process: do not ask it again soon
                 self._no_menubar[name] = now
         if best:

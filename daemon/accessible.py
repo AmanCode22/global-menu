@@ -32,6 +32,17 @@ def command(label):
     return name if name in COMMANDS else None
 
 
+def accelerator(label, actions):
+    """Only retain recognized key descriptions, never action descriptions."""
+    candidates = [label.partition('\t')[2]]
+    candidates.extend(str(a[2]).split(';')[-1] for a in actions if len(a) > 2)
+    for raw in candidates:
+        value = re.sub(r'<(Ctrl|Control|Shift|Alt|Primary)>', r'\1+', raw, flags=re.I)
+        if re.fullmatch(r'(?:(?:Ctrl|Control|Shift|Alt|Primary)\+)+(?:[A-Z0-9=+-]|F[1-9][0-2]?)', value, re.I):
+            return re.sub(r'(Ctrl|Control|Shift|Alt|Primary)\+', r'<\1>', value, flags=re.I)
+    return ''
+
+
 def valid(node):
     require(node['role'] in ROLES and command(node['label']))
     require(re.fullmatch(r"[A-Za-z /]+(?:\([A-Za-z]\))?(?:…|\.\.\.)?", node['label']))
@@ -49,12 +60,19 @@ def render(nodes, actions, parents=()):
             continue
         valid(node)
         chain = parents + (node,)
+        if parents:
+            parent = parents[-1]
+            if parent.get('popup') is None:
+                require(node['route'][:-1] == parent['route'])
+            else:
+                require(node['route'][:-1] == parent['popup'])
         key = 'accessible-' + '.'.join(map(str, node['route']))
         children = render(node['children'], actions, chain)
         if not children:
             require(key not in actions)
             actions[key] = chain
         tree.append(dict(label=node['label'], key=key, enabled=True,
+                         accel=accelerator('', [('', '', node.get('accel',''))]),
                          children=children, toggleType={8:'checkmark',45:'radio'}.get(node['role'],''),
                          toggleState=None))
     return tree
@@ -88,6 +106,8 @@ class Session:
                 continue
         require(len(roots) == 1, 'Ambiguous window')
         self.root = roots[0]
+        require(self.root[0].startswith(':') and self.role(self.root) == 75,
+                'Ambiguous window')
 
     def call(self, ref, method, *args, iface=ACC):
         require(time.monotonic() < self.end, 'Timeout')
@@ -103,7 +123,10 @@ class Session:
         return int(self.call(ref, 'GetRole'))
 
     def name(self, ref):
-        return str(self.call(ref, 'Get', ACC, 'Name', iface=PROPS)).split('\t')[0]
+        return self.raw_name(ref).split('\t')[0]
+
+    def raw_name(self, ref):
+        return str(self.call(ref, 'Get', ACC, 'Name', iface=PROPS))
 
     def state(self, ref):
         words = self.call(ref, 'GetState')
@@ -149,6 +172,10 @@ class Session:
             return False
         require({ENABLED, SHOWING, VISIBLE} <= self.state(ref))
         self.guard()
+        if not heading:
+            # A timeout can mean a dialog already owns focus. Do not
+            # send cleanup input after dispatching a leaf.
+            self.opened = False
         require(self.call(ref, 'DoAction', dbus.Int32(indices[0]), iface=ACTION))
         return True
 
@@ -179,12 +206,18 @@ class Session:
             if role == 50:
                 rows.append({'separator':True})
             elif role in ROLES:
-                label = self.name(child)
+                raw = self.raw_name(child)
+                label = raw.split('\t')[0]
                 if ENABLED in self.state(child):
                     down += 1
                 if not command(label):
                     continue
                 row = dict(label=label, role=role, route=path+[i], down=down, children=[])
+                try:
+                    actions = self.call(child, 'GetActions', iface=ACTION)
+                except dbus.exceptions.DBusException:
+                    actions = []
+                row['accel'] = accelerator(raw, actions)
                 valid(row)
                 if role == 33:
                     row['children'] = self.rows(child, path+[i], depth+1)
@@ -200,7 +233,12 @@ class Session:
         self.opened = True
 
     def learn(self):
-        bars = [(r,p) for r,p,k in self.walk() if k == 34]
+        snapshot = list(self.walk())
+        bars = [(r,p) for r,p,k in snapshot if k == 34]
+        if self.work or self.app == NOTION:
+            require(not any(k == 33 and SHOWING in self.state(r)
+                            and all(p[:len(path)] != path for _,path in bars)
+                            for r,p,k in snapshot), 'Cancelled')
         hidden = not bars and self.app == NOTION
         if hidden:
             self.reveal()
@@ -232,6 +270,7 @@ class Session:
                               and p[:len(bars[0][1])] != bars[0][1]
                               and SHOWING in self.state(r) and self.name(r) == node['label']]
                     if len(popups) == 1:
+                        node['popup'] = popups[0][1]
                         node['children'] = self.rows(*popups[0])
                         break
             if node['children']:
@@ -244,12 +283,16 @@ class Session:
         if head.get('hidden'):
             self.reveal()
             time.sleep(.07)
+        require(len(chain) >= 2)
         for parent in chain[:-1]:
             ref = self.resolve(parent)
             require(ENABLED in self.state(ref))
             if self.work or self.app == NOTION:
                 self.open(parent)
                 time.sleep(.08)
+            if 'popup' in parent:
+                popup = dict(parent, route=parent['popup'], role=33)
+                require(SHOWING in self.state(self.resolve(popup)))
         ref = self.resolve(leaf)
         state = self.state(ref)
         require({ENABLED, SHOWING, VISIBLE} <= state)
@@ -259,7 +302,7 @@ class Session:
             self.opened = False
             self.key(accel)
             return
-        if self.action(ref):
+        if self.app != NOTION and self.action(ref):
             self.opened = False
             return
         require(self.opened and 0 < leaf['down'] <= 50)

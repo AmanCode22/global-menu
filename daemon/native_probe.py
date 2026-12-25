@@ -11,7 +11,7 @@ SNI = 'org.kde.StatusNotifierItem'
 
 
 def inspect_owner(bus, name, deadline, registered=None):
-    pending = ['/', '/MenuBar', '/org/appmenu/gtk/window']
+    pending = ['/', '/MenuBar', '/org/appmenu/gtk/window', '/StatusNotifierItem']
     if registered:
         pending.append(registered)
     seen, tray, candidates = set(), set(), []
@@ -42,6 +42,6 @@ def inspect_owner(bus, name, deadline, registered=None):
                 candidates.append((path, GTK))
         for node in root.findall('node'):
             child = path.rstrip('/') + '/' + node.attrib['name']
-            if path == '/' or child.startswith(('/MenuBar/', '/org/appmenu/', '/StatusNotifierItem')) or 'StatusNotifierItem' in child:
+            if child.startswith(('/MenuBar/', '/org/appmenu/', '/StatusNotifierItem')) or 'StatusNotifierItem' in child:
                 pending.append(child)
     return [(p,k) for p,k in candidates if p not in tray]

@@ -298,8 +298,13 @@ class GlobalMenuDaemon(object):
         # publish the focused window's state (maximized/minimized/...)
         self._emit_window_state()
         # first resolve once things settle
-        GLib.timeout_add(600, self.resolve)
+        GLib.timeout_add(600, self._initial_resolve)
         return True
+
+    def _initial_resolve(self):
+        if not self.generation:
+            self.resolve()
+        return False
 
     def _emit_hello(self):
         """The one-time handshake: port + private token for the HTTP API."""
@@ -337,6 +342,9 @@ class GlobalMenuDaemon(object):
     def _bus_name_vanished(self, name, old, new):
         if name and not new and self.registrar:
             self.registrar.registrations_died(str(name))
+            if self.reader and name in (getattr(self.reader, 'sender', None),
+                                        getattr(self.reader, 'bus_name', None)):
+                self.resolve()
 
     def _on_wayland_watch(self, _fd, _condition):
         if self.wayland:
@@ -402,7 +410,7 @@ class GlobalMenuDaemon(object):
 
     def handle_command(self, request):
         cmd = request.get('cmd')
-        if cmd in ('activate', 'retryMenu', 'clearMenu') and request.get('id') != self.out.tree_seq:
+        if cmd in ('activate', 'retryMenu', 'clearMenu', 'window', 'session') and request.get('id') != self.out.tree_seq:
             return
         if cmd in ('retryMenu', 'clearMenu') and self.app_id:
             cache = Cache(self.data_dir, self.app_id)
@@ -425,7 +433,7 @@ class GlobalMenuDaemon(object):
             self.store.reload()
             self.resolve()
         elif cmd == 'window':
-            if self.wayland:
+            if self.wayland and self.window is self.wayland.focused_window():
                 self.wayland.window_action(request.get('action', ''))
         elif cmd == 'session':
             if self.fallback:
@@ -517,6 +525,9 @@ class GlobalMenuDaemon(object):
         if token != self.generation:
             return False
         self.target = target
+        if target and target[1] != self.app_id:
+            self.target = None
+            return self.resolve_fallthrough()
         reader = None
         if match:
             reader = DbusMenuReader(self.session, *match, on_changed=self._reader_changed)
@@ -586,6 +597,10 @@ class GlobalMenuDaemon(object):
         guard = lambda: self._guard(token, target)
         status, menus = 'Discovery failed', None
         try:
+            for _ in range(10):
+                if self.window and self.window.activated:
+                    break
+                time.sleep(.04)
             guard()
             require(target and sum(w.app_id == self.app_id
                     for w in list(self.wayland.toplevels.values())) == 1, 'Ambiguous window')
@@ -631,6 +646,8 @@ class GlobalMenuDaemon(object):
         GLib.idle_add(self._reader_changed_idle)
 
     def _reader_changed_idle(self):
+        if self.reader is not None and self.reader.empty() and self.source_name in ('dbusmenu','gtk'):
+            return self.resolve_fallthrough()
         if self.reader is not None and not self.reader.empty():
             if self.source_name != self.native_source:
                 self.generation += 1
@@ -650,9 +667,9 @@ class GlobalMenuDaemon(object):
     # ------------------------------------------------------------- activate
 
     def activate(self, key):
-        token = self.generation
+        token, revision = self.generation, self.out.tree_seq
         def restored(remaining):
-            if token != self.generation:
+            if token != self.generation or revision != self.out.tree_seq:
                 return False
             if self.window and not self.window.activated:
                 if remaining:
@@ -671,6 +688,8 @@ class GlobalMenuDaemon(object):
         source = self.source_name
         if source in ('dbusmenu', 'gtk'):
             reader = self.reader
+            require(sum(w.app_id == self.app_id for w in list(
+                self.wayland.toplevels.values())) == 1, 'Ambiguous window')
             old = reader.actions.get(key)
             target = getattr(reader, 'targets', {}).get(key)
             reader.refresh()
@@ -685,6 +704,8 @@ class GlobalMenuDaemon(object):
             require(entry)
             if source == 'atspi' or 'accesskit' in entry:
                 require(self.config['accessibleMenus'])
+                if source == 'shortcut':
+                    require(self.app_id.lower() in {str(i).lower() for i in self.mapping.get('identifiers', [])})
                 self.worker.submit(self._access, self.generation, self.target, None, entry)
             elif entry.get('action') and '.' in self.app_id:
                 self.keyer.activate_action(self.app_id, '/' + self.app_id.replace('.', '/'),

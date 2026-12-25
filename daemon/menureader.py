@@ -32,7 +32,7 @@ from treelib import Tree
 
 from menu_item import DbusGtkMenuItem, DbusAppMenuItem
 
-CLIENT_TIMEOUT = 2          # seconds; a frozen app must not hold us
+CLIENT_TIMEOUT = .5          # seconds; a frozen app must not hold us
 LABEL_SEPARATOR = u'\u0020\u0020\u00bb\u0020\u0020'
 
 
@@ -145,7 +145,6 @@ class DbusMenuReader(BaseReader):
             self.clear()
             self.collect_entries(self.results[1])
         except dbus.exceptions.DBusException:
-            traceback.print_exc()
             self.clear()
             return
         if self.empty():
@@ -258,7 +257,7 @@ class GtkMenuReader(BaseReader):
     def start(self):
         for path in filter(None, (self.menubar_path, self.appmenu_path)):
             try:
-                obj = self.session.get_object(self.bus_name, path)
+                obj = self.session.get_object(self.bus_name, path, introspect=False)
                 interface = dbus.Interface(obj, dbus_interface='org.gtk.Menus')
             except dbus.exceptions.DBusException:
                 continue
@@ -296,7 +295,7 @@ class GtkMenuReader(BaseReader):
             return False
         target = self.targets.get(selection)
         try:
-            obj = self.session.get_object(self.bus_name, path)
+            obj = self.session.get_object(self.bus_name, path, introspect=False)
             interface = dbus.Interface(obj, dbus_interface='org.gtk.Actions')
             # target keeps its dbus type so it must match the action parameter
             parameter = dbus.Array([] if target is None else [target], signature='v')
@@ -389,7 +388,7 @@ class GtkMenuReader(BaseReader):
             self.action_groups[prefix] = None
             return None
         try:
-            obj = self.session.get_object(self.bus_name, path)
+            obj = self.session.get_object(self.bus_name, path, introspect=False)
             described = dbus.Interface(obj, dbus_interface='org.gtk.Actions')
             raw = described.DescribeAll(timeout=CLIENT_TIMEOUT)
             group = {str(name): (desc[0], list(desc[2]))
@@ -402,7 +401,7 @@ class GtkMenuReader(BaseReader):
 
     def _apply_action(self, item):
         prefix, dot, name = item.action.partition('.')
-        group = self._action_group(prefix + dot)
+        group = self._action_group(prefix) if dot else None
         if group is None:
             return
         enabled, state = group.get(name, (False, []))
@@ -417,7 +416,7 @@ class GtkMenuReader(BaseReader):
             if not path:
                 continue
             try:
-                obj = self.session.get_object(self.bus_name, path)
+                obj = self.session.get_object(self.bus_name, path, introspect=False)
                 iface = dbus.Interface(obj, dbus_interface='org.gtk.Actions')
                 self.signal_matcher.append(iface.connect_to_signal(
                         'Changed', functools.partial(
