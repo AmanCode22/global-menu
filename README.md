@@ -29,7 +29,7 @@ under a » button instead of being cut off.
 - Window tracking uses the standard `wlr_foreign_toplevel_management_unstable_v1`
   Wayland protocol, so any compositor that speaks it works identically —
   Hyprland, niri, sway, river, Wayfire, labwc, KWin, MangoWC and others.
-  No compositor-specific IPC (`hyprctl`, `niri msg`, `swaymsg`, ...) is used.
+  On niri the daemon also checks focused-window identity through niri msg.
 - For native menus, the application must either register with the AppMenu
   registrar (most Qt, Electron, Chromium and Firefox apps) or export a
   GTK menubar (GTK 3/4 apps). Qt applications that export a menubar but
@@ -195,3 +195,72 @@ this project would not exist without it.
 ## License
 
 GPL-3.0-or-later; see `LICENSE`.
+
+## Wayland discovery and accessibility
+
+The daemon probes registered D-BusMenu, unregistered Qt and GTK module
+exports, then GTK menus. Mappings (including intentional blanks) precede
+learned menus. A configured fallback or mapping can appear during probing.
+Hover the app name for the source or open About. Native readers subscribe
+to layout, property and action changes.
+
+**Accessible menus** is experimental and off by default. Enable it in plugin
+settings on niri only if you want local AT-SPI discovery. This may reveal
+menus and use wtype in the focused application. Leave Show application name
+on for progress, status and controls. The plugin never enables the system
+accessibility setting, installs packages, changes Flatpak permissions or
+hides an application's own menu. See [live checks](LIVE_CHECKS.md).
+
+Unknown apps get one attempt. The plugin writes an interruption record
+before probing AT-SPI. Failures, cancellation, crashes and unreadable records
+block automatic learning. Use app name → Retry / refresh accessible menu.
+Clear accessible menu drops routes and retains a lock. Retry after changing
+language, upgrading an app, fixing permissions or returning to a single
+window. Native or mapped menus still take precedence. To reset everything,
+disable the plugin and remove only the accessible subdirectory of its
+Noctalia plugin data directory. This opts all apps back into discovery on
+next enable. Keep the directory if failure locks must survive.
+
+Records use a digest of the app ID, schema 1, status, a limited vocabulary
+of English command labels, role, child indices, shortcut hints and navigation
+counts. Writes replace private files atomically (0700 directory, 0600 files,
+256 KiB limit). No titles, live paths, bus connections, process IDs or
+enabled/checked snapshots belong there. Unknown commands, translated labels,
+some detached popups and dynamic menus may be absent. Cached controls are
+provisional. The daemon checks state before dispatch. A checkmark in a
+native menu can update live. A learned menu cannot promise live state.
+A request accepted by the bus or wtype is never proof of a visible effect.
+
+For an optional WordCraft mapping in the existing user mapping directory,
+use a JSON file such as wordcraft.json with both shortcut and accessible
+menus enabled. The selector requires an exact application identifier and a
+unique live button or toggle with a named action. Only Zoom In and Zoom Out
+are allowed. Test on an empty document. No mapping ships enabled for it.
+
+```json
+{"identifiers":["ai.storyteller.wordcraft"],"menus":[{"label":"View","items":[
+  {"label":"Zoom In","accesskit":{"role":43,"name":"Zoom In"}}
+]}]}
+```
+
+### Design notes and limits
+
+The native probe runs on a worker connection with short introspection calls
+and a generation check before publication. It adapts the PID and timeout
+ideas of [Orbit #36](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2)
+and immediate fallback behavior of [Orbit #35](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e)
+to the Python and Luau bridge. There is no GNOME extension dependency.
+Readers and key dispatch still include synchronous calls in the companion.
+The shell communicates by stream and authenticated loopback requests.
+Stale revisions are dropped. Keyboard input has a residual focus race between
+checking compositor state and wtype dispatch. Avoid switching during actions.
+
+Accessibility requires niri, a unique window and exact PID or matching
+Flatpak instance metadata. Proxies without readable matching metadata and
+XWayland satellite PIDs cannot prove identity. Native commands also refuse
+ambiguous same-app windows. Other compositors retain wlr tracking.
+Only Notion and WorkBuddy have experimental lazy heading actions. Generic
+learning requires a structured, already exposed menu bar. Notion navigation
+checks selection before Enter and only two tested zoom shortcuts are used.
+No generic unnamed leaf activation, arbitrary button harvesting, bulk
+Cache.GetItems dependency or automatic retries after uncertain dispatch.
