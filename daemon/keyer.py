@@ -6,8 +6,8 @@ activates GTK actions on the application's action bus.
 Shortcut-menu items carry either a GTK action name (optionally with an
 integer target and a fallback accelerator) or a GTK accelerator string
 ("<Ctrl><Shift>P"). Actions are activated with org.gtk.Actions.Activate
-on the session bus; if the application has no action bus or refuses
-the call, the fallback accelerator is typed instead. Accelerators are
+on the session bus; once a D-Bus call is attempted its effect may be
+unknown, so it is never repeated with a keyboard shortcut. Accelerators are
 synthesised with `wtype`, which uses the standard
 virtual-keyboard-unstable-v1 Wayland protocol. That protocol is
 supported by every compositor Noctalia runs on, so this stays
@@ -97,8 +97,7 @@ class Keyer(object):
         """Activate a GTK action on the application's action bus.
 
         Calls org.gtk.Actions.Activate at the application object path;
-        if the call fails (no action bus, refused, timeout) the fallback
-        accelerator is typed into the focused window instead.
+        a fallback is safe only before the first dispatch attempt.
         """
         if delay_ms:
             timer = threading.Timer(

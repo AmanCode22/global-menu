@@ -222,6 +222,31 @@ class Protocol(unittest.TestCase):
             s.activate([tree()[0],row()])
         self.assertEqual([x.args[0] for x in s.key.call_args_list],['Down','Return'])
 
+    def test_no_enter_after_switch(self):
+        s = object.__new__(a.Session)
+        s.app, s.work, s.opened = a.NOTION, False, True
+        s.resolve = lambda n: n['label']
+        s.open = Mock()
+        s.keyer = Mock()
+        s.guard = Mock(side_effect=[None, Refused('Cancelled')])
+        s.state = Mock(side_effect=[{8},{8,25,30},{8,25,30},{8,25,30,23}])
+        with patch('accessible.time.sleep'):
+            self.assertRaises(Refused, s.activate, [tree()[0],row()])
+        s.keyer.send.assert_called_once_with('Down')
+
+    def test_gtk_cycle(self):
+        reader = gmd.GtkMenuReader(None, 'app', '/', None, '/bar', None)
+        reader.results['/bar'] = {(0,0):[{':section':(0,0)}]}
+        reader.build_tree()
+        self.assertTrue(reader.empty())
+
+    def test_gtk_disabled(self):
+        reader = gmd.GtkMenuReader(None, 'app', '/', None, '/bar', None)
+        reader.action_groups['app'] = {'open':(False, [])}
+        reader.results['/bar'] = {(0,0):[{'action':'app.open','label':'Open'}]}
+        reader.build_tree()
+        self.assertFalse(gmd.GlobalMenuDaemon.tree_payload(reader)[0]['enabled'])
+
     def test_failed_injection(self):
         with patch('keyer.subprocess.run',side_effect=OSError):
             self.assertFalse(gmd.Keyer().send('<Ctrl>c'))

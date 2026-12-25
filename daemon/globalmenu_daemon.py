@@ -218,6 +218,7 @@ class GlobalMenuDaemon(object):
 
         self.generation = 0
         self.status = ''
+        self.last_snapshot = None
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.config = {'accessibleMenus': False, 'shortcutMenus': True, 'fallbackMenus': True}
         self._http = None
@@ -266,6 +267,8 @@ class GlobalMenuDaemon(object):
             return False
 
         self._load_config()
+        # Wait for the current shell configuration before touching AT-SPI.
+        self.config['accessibleMenus'] = False
 
         self.registrar = Registrar(self.session, on_change=self.resolve,
                                    log=self.log)
@@ -428,6 +431,7 @@ class GlobalMenuDaemon(object):
             self._save_config()
             self.resolve()
         elif cmd == 'refresh':
+            self.last_snapshot = None
             self.emit_current()
         elif cmd == 'reloadShortcuts':
             self.store.reload()
@@ -447,6 +451,7 @@ class GlobalMenuDaemon(object):
 
     def resolve(self):
         self.generation += 1
+        self.last_snapshot = None
         token = self.generation
         if self.reader:
             self.reader.stop()
@@ -736,6 +741,10 @@ class GlobalMenuDaemon(object):
         title = self.app_title or ''
         source = self.source_name if self.last_tree else 'none'
         _add_accel_labels(self.last_tree)
+        snapshot = (app, title, source, self.status, self.last_tree)
+        if snapshot == self.last_snapshot:
+            return
+        self.last_snapshot = snapshot
         self.out.emit_menu(app, title, source, self.last_tree,
                            self.app_name or '', self.status)
 

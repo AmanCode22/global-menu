@@ -155,10 +155,11 @@ Reloads custom shortcut mappings from
 A service entry spawns the Python daemon and streams its JSON output. Menu
 sources, in order of preference per focused application:
 
-1. `com.canonical.dbusmenu` via the AppMenu registrar
+1. `com.canonical.dbusmenu` via the AppMenu registrar or a matched unregistered export
 2. `org.gtk.Menus`
 3. Curated shortcut mappings (bundled in `daemon/shortcuts/apps.zip`)
-4. Fallback window and session actions
+4. Opt-in accessibility cache or one-time discovery
+5. Fallback window and session actions
 
 The bar widget renders the focused app's name and its top-level menu labels
 and hides itself entirely when there is nothing to show. Because the shell

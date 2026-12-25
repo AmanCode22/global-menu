@@ -22,7 +22,6 @@ Activation is by the full path key ("File  »  Open  »  Recent").
 
 import functools
 import time
-import traceback
 
 import dbus
 
@@ -143,6 +142,7 @@ class DbusMenuReader(BaseReader):
             self.results = self.interface.GetLayout(
                     0, -1, dbus.Array(signature='s'), timeout=CLIENT_TIMEOUT)
             self.clear()
+            self.lazy_until = time.monotonic() + .5
             self.collect_entries(self.results[1])
         except dbus.exceptions.DBusException:
             self.clear()
@@ -166,7 +166,7 @@ class DbusMenuReader(BaseReader):
         menu_item = DbusAppMenuItem(item, labels)
         menu_path = labels
 
-        if 'children-display' in item[1] and not item[2]:
+        if 'children-display' in item[1] and not item[2] and time.monotonic() < self.lazy_until:
             item_id = item[0]
             try:
                 self.interface.AboutToShow(item_id, timeout=CLIENT_TIMEOUT)
@@ -475,11 +475,14 @@ class GtkMenuReader(BaseReader):
         if not self.tree.children('Root'):
             self.tree = Tree()
 
-    def collect_entries(self, menus, labels, parent, link=(0, 0)):
+    def collect_entries(self, menus, labels, parent, link=(0, 0), ancestors=()):
         section = (link[0], link[1])
+        if section in ancestors or len(ancestors) >= 32:
+            return
+        ancestors = ancestors + (section,)
         for menu in menus.get(section, []):
             if ':section' in menu:
-                self.collect_entries(menus, labels, parent, menu[':section'])
+                self.collect_entries(menus, labels, parent, menu[':section'], ancestors)
             elif 'label' in menu:
                 if len(labels) == 0:
                     self.top_level_menus.append(menu.get('label', None))
@@ -501,7 +504,7 @@ class GtkMenuReader(BaseReader):
 
                 if ':submenu' in menu:
                     self.collect_entries(menus, menu_path, node_id,
-                                         menu[':submenu'])
+                                         menu[':submenu'], ancestors)
                 elif 'action' in menu:
                     key = claim_key(menu_item, self.actions)
                     self.actions[key] = menu_item.action

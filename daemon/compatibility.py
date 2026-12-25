@@ -71,7 +71,9 @@ class Cache:
     def read(self):
         try:
             with self.path.open('rb') as stream:
-                data = json.loads(stream.read(LIMIT + 1))
+                raw = stream.read(LIMIT + 1)
+                require(len(raw) <= LIMIT)
+                data = json.loads(raw)
             require(data['schema'] == 1 and data['app'] == self.path.stem)
             require(data['status'] in REASONS and isinstance(data['menus'], list))
             return data
