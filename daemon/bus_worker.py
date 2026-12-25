@@ -26,7 +26,9 @@ def native(bus, app, pid, tracked, snapshot):
     else:
         match = probe.match(app, '', tracked)
     if match:
-        owner = str(bus.get_name_owner(match[0]))
+        # dbus-python only accepts well-known names in get_name_owner.
+        # Introspect the unique sender directly to prove it is still live.
+        owner = match[0] if match[0].startswith(':') else str(bus.get_name_owner(match[0]))
         paths = inspect_owner(bus, owner, time.monotonic()+2, match[1])
         match = (owner, match[1]) if (match[1], DBUSMENU) in paths else None
     if not match and app:

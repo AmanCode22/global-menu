@@ -96,6 +96,83 @@ def ownership():
     print('24 ownership cycles including delayed replies passed')
 
 
+class AccessibilityBus(dbus.service.Object):
+    @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='ss', out_signature='v')
+    def Get(self, iface, prop):
+        assert (iface, prop) == ('org.a11y.Status', 'IsEnabled')
+        return dbus.Boolean(True)
+
+    @dbus.service.method('org.a11y.Bus', out_signature='s')
+    def GetAddress(self):
+        return os.environ['DBUS_SESSION_BUS_ADDRESS']
+
+
+ACC = 'org.a11y.atspi.Accessible'
+ACTION = 'org.a11y.atspi.Action'
+
+
+class Node(dbus.service.Object):
+    calls = 0
+
+    def __init__(self, conn, path, role, child=None):
+        super().__init__(conn, path)
+        self.role, self.child = role, child
+
+    @dbus.service.method(ACC, out_signature='a(so)')
+    def GetChildren(self):
+        return [(self.connection.get_unique_name(), self.child)] if self.child else []
+
+    @dbus.service.method(ACC, out_signature='u')
+    def GetRole(self):
+        return self.role
+
+    @dbus.service.method(ACC, out_signature='au')
+    def GetState(self):
+        return [(1 << 8) | (1 << 25) | (1 << 30), 0]
+
+    @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='ss', out_signature='v')
+    def Get(self, iface, prop):
+        return 'Zoom In'
+
+    @dbus.service.method(ACTION, out_signature='a(sss)')
+    def GetActions(self):
+        return [('click', '', '')]
+
+    @dbus.service.method(ACTION, in_signature='i', out_signature='b')
+    def DoAction(self, index):
+        self.calls += 1
+        return index == 0
+
+
+def accessibility():
+    from concurrent.futures import ThreadPoolExecutor
+    from compatibility import Refused, require
+    import supervisor
+    conn = bus()
+    for name in ('org.a11y.Bus', 'org.a11y.atspi.Registry'):
+        assert conn.request_name(name, 4) == 1
+    objects = [AccessibilityBus(conn, '/org/a11y/bus'),
+               Node(conn, '/org/a11y/atspi/accessible/root', 14, '/app'),
+               Node(conn, '/app', 75, '/button'), Node(conn, '/button', 43)]
+    request = dict(access=dict(target=[1, 'Test', os.getpid(), 'test'], learn=False,
+                               entry=dict(accesskit=dict(role=43, name='Zoom In'))))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for i in range(8):
+            def guard():
+                require(i % 2 == 0, 'Cancelled')
+            result = pool.submit(supervisor.run, request, lambda: True, guard)
+            until(result.done)
+            if i % 2:
+                assert isinstance(result.exception(), Refused)
+            else:
+                assert result.result()['menus'] is None
+            assert objects[-1].calls == 1 + i // 2
+    for obj in objects:
+        obj.remove_from_connection()
+    conn.close()
+    print('8 AT-SPI fixture sessions, 4 guarded DoAction calls and 4 refusals passed')
+
+
 def focus_changes(data):
     from globalmenu_daemon import GlobalMenuDaemon
     from waybridge import WaylandBridge, Toplevel
@@ -206,4 +283,5 @@ if __name__ == '__main__':
         os.environ.pop('NIRI_SOCKET', None)
         ownership()
         focus_changes(Path(tmp))
+        accessibility()
         lifecycle(Path(tmp))
