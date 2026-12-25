@@ -353,6 +353,63 @@ class Wire(unittest.TestCase):
             self.s.learn()
         self.assertEqual(self.b.events,['edit'])
 
+    def test_automatic_toolbar_commands(self):
+        b = self.b
+        b.add('bar',63,'',['zoom','toggle','recent','content'])
+        b.add('zoom',43,'Zoom In')
+        b.add('toggle',62,'Show Outline',state=ACTIVE|{4})
+        b.add('recent',43,'Recent Documents')
+        b.add('content',95,'Document',['private'])
+        b.add('private',43,'Private content')
+        menus = self.s.learn()
+        self.assertEqual(b.events,[])
+        self.assertEqual([c['label'] for c in menus[0]['children']],['Zoom In','Show Outline'])
+        saved = a.persistent(menus)
+        self.assertNotIn('Show Outline',json.dumps(saved))
+        self.assertNotIn('Private content',json.dumps(saved))
+        b.owner = ':1.99'
+        self.s.root = b.ref('root')
+        self.s.refresh(saved)
+        actions = {}
+        tree = a.render(saved,actions)
+        self.assertTrue(tree[0]['children'][1]['toggleState'])
+        self.s.activate(next(iter(actions.values())))
+        self.assertEqual(b.events,['zoom'])
+        b.objects['zoom']['state'] = {25,30}
+        self.assertRaises(Refused,self.s.activate,next(iter(actions.values())))
+        self.assertEqual(b.events,['zoom'])
+
+    def test_automatic_zoom_pair_in_generic_panel(self):
+        b = self.b
+        b.add('bar',39,'',['zoom','out','other'])
+        b.add('zoom',43,'Zoom In')
+        b.add('out',43,'Zoom Out')
+        b.add('other',43,'Unrelated content')
+        menus = self.s.learn()
+        self.assertEqual(menus[0]['label'],'View')
+        self.assertEqual([c['label'] for c in menus[0]['children']],['Zoom In','Zoom Out'])
+        actions = {}
+        a.render(menus,actions)
+        self.s.activate(next(iter(actions.values())))
+        self.assertEqual(b.events,['zoom'])
+        b.objects['out']['name'] = 'Other'
+        self.assertRaises(Refused,self.s.activate,next(iter(actions.values())))
+
+    def test_surface_under_document_refused(self):
+        b = self.b
+        b.add('bar',95,'Document',['toolbar'])
+        b.add('toolbar',63,'',['zoom'])
+        b.add('zoom',43,'Zoom In')
+        self.assertRaises(Refused,self.s.learn)
+        self.assertEqual(b.events,[])
+
+    def test_generic_panel_without_pair_refused(self):
+        b = self.b
+        b.add('bar',39,'',['zoom'])
+        b.add('zoom',43,'Zoom In')
+        self.assertRaises(Refused,self.s.learn)
+        self.assertEqual(b.events,[])
+
     def test_accesskit(self):
         self.b.add('bar',63,'Toolbar',['control'])
         self.b.add('control',62,'Show Outline')

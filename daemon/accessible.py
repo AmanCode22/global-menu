@@ -25,6 +25,13 @@ COMMANDS = set(('File|Edit|View|History|Window|Help|About|Tools|Format|Search|'
     'Zoom|Full Screen|Line Numbers|Minimize|Maximize|Back|Forward|Bring All to Front|'
     'About ExcaliApp|Insert|Options|Go|Bookmarks|Terminal|Run|Selection|Code').split('|'))
 ROLES = (8, 33, 35, 45)
+CONTROL_ROLES = (43, 62)
+SURFACE_ROLES = (23, 39, 46, 63, 69, 99)
+# Only application/window chrome containers; never descend through document,
+# list, text, form, canvas or web content roles to infer command surfaces.
+SURFACE_ANCESTORS = (20, 23, 28, 30, 39, 46, 49, 53, 63, 69, 75, 99)
+NAMED_ACTIONS = ('click', 'activate', 'press')
+ZOOM_PAIR = {'Zoom In', 'Zoom Out'}
 ENABLED, FOCUSED, SELECTED, SHOWING, VISIBLE = 8, 12, 23, 25, 30
 
 
@@ -82,8 +89,8 @@ def persistent(nodes):
             result.append({'separator': True})
             continue
         saved = {k:node[k] for k in ('role','route','down','popup','hidden','lazy','accel',
-                                      'label','salt','digest','bar') if k in node}
-        if not command(saved.get('label','')):
+                                      'label','salt','digest','bar','surface','control_action') if k in node}
+        if not saved.get('surface') and not command(saved.get('label','')):
             label = saved.pop('label', None)
             if label:
                 saved['salt'] = secrets.token_hex(16)
@@ -94,7 +101,16 @@ def persistent(nodes):
 
 
 def valid(node):
-    require(node['role'] in ROLES)
+    if node.get('surface'):
+        require(node['surface'] in ('toolbar', 'zoom')
+                and node['role'] in SURFACE_ROLES
+                and re.fullmatch(r'(?:Tools|View)(?: [1-9][0-9]*)?', node['label'])
+                and 'control_action' not in node and 'digest' not in node)
+    elif 'control_action' in node:
+        require(node['role'] in CONTROL_ROLES and node['control_action'] in NAMED_ACTIONS
+                and not node['children'])
+    else:
+        require(node['role'] in ROLES)
     if 'digest' in node:
         require(re.fullmatch('[0-9a-f]{32}', node['salt']) and
                 re.fullmatch('[0-9a-f]{32}', node['digest']))
@@ -114,6 +130,12 @@ def render(nodes, actions, parents=()):
             continue
         valid(node)
         chain = parents + (node,)
+        if node.get('surface'):
+            require(not parents and node['children'])
+        if 'control_action' in node:
+            require(len(parents) == 1 and parents[0].get('surface'))
+        elif parents and parents[0].get('surface'):
+            raise Refused('Refresh required')
         if not parents and node.get('bar'):
             require(node['route'][:-1] == node['bar'])
         if parents:
@@ -137,7 +159,7 @@ def render(nodes, actions, parents=()):
                          enabled=bool((children or key in actions) and node.get('label')
                                       and ENABLED in state and VISIBLE in state),
                          accel=binding(node.get('accel','')), children=children,
-                         toggleType={8:'checkmark',45:'radio'}.get(node['role'],''),
+                         toggleType={8:'checkmark',45:'radio',62:'checkmark'}.get(node['role'],''),
                          toggleState=4 in state if state else None))
     return tree
 
@@ -285,6 +307,8 @@ class Session:
         valid(node)
         ref = self.at(node['route'])
         require(self.role(ref) == node['role'])
+        if node.get('surface'):
+            return self.surface_ref(node)
         label = self.name(ref)
         if 'digest' in node:
             require(safe_label(label) and fingerprint(label, node['salt']) == node['digest'])
@@ -483,6 +507,79 @@ class Session:
             elif child.get('children'):
                 self.expand_nested(child, depth+1)
 
+    def surface_ref(self, node):
+        """Recheck the full route and the semantic command-surface evidence."""
+        ref = self.root
+        for index in node['route']:
+            require(self.role(ref) in SURFACE_ANCESTORS)
+            ref = self.kids(ref)[index]
+            require(ref[0] == self.root[0])
+        require(self.role(ref) == node['role'] and {SHOWING, VISIBLE} <= self.state(ref))
+        if node['surface'] == 'toolbar':
+            require(node['role'] == 63)
+        else:
+            # Unlabelled egui-style panels are not necessarily toolbars.
+            # A unique, paired zoom control is narrow semantic evidence;
+            # never infer arbitrary commands from a generic panel.
+            names = [self.name(child) for child in self.kids(ref)
+                     if child[0] == self.root[0] and self.role(child) in CONTROL_ROLES]
+            require(all(names.count(name) == 1 for name in ZOOM_PAIR))
+        return ref
+
+    def learn_surfaces(self, snapshot):
+        """Read visible named commands without opening tabs or invoking controls."""
+        result = []
+        counts = {'Tools': 0, 'View': 0}
+        for ref, route, role in snapshot:
+            if not route or role not in SURFACE_ROLES:
+                continue
+            kind = 'toolbar' if role == 63 else 'zoom'
+            base = 'Tools' if kind == 'toolbar' else 'View'
+            group = dict(surface=kind, role=role, route=route, down=0,
+                         label=base, children=[], _state={ENABLED, SHOWING, VISIBLE})
+            try:
+                self.surface_ref(group)
+            except (IndexError, Refused) as exc:
+                if isinstance(exc, Refused) and str(exc) != 'Refresh required':
+                    raise
+                continue
+            rows = []
+            for i, child in enumerate(self.kids(ref)):
+                if child[0] != self.root[0]:
+                    continue
+                kind_role = self.role(child)
+                if kind_role not in CONTROL_ROLES:
+                    continue
+                state = self.state(child)
+                if not {SHOWING, VISIBLE} <= state:
+                    continue
+                raw = self.raw_name(child)
+                label = split_label(raw)[0]
+                if not safe_label(label) or (kind == 'zoom' and label not in ZOOM_PAIR):
+                    continue
+                try:
+                    actions = self.call(child, 'GetActions', iface=ACTION)
+                except dbus.exceptions.DBusException:
+                    continue
+                names = [str(a[0]).lower() for a in actions if str(a[0]).lower() in NAMED_ACTIONS]
+                if len(names) != 1:
+                    continue
+                rows.append(dict(role=kind_role, route=route+[i], down=0, label=label,
+                                 control_action=names[0], accel=accelerator(raw, actions),
+                                 children=[], _state=state))
+            # A duplicate name is not a reliable menu command.
+            group['children'] = [row for row in rows
+                                 if sum(r['label'] == row['label'] for r in rows) == 1]
+            if kind == 'zoom' and {r['label'] for r in group['children']} != ZOOM_PAIR:
+                continue
+            if not group['children']:
+                continue
+            counts[base] += 1
+            group['label'] = base if counts[base] == 1 else f"{base} {counts[base]}"
+            result.append(group)
+        require(result, 'No menubar')
+        return result
+
     def learn(self):
         snapshot = list(self.walk())
         bars = [(r,p) for r,p,k in snapshot if k == 34]
@@ -493,6 +590,8 @@ class Session:
         if hidden:
             self.reveal()
             bars = poll(lambda: [(r,p) for r,p,k in self.walk() if k == 34])
+        if not bars:
+            return self.learn_surfaces(snapshot)
         require(len(bars) == 1, 'No menubar')
         result = []
         for node in self.rows(*bars[0]):
@@ -545,6 +644,20 @@ class Session:
                 node['_state'] = set()
 
         for node in menus:
+            if node.get('surface'):
+                try:
+                    self.surface_ref(node)
+                    node['_state'] = {ENABLED, SHOWING, VISIBLE}
+                    for child in node['children']:
+                        require(child['route'][:-1] == node['route'] and 'control_action' in child)
+                        visit(child)
+                except (IndexError, Refused) as exc:
+                    if reveal or (isinstance(exc, Refused) and str(exc) != 'Refresh required'):
+                        raise
+                    node['_state'] = set()
+                    for child in node['children']:
+                        child['_state'] = set()
+                continue
             if not node.get('bar'):
                 # Pre-upgrade records did not bind routes to a menu bar.
                 raise Refused('Refresh required')
@@ -559,6 +672,18 @@ class Session:
     def activate(self, chain):
         head, leaf = chain[0], chain[-1]
         require(len(chain) >= 2)
+        if head.get('surface'):
+            valid(head)
+            require(len(chain) == 2 and leaf['route'][:-1] == head['route']
+                    and 'control_action' in leaf)
+            parent = self.surface_ref(head)
+            ref = self.resolve(leaf)
+            require(ref in self.kids(parent) and {ENABLED, SHOWING, VISIBLE} <= self.state(ref))
+            if head['surface'] == 'zoom':
+                require(leaf['label'] in ZOOM_PAIR)
+            require(self.action(ref, requested=leaf['control_action']))
+            return
+        require('control_action' not in leaf)
         if head.get('hidden'):
             self.ensure_bar(head)
         if 'bar' in head:

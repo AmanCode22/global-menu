@@ -262,6 +262,17 @@ hints and navigation counts. Files are replaced atomically (0700 directory,
 state stay in memory. Earlier draft caches without menu bar evidence need
 a manual refresh. A successful request never proves a visible effect.
 
+When there is no conventional accessible menu bar, the opt-in backend also
+discovers visible named buttons and toggles directly inside an accessible
+toolbar. Generic window-chrome panels can provide a View menu if they expose
+a unique Zoom In / Zoom Out pair. It does not invoke controls during discovery,
+open arbitrary tabs, scan document content as commands or persist unrecognized
+labels in plaintext. Cached activation rechecks the parent route and named
+action. This first automatic path is intentionally limited to visible controls;
+ribbons whose commands are hidden behind tabs may still need a mapping.
+Retry discovery once for previously failed applications. Actual WordCraft
+coverage must be checked on a live desktop.
+
 For an optional WordCraft mapping in the existing user mapping directory,
 use a JSON file such as wordcraft.json with both shortcut and accessible
 menus enabled. The selector requires an exact application identifier and a
