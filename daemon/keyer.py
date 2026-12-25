@@ -137,6 +137,19 @@ class Keyer(object):
         if accel:
             self.send(accel)
 
+    def down(self, count, guard):
+        """One subprocess per short batch. Recheck focus inside the lock."""
+        if type(count) is not int or not 1 <= count <= 8:
+            return False
+        try:
+            with self._lock:
+                guard()
+                result = subprocess.run(['wtype'] + ['-k', 'Down'] * count,
+                                        capture_output=True, timeout=1)
+                return result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def _type(self, mods, key):
         argv = ['wtype']
         for mod in mods:

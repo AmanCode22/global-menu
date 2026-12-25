@@ -52,7 +52,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import copy
 from concurrent.futures import ThreadPoolExecutor
 import accessible
-from compatibility import Cache, Refused, require, focus, comm
+from compatibility import Cache, Refused, require, focus, comm, unique_process_window, matches
 from native_probe import inspect_owner, DBUSMENU
 from fallback import FallbackMenu                 # noqa: E402
 from keyer import Keyer                           # noqa: E402
@@ -220,6 +220,8 @@ class GlobalMenuDaemon(object):
         self.status = ''
         self.last_snapshot = None
         self.worker = ThreadPoolExecutor(max_workers=1)
+        self.pending = None
+        self.access_busy = False
         self.config = {'accessibleMenus': False, 'shortcutMenus': True, 'fallbackMenus': True}
         self._http = None
         self._heartbeat_id = 0
@@ -413,7 +415,7 @@ class GlobalMenuDaemon(object):
 
     def handle_command(self, request):
         cmd = request.get('cmd')
-        if cmd in ('activate', 'retryMenu', 'clearMenu', 'window', 'session') and request.get('id') != self.out.tree_seq:
+        if cmd in ('activate', 'retryMenu', 'clearMenu', 'window', 'session', 'readMenu') and request.get('id') != self.out.tree_seq:
             return
         if cmd in ('retryMenu', 'clearMenu') and self.app_id:
             cache = Cache(self.data_dir, self.app_id)
@@ -422,6 +424,8 @@ class GlobalMenuDaemon(object):
             else:
                 cache.write('Cleared')
             self.resolve()
+        elif cmd == 'readMenu' and self.source_name == 'atspi':
+            self._read_states(True)
         elif cmd == 'activate':
             self.activate(request.get('key', ''))
         elif cmd == 'config':
@@ -451,6 +455,9 @@ class GlobalMenuDaemon(object):
 
     def resolve(self):
         self.generation += 1
+        if self.pending is not None:
+            self.pending.cancel()
+        self.access_busy = False
         self.last_snapshot = None
         token = self.generation
         if self.reader:
@@ -466,7 +473,7 @@ class GlobalMenuDaemon(object):
                         if self.app_id and self.config['shortcutMenus'] else None)
         self.resolve_fallthrough(pending=True)
         if self.app_id or not self.wayland:
-            self.worker.submit(self._probe, token, self.app_id,
+            self.pending = self.worker.submit(self._probe, token, self.app_id,
                                dict(self.registrar.registrations))
         return False
 
@@ -581,17 +588,32 @@ class GlobalMenuDaemon(object):
             if record is None:
                 cache.write('Interrupted')
                 self.status = 'Setting up'
-                self.worker.submit(self._access, self.generation, self.target, cache, None)
+                self.pending = self.worker.submit(self._access, self.generation, self.target, cache, None)
             else:
                 self.status = record['status']
                 if self.status == 'Ready':
-                    actions = {}
-                    tree = accessible.render(record['menus'], actions)
-                    require(tree)
-                    self.last_tree, self.shortcut_actions = tree, actions
-                    self.source_name = 'atspi'
+                    self._show_accessible(record['menus'])
+                    self._read_states(False)
         except Exception:
             self.status = 'Refresh required'
+
+    def _show_accessible(self, menus):
+        actions = {}
+        tree = accessible.render(menus, actions)
+        require(tree)
+        self.last_tree, self.shortcut_actions = tree, actions
+        self.source_name = 'atspi'
+        if any('_state' not in chain[-1] for chain in actions.values()):
+            self.status = 'Load live menu state'
+
+    def _read_states(self, reveal):
+        if self.access_busy or not self.config['accessibleMenus']:
+            return
+        record = Cache(self.data_dir, self.app_id).read()
+        require(record and record['status'] == 'Ready')
+        self.access_busy = True
+        self.pending = self.worker.submit(self._access, self.generation, self.target,
+                                          None, dict(refresh=record['menus'], reveal=reveal))
 
     def _guard(self, token, target):
         require(token == self.generation and self.window and self.window.activated
@@ -607,13 +629,16 @@ class GlobalMenuDaemon(object):
                     break
                 time.sleep(.04)
             guard()
-            require(target and sum(w.app_id == self.app_id
-                    for w in list(self.wayland.toplevels.values())) == 1, 'Ambiguous window')
+            require(target and unique_process_window(target), 'Ambiguous window')
             session = accessible.Session(target, guard, self.keyer)
+            session.cancelled = lambda: token != self.generation
             try:
                 if cache:
                     menus = session.learn()
                     accessible.render(menus, {})
+                    guard()
+                elif isinstance(entry, dict) and 'refresh' in entry:
+                    menus = session.refresh(entry['refresh'], entry['reveal'])
                     guard()
                 elif isinstance(entry, dict):
                     session.control(entry['accesskit'])
@@ -631,13 +656,17 @@ class GlobalMenuDaemon(object):
     def _access_done(self, token, cache, status, menus):
         if token != self.generation:
             return False
-        if cache:
-            try:
-                cache.write(status, menus if status == 'Ready' else None)
-                return self.resolve_fallthrough()
-            except Exception:
-                status = 'Refresh required'
+        self.access_busy = False
         self.status = status
+        try:
+            if cache:
+                cache.write(status, accessible.persistent(menus) if status == 'Ready' else None)
+            if menus and status == 'Ready':
+                self._show_accessible(menus)
+            elif not cache and self.source_name == 'atspi' and status == 'Ready':
+                self._read_states(False)
+        except Exception:
+            self.status = 'Refresh required'
         self.emit_current()
         return False
 
@@ -656,6 +685,7 @@ class GlobalMenuDaemon(object):
         if self.reader is not None and not self.reader.empty():
             if self.source_name != self.native_source:
                 self.generation += 1
+                self.access_busy = False
                 self.status = ''
             self.source_name = self.native_source
             self.last_tree = self.tree_payload(self.reader)
@@ -693,8 +723,15 @@ class GlobalMenuDaemon(object):
         source = self.source_name
         if source in ('dbusmenu', 'gtk'):
             reader = self.reader
-            require(sum(w.app_id == self.app_id for w in list(
-                self.wayland.toplevels.values())) == 1, 'Ambiguous window')
+            same_app = sum(w.app_id == self.app_id for w in list(
+                self.wayland.toplevels.values()))
+            if self.target and not comm(self.target[2]).startswith('xwayland-satell'):
+                owner = reader.sender if source == 'dbusmenu' else reader.bus_name
+                require(unique_process_window(self.target) and
+                        matches(self.app_id, self.target[2], self.registrar._sender_pid(owner)),
+                        'Ambiguous window')
+            else:
+                require(same_app == 1, 'Ambiguous window')
             old = reader.actions.get(key)
             target = getattr(reader, 'targets', {}).get(key)
             reader.refresh()
@@ -709,9 +746,12 @@ class GlobalMenuDaemon(object):
             require(entry)
             if source == 'atspi' or 'accesskit' in entry:
                 require(self.config['accessibleMenus'])
+                if self.access_busy:
+                    return
                 if source == 'shortcut':
                     require(self.app_id.lower() in {str(i).lower() for i in self.mapping.get('identifiers', [])})
-                self.worker.submit(self._access, self.generation, self.target, None, entry)
+                self.access_busy = True
+                self.pending = self.worker.submit(self._access, self.generation, self.target, None, entry)
             elif entry.get('action') and '.' in self.app_id:
                 self.keyer.activate_action(self.app_id, '/' + self.app_id.replace('.', '/'),
                                            entry['action'], target=entry.get('target'))

@@ -205,6 +205,9 @@ local function buildAppMenu()
         if status ~= "" then
             items[#items + 1] = { label = status, enabled = false }
         end
+        if data.source == "atspi" then
+            items[#items + 1] = { label = "Load live menu state", action = { cmd = "readMenu" } }
+        end
         if status == "Setting up" then
             items[#items + 1] = { label = "Cancel discovery", action = { cmd = "clearMenu" } }
         else
@@ -401,7 +404,7 @@ local function renderRow(item, index, items)
     if item.toggleType ~= nil and item.toggleType ~= "" and
             item.toggleState == true then
         table.insert(row, ui.glyph({
-            name = "check", size = 14,
+            name = item.toggleType == "radio" and "circle-dot" or "check", size = 14,
             color = enabled and (onSolid and litForeground() or accentRole()) or "on_surface/0.4",
         }))
     else

@@ -1,4 +1,6 @@
 """Short-lived AT-SPI connections. Only structural routes cross sessions."""
+import hashlib
+import secrets
 import re
 import time
 from collections import deque
@@ -12,8 +14,7 @@ ACTION = 'org.a11y.atspi.Action'
 PROPS = 'org.freedesktop.DBus.Properties'
 NOTION = 'com.notion.app.desktop.notion'
 WORK = 'workbuddyai'
-# A closed vocabulary prevents even a plain human name in a Window list
-# from reaching disk. Unknown entries still count for navigation.
+# Only these standard labels may be stored verbatim.
 COMMANDS = set(('File|Edit|View|History|Window|Help|About|Tools|Format|Search|'
     'New|Open|Save|Save As|Export|Close|Quit|New Tab|New Window|Reopen Last Closed Tab|'
     'Close Tab|Close Window|Print|Check for Updates|Exit Without Saving Tabs|Exit|'
@@ -27,28 +28,81 @@ ROLES = (8, 33, 35, 45)
 ENABLED, FOCUSED, SELECTED, SHOWING, VISIBLE = 8, 12, 23, 25, 30
 
 
+MOD = r'(?:Ctrl|Control|Shift|Alt|Primary|Super|Meta)'
+KEY = r'(?:F(?:2[0-4]|1[0-9]|[1-9])|Delete|Enter|Return|Tab|Space|Escape|Backspace|Home|End|Left|Right|Up|Down|PageUp|PageDown|[A-Z0-9=+.,/\\-])'
+BINDING = re.compile(rf'(?:(?:{MOD}\+)+{KEY}|F(?:2[0-4]|1[0-9]|[1-9]))', re.I)
+DYNAMIC = re.compile(r'recent|document[s]? list|chat|conversation|account|profile|reopen file|previous files|最近|最近使用|récent|zuletzt', re.I)
+
+
+def binding(raw):
+    value = re.sub(rf'<({MOD})>', r'\1+', raw.strip(), flags=re.I)
+    if BINDING.fullmatch(value):
+        return re.sub(rf'({MOD})\+', r'<\1>', value, flags=re.I)
+    return ''
+
+
+def split_label(raw):
+    parts = raw.strip().rsplit(None, 1)
+    if len(parts) == 2 and binding(parts[1]):
+        return parts[0].strip(), binding(parts[1])
+    return raw.partition('\t')[0].strip(), ''
+
+
 def command(label):
-    name = re.sub(r'\([A-Za-z]\)$', '', label.split('\t')[0]).rstrip('.… ')
+    name = re.sub(r'\([A-Za-z]\)$', '', split_label(label)[0]).rstrip('.… ')
     return name if name in COMMANDS else None
 
 
 def accelerator(label, actions):
-    """Only retain recognized key descriptions, never action descriptions."""
-    candidates = [label.partition('\t')[2]]
-    candidates.extend(str(a[2]).split(';')[-1] for a in actions if len(a) > 2)
-    for raw in candidates:
-        value = re.sub(r'<(Ctrl|Control|Shift|Alt|Primary)>', r'\1+', raw, flags=re.I)
-        if re.fullmatch(r'(?:(?:Ctrl|Control|Shift|Alt|Primary)\+)+(?:[A-Z0-9=+-]|F[1-9][0-2]?)', value, re.I):
-            return re.sub(r'(Ctrl|Control|Shift|Alt|Primary)\+', r'<\1>', value, flags=re.I)
+    hint = split_label(label)[1]
+    if hint:
+        return hint
+    for action in actions:
+        if len(action) > 2:
+            hint = binding(str(action[2]).split(';')[-1])
+            if hint:
+                return hint
     return ''
 
 
+def safe_label(label):
+    return (0 < len(label) <= 80 and label.isprintable()
+            and not DYNAMIC.search(label) and not re.search(r'[@\\/:]|\w\.\w|^\d+\s', label))
+
+
+def fingerprint(label, salt):
+    return hashlib.blake2b(label.encode(), salt=bytes.fromhex(salt), digest_size=16).hexdigest()
+
+
+def persistent(nodes):
+    """Persist only standard names. Unknown commands must be rehydrated."""
+    result = []
+    for node in nodes:
+        if node.get('separator'):
+            result.append({'separator': True})
+            continue
+        saved = {k:node[k] for k in ('role','route','down','popup','hidden','lazy','accel',
+                                      'label','salt','digest','bar') if k in node}
+        if not command(saved.get('label','')):
+            label = saved.pop('label', None)
+            if label:
+                saved['salt'] = secrets.token_hex(16)
+                saved['digest'] = fingerprint(label, saved['salt'])
+        saved['children'] = persistent(node['children'])
+        result.append(saved)
+    return result
+
+
 def valid(node):
-    require(node['role'] in ROLES and command(node['label']))
-    require(re.fullmatch(r"[A-Za-z /]+(?:\([A-Za-z]\))?(?:…|\.\.\.)?", node['label']))
-    route = node['route']
-    require(isinstance(route, list) and 0 < len(route) <= 32
-            and all(type(i) is int and 0 <= i < 800 for i in route))
+    require(node['role'] in ROLES)
+    if 'digest' in node:
+        require(re.fullmatch('[0-9a-f]{32}', node['salt']) and
+                re.fullmatch('[0-9a-f]{32}', node['digest']))
+    else:
+        require(safe_label(node['label']) or command(node['label']))
+    for route in [node['route']] + [node[k] for k in ('popup','bar') if k in node]:
+        require(isinstance(route, list) and 0 < len(route) <= 32
+                and all(type(i) is int and 0 <= i < 800 for i in route))
     require(type(node['down']) is int and 0 <= node['down'] <= 800)
 
 
@@ -62,20 +116,35 @@ def render(nodes, actions, parents=()):
         chain = parents + (node,)
         if parents:
             parent = parents[-1]
-            if parent.get('popup') is None:
-                require(node['route'][:-1] == parent['route'])
-            else:
-                require(node['route'][:-1] == parent['popup'])
-        key = 'accessible-' + '.'.join(map(str, node['route']))
+            require(node['route'][:-1] == parent.get('popup', parent['route']))
+        key = 'accessible-' + '-'.join('.'.join(map(str, p['route'])) for p in chain)
         children = render(node['children'], actions, chain)
         if not children:
             require(key not in actions)
-            actions[key] = chain
-        tree.append(dict(label=node['label'], key=key, enabled=True,
-                         accel=accelerator('', [('', '', node.get('accel',''))]),
-                         children=children, toggleType={8:'checkmark',45:'radio'}.get(node['role'],''),
-                         toggleState=None))
+            if not node.get('lazy'):
+                actions[key] = chain
+        state = node.get('_state', set())
+        tree.append(dict(label=node.get('label') or 'Load menu state…', key=key,
+                         enabled=bool((children or key in actions) and node.get('label')
+                                      and ENABLED in state and VISIBLE in state),
+                         accel=binding(node.get('accel','')), children=children,
+                         toggleType={8:'checkmark',45:'radio'}.get(node['role'],''),
+                         toggleState=4 in state if state else None))
     return tree
+
+
+def poll(read, timeout=.35):
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            value = read()
+            if value:
+                return value
+        except IndexError:
+            pass
+        if time.monotonic() >= until:
+            raise Refused('Refresh required')
+        time.sleep(.015)
 
 
 class Session:
@@ -110,6 +179,7 @@ class Session:
                 'Ambiguous window')
 
     def call(self, ref, method, *args, iface=ACC):
+        require(not getattr(self, 'cancelled', lambda: False)(), 'Cancelled')
         require(time.monotonic() < self.end, 'Timeout')
         obj = self.bus.get_object(*ref, introspect=False)
         return getattr(dbus.Interface(obj, iface), method)(*args, timeout=.5)
@@ -123,21 +193,21 @@ class Session:
         return int(self.call(ref, 'GetRole'))
 
     def name(self, ref):
-        return self.raw_name(ref).split('\t')[0]
+        return split_label(self.raw_name(ref))[0]
 
     def raw_name(self, ref):
         return str(self.call(ref, 'Get', ACC, 'Name', iface=PROPS))
 
     def state(self, ref):
         words = self.call(ref, 'GetState')
-        return {i for i in range(32) if int(words[0]) & (1 << i)}
+        return {i for i in range(len(words)*32) if int(words[i//32]) & (1 << (i%32))}
 
-    def walk(self):
+    def walk(self, skip=None):
         pending = deque([(self.root, [])])
         seen = set()
         while pending:
             ref, path = pending.popleft()
-            if ref in seen or ref[0] != self.root[0]:
+            if (path and path[0] == skip) or ref in seen or ref[0] != self.root[0]:
                 continue
             seen.add(ref)
             require(len(seen) <= 800 and len(path) <= 32, 'Menu too large')
@@ -147,26 +217,19 @@ class Session:
                 pending.extend((c, path+[i]) for i,c in enumerate(self.kids(ref)))
                 require(len(pending) <= 800, 'Menu too large')
 
-    def resolve(self, node):
-        valid(node)
-        ref = self.root
-        for i in node['route']:
-            ref = self.kids(ref)[i]
-            require(ref[0] == self.root[0])
-        require(self.role(ref) == node['role'] and self.name(ref) == node['label'])
-        return ref
-
     def key(self, value):
         self.guard()
         require(self.keyer.send(value))
 
-    def action(self, ref, heading=False):
+    def action(self, ref, heading=False, requested=None):
         try:
             actions = self.call(ref, 'GetActions', iface=ACTION)
         except dbus.exceptions.DBusException:
             return False
         indices = [i for i,a in enumerate(actions) if a[0].lower() in ('click','activate','press')]
-        if actions and not actions[0][0] and (self.work or (heading and self.app == NOTION)):
+        if requested:
+            indices = [i for i,a in enumerate(actions) if a[0].lower() == requested]
+        elif actions and not actions[0][0] and (self.work or (heading and self.app == NOTION)):
             indices = [0]
         if len(indices) != 1:
             return False
@@ -179,12 +242,6 @@ class Session:
         require(self.call(ref, 'DoAction', dbus.Int32(indices[0]), iface=ACTION))
         return True
 
-    def control(self, selector):
-        role = selector['role']
-        require(role in (43,62) and selector['name'] in ('Zoom In','Zoom Out'))
-        hits = [r for r,p,k in self.walk() if k == role and self.name(r) == selector['name']]
-        require(len(hits) == 1 and self.action(hits[0]))
-
     def reveal(self):
         self.key('Alt_L')
         self.opened = True
@@ -196,7 +253,47 @@ class Session:
         finally:
             self.bus.close()
 
-    def rows(self, ref, path, depth=0):
+    def at(self, route):
+        ref = self.root
+        for i in route:
+            ref = self.kids(ref)[i]
+            require(ref[0] == self.root[0])
+        return ref
+
+    def resolve(self, node):
+        valid(node)
+        ref = self.at(node['route'])
+        require(self.role(ref) == node['role'])
+        label = self.name(ref)
+        if 'digest' in node:
+            require(safe_label(label) and fingerprint(label, node['salt']) == node['digest'])
+            node['label'] = label
+        else:
+            require(label == node['label'])
+        return ref
+
+    def control(self, selector):
+        role, name = selector['role'], selector['name']
+        action = selector.get('action', 'click')
+        require(role in (43,62) and isinstance(name, str) and safe_label(name)
+                and action in ('click','press','activate'))
+        parent = selector.get('parent')
+        hits = []
+        for ref, path, kind in self.walk():
+            if kind != role or self.raw_name(ref) != name:
+                continue
+            if parent:
+                ancestor = self.at(path[:-1])
+                if (self.role(ancestor) != parent['role'] or
+                        self.raw_name(ancestor) != parent['name']):
+                    continue
+            hits.append((ref,path))
+        require(len(hits) == 1)
+        ref, path = hits[0]
+        require(self.at(path) == ref and self.raw_name(ref) == name and self.role(ref) == role)
+        require(self.action(ref, requested=action))
+
+    def rows(self, ref, path, depth=0, restricted=False):
         require(depth < 10)
         rows = []
         down = 0
@@ -205,95 +302,178 @@ class Session:
             role = self.role(child)
             if role == 50:
                 rows.append({'separator':True})
-            elif role in ROLES:
-                raw = self.raw_name(child)
-                label = raw.split('\t')[0]
-                if ENABLED in self.state(child):
-                    down += 1
-                if not command(label):
-                    continue
-                row = dict(label=label, role=role, route=path+[i], down=down, children=[])
-                try:
-                    actions = self.call(child, 'GetActions', iface=ACTION)
-                except dbus.exceptions.DBusException:
-                    actions = []
-                row['accel'] = accelerator(raw, actions)
-                valid(row)
-                if role == 33:
-                    row['children'] = self.rows(child, path+[i], depth+1)
-                rows.append(row)
+                continue
+            if role not in ROLES:
+                continue
+            raw = self.raw_name(child)
+            label = split_label(raw)[0]
+            state = self.state(child)
+            if ENABLED in state and VISIBLE in state:
+                down += 1
+            if not command(label) and (restricted or not safe_label(label)):
+                continue
+            row = dict(label=label, role=role, route=path+[i], down=down,
+                       children=[], _state=state)
+            try:
+                actions = self.call(child, 'GetActions', iface=ACTION)
+            except dbus.exceptions.DBusException:
+                actions = []
+            row['accel'] = accelerator(raw, actions)
+            valid(row)
+            if role == 33 or 9 in state or 42 in state:
+                row['children'] = self.rows(child, path+[i], depth+1,
+                    restricted or command(label) in ('History','Window','Bookmarks'))
+                row['lazy'] = not row['children']
+            rows.append(row)
         return rows
 
     def open(self, node):
         ref = self.resolve(node)
-        require(node['role'] == 33 or
-                (self.app == NOTION and node['role'] == 35) or
-                (self.work and command(node['label']) in ('Edit','Help','Window')))
+        state = self.state(ref)
+        require(node['role'] == 33 or 9 in state or 42 in state or
+                (self.app == NOTION and node['role'] == 35 and node.get('bar')) or
+                (self.work and node.get('bar') and command(node['label']) in ('Edit','Help','Window')))
+        require(10 not in state, 'Cancelled')
         require(self.action(ref, True))
         self.opened = True
+
+    def associated(self, popup, heading, label):
+        # ATSPI_RELATION_POPUP_FOR and CONTROLLED_BY override any label.
+        try:
+            relations = self.call(popup, 'GetRelationSet')
+        except dbus.exceptions.DBusException:
+            relations = []
+        owners = {(str(s or popup[0]), str(p)) for kind,refs in relations
+                  if kind in (4,15) for s,p in refs}
+        if owners:
+            return owners == {heading}
+        return bool(label) and self.name(popup) == label
+
+    def popup(self, node, route):
+        ref = self.at(route)
+        if self.role(ref) not in (33,41) or SHOWING not in self.state(ref):
+            return None
+        require(self.associated(ref, self.resolve(node), node['label']))
+        return ref
+
+    def expand(self, node, depth=0):
+        require(depth < 8, 'Menu too large')
+        self.open(node)
+
+        def locate():
+            ref = self.resolve(node)
+            if self.kids(ref):
+                return ref, node['route']
+            # Detached Chromium menu windows are siblings of the main
+            # frame. Search those branches only, never the document tree.
+            candidates = []
+            for r, path, role in self.walk(skip=node['route'][0]):
+                if role in (33,41) and SHOWING in self.state(r) and self.associated(r, ref, node['label']):
+                    candidates.append((r,path))
+            require(len(candidates) <= 1, 'Ambiguous window')
+            return candidates[0] if candidates else None
+
+        parent, route = poll(locate)
+        if route != node['route']:
+            node['popup'] = route
+        node['lazy'] = True
+        node['children'] = self.rows(parent, route, depth+1,
+                                     command(node['label']) in ('History','Window','Bookmarks'))
+        require(any(not c.get('separator') for c in node['children']), 'No menubar')
+        self.expand_nested(node, depth+1)
+
+    def expand_nested(self, node, depth):
+        for child in node['children']:
+            if child.get('lazy') and ENABLED in child['_state'] and SHOWING in child['_state']:
+                self.expand(child, depth)
+                self.key('Escape')
+            elif child.get('children'):
+                self.expand_nested(child, depth+1)
 
     def learn(self):
         snapshot = list(self.walk())
         bars = [(r,p) for r,p,k in snapshot if k == 34]
-        if self.work or self.app == NOTION:
-            require(not any(k == 33 and SHOWING in self.state(r)
-                            and all(p[:len(path)] != path for _,path in bars)
-                            for r,p,k in snapshot), 'Cancelled')
+        require(not any(k in (33,41) and SHOWING in self.state(r)
+                        and all(p[:len(path)] != path for _,path in bars)
+                        for r,p,k in snapshot), 'Cancelled')
         hidden = not bars and self.app == NOTION
         if hidden:
             self.reveal()
-            for _ in range(5):
-                time.sleep(.04)
-                bars = [(r,p) for r,p,k in self.walk() if k == 34]
-                if bars:
-                    break
+            bars = poll(lambda: [(r,p) for r,p,k in self.walk() if k == 34])
         require(len(bars) == 1, 'No menubar')
-        headings = self.rows(*bars[0])
         result = []
-        for node in headings:
+        for node in self.rows(*bars[0]):
             if node.get('separator'):
                 continue
-            node['hidden'] = hidden
-            if not node['children'] and (self.work or self.app == NOTION):
-                if command(node['label']) == 'About':
+            node.update(hidden=hidden, bar=bars[0][1])
+            if 10 in node['_state']:
+                raise Refused('Cancelled')
+            if not node['children']:
+                proven = ((self.app == NOTION and command(node['label']) in
+                           ('File','Edit','View','History','Window','Help')) or
+                          (self.work and command(node['label']) in ('Edit','Window','Help')))
+                if not (proven or node.get('lazy')) or ENABLED not in node['_state']:
                     continue
-                self.open(node)
-                for _ in range(5):
-                    time.sleep(.04)
-                    children = self.rows(self.resolve(node), node['route'])
-                    if children:
-                        node['children'] = children
-                        break
-                    # Chromium can expose a detached popup. Require a unique
-                    # showing menu with the same semantic heading.
-                    popups = [(r,p) for r,p,k in self.walk() if k == 33
-                              and p[:len(bars[0][1])] != bars[0][1]
-                              and SHOWING in self.state(r) and self.name(r) == node['label']]
-                    if len(popups) == 1:
-                        node['popup'] = popups[0][1]
-                        node['children'] = self.rows(*popups[0])
-                        break
-            if node['children']:
+                self.expand(node)
+            else:
+                self.expand_nested(node, 1)
+            if any(not c.get('separator') for c in node['children']):
                 result.append(node)
         require(result, 'No menubar')
         return result
 
+    def refresh(self, menus, reveal=False):
+        """Read only known routes. Never auto-open menus during focus."""
+        def visit(node):
+            if node.get('separator'):
+                return
+            try:
+                ref = self.resolve(node)
+                node['_state'] = self.state(ref)
+                if node.get('lazy'):
+                    if not reveal or ENABLED not in node['_state']:
+                        return
+                    self.open(node)
+                    if 'popup' in node:
+                        poll(lambda: self.popup(node, node['popup']))
+                    else:
+                        poll(lambda: self.kids(ref))
+                for child in node['children']:
+                    visit(child)
+                if node.get('lazy') and not node.get('bar'):
+                    self.key('Escape')
+            except (IndexError, Refused) as exc:
+                if reveal or str(exc) == 'Cancelled':
+                    raise
+                node['_state'] = set()
+
+        if reveal and menus[0].get('hidden'):
+            self.reveal()
+            poll(lambda: self.at(menus[0]['bar']))
+        for node in menus:
+            visit(node)
+        return menus
+
     def activate(self, chain):
         head, leaf = chain[0], chain[-1]
+        require(len(chain) >= 2)
         if head.get('hidden'):
             self.reveal()
-            time.sleep(.07)
-        require(len(chain) >= 2)
+            poll(lambda: self.at(head['bar']))
+        if 'bar' in head:
+            require(head['route'][:-1] == head['bar'] and self.role(self.at(head['bar'])) == 34)
         for parent in chain[:-1]:
             ref = self.resolve(parent)
             require(ENABLED in self.state(ref))
-            if self.work or self.app == NOTION:
+            if parent.get('lazy') or ('bar' not in head and (self.work or self.app == NOTION)):
                 self.open(parent)
-                time.sleep(.08)
-            if 'popup' in parent:
-                popup = dict(parent, route=parent['popup'], role=33)
-                require(SHOWING in self.state(self.resolve(popup)))
-        ref = self.resolve(leaf)
+                if 'popup' in parent:
+                    poll(lambda: self.popup(parent, parent['popup']))
+        def ready():
+            item = self.resolve(leaf)
+            return item if SHOWING in self.state(item) else None
+
+        ref = poll(ready)
         state = self.state(ref)
         require({ENABLED, SHOWING, VISIBLE} <= state)
         accel = {'Zoom Out':'<Ctrl>minus','Actual Size':'<Ctrl>0'}.get(command(leaf['label']))
@@ -303,18 +483,24 @@ class Session:
             self.key(accel)
             return
         if self.app != NOTION and self.action(ref):
-            self.opened = False
             return
         require(self.opened and 0 < leaf['down'] <= 50)
-        for _ in range(leaf['down']):
-            if {SELECTED, FOCUSED} & self.state(ref):
-                break
-            self.key('Down')
-        for _ in range(6):
-            state = self.state(self.resolve(leaf))
-            if {SELECTED, FOCUSED} & state and {ENABLED, SHOWING, VISIBLE} <= state:
-                self.opened = False
-                self.key('Return')
-                return
-            time.sleep(.03)
-        raise Refused('Refresh required')
+        count = leaf['down']
+        if not ({SELECTED, FOCUSED} & state):
+            while count:
+                batch = min(8, count)
+                if batch == 1:
+                    self.key('Down')
+                else:
+                    require(self.keyer.down(batch, self.guard))
+                count -= batch
+
+        def selected():
+            current = self.resolve(leaf)
+            require(current == ref)
+            live = self.state(current)
+            return {SELECTED, FOCUSED} & live and {ENABLED, SHOWING, VISIBLE} <= live
+
+        poll(selected)
+        self.opened = False
+        self.key('Return')

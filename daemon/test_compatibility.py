@@ -157,7 +157,7 @@ class Protocol(unittest.TestCase):
         with patch('compatibility.comm',side_effect=names.get):
             self.assertTrue(matches('app',1,1))
             self.assertFalse(matches('app',1,2))
-            with patch('compatibility.sandbox',return_value=('app','instance')):
+            with patch('compatibility.sandbox',return_value=('app','instance')), patch('compatibility.proxy_socket',return_value=True):
                 self.assertTrue(matches('app',1,2))
 
     def test_privacy(self):

@@ -54,7 +54,7 @@ def matches(app, pid, owner):
         return True
     if comm(owner) == 'xdg-dbus-proxy':
         identity = sandbox(pid)
-        return identity[0] == app and bool(identity[1]) and sandbox(owner) == identity
+        return identity[0] == app and bool(identity[1]) and proxy_socket(pid, owner)
     return False
 
 
@@ -101,3 +101,59 @@ class Cache:
 REASONS = {'Interrupted', 'Cancelled', 'Discovery failed', 'Accessibility disabled',
            'Ambiguous window', 'No menubar', 'Timeout', 'Menu too large',
            'Refresh required', 'Ready', 'Cleared', 'No focused application'}
+
+
+def proxy_socket(pid, owner, proc=Path('/proc')):
+    """Join an actual listening FD to a bind-mounted Flatpak bus socket.
+
+    The kernel socket inode used by /proc/net/unix is distinct from the
+    filesystem inode. Compare the latter through the two mount namespaces.
+    """
+    import stat
+    app = proc / str(pid) / 'root'
+    proxy = proc / str(owner)
+    try:
+        sockets = set()
+        for path in ('run/flatpak/at-spi-bus', 'run/flatpak/bus'):
+            try:
+                info = (app / path).stat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISSOCK(info.st_mode):
+                sockets.add((info.st_dev, info.st_ino))
+        if not sockets:
+            return False
+        owned = set()
+        for fd in (proxy / 'fd').iterdir():
+            try:
+                owned.add(os.readlink(fd))
+            except FileNotFoundError:
+                continue
+        with (proxy / 'net/unix').open() as stream:
+            for line in stream:
+                fields = line.strip().split(None, 7)
+                if len(fields) != 8 or fields[3:6] != ['00010000','0001','01']:
+                    continue
+                if f'socket:[{fields[6]}]' not in owned:
+                    continue
+                path = Path(fields[7])
+                if not path.is_absolute() or '..' in path.parts:
+                    continue
+                try:
+                    bound = (proxy / 'root' / path.relative_to('/')).stat()
+                except FileNotFoundError:
+                    continue
+                if (bound.st_dev, bound.st_ino) in sockets:
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def unique_process_window(target):
+    """Only use a PID-scoped export if niri ties it to one window."""
+    if not target or comm(target[2]).startswith('xwayland-satell'):
+        return False
+    windows = json.loads(subprocess.check_output(
+        ['niri', 'msg', '-j', 'windows'], timeout=.35, stderr=subprocess.DEVNULL))
+    return [w['id'] for w in windows if w.get('pid') == target[2]] == [target[0]]

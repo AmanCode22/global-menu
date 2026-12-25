@@ -1,0 +1,246 @@
+"""Model live AT-SPI object churn, using actual Session traversal and dispatch."""
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from test_daemon import gmd
+import accessible as a
+from compatibility import Refused, proxy_socket, unique_process_window
+from keyer import Keyer
+
+ACTIVE = {8,25,30}
+
+
+class Bus:
+    def __init__(self):
+        self.objects = {}
+        self.events = []
+        self.owner = ':1.42'
+        self.add('root',75,'', ['frame'])
+        self.add('frame',23,'Private title', ['bar'])
+        self.add('bar',34,'', ['heading'])
+        self.add('heading',33,'File', ['print'])
+        self.add('print',35,'Print…')
+
+    def add(self, path, role, name, children=(), state=ACTIVE, action='click'):
+        self.objects[path] = dict(role=role,name=name,children=list(children),
+                                  state=set(state),action=action)
+
+    def ref(self, path):
+        return self.owner, '/org/a11y/atspi/accessible/' + path
+
+    def get_object(self, owner, path, introspect):
+        assert owner == self.owner and not introspect
+        key = path.rsplit('/',1)[1]
+        item = self.objects[key]
+        class Object:
+            def GetChildren(obj, timeout):
+                return [self.ref(k) for k in item['children']]
+
+            def GetRole(obj, timeout):
+                return item['role']
+
+            def Get(obj, iface, prop, timeout):
+                assert (iface,prop) == (a.ACC,'Name')
+                return item['name']
+
+            def GetState(obj, timeout):
+                mask = sum(1 << bit for bit in item['state'])
+                return [mask & 0xffffffff, mask >> 32]
+
+            def GetActions(obj, timeout):
+                return [(item['action'], '', item.get('binding',''))]
+
+            def GetRelationSet(obj, timeout):
+                return [(15,[self.ref(item['parent'])])] if 'parent' in item else []
+
+            def DoAction(obj, index, timeout):
+                assert index == 0
+                self.events.append(key)
+                if 'on_open' in item:
+                    item['on_open']()
+                return True
+        return Object()
+
+
+class Wire(unittest.TestCase):
+    def setUp(self):
+        for field,value in [('Interface',lambda obj,interface:obj),('Int32',int)]:
+            stub = patch.object(a.dbus,field,value,create=True)
+            stub.start()
+            self.addCleanup(stub.stop)
+        self.b = Bus()
+        self.s = object.__new__(a.Session)
+        self.s.bus, self.s.root = self.b,self.b.ref('root')
+        self.s.work,self.s.app = False,'unknown'
+        self.s.end = time.monotonic()+3
+        self.s.guard,self.s.keyer,self.s.opened = Mock(),Mock(),False
+
+    def test_workbuddy_labels(self):
+        for raw, expected, hint in [('Undo(U) Ctrl+Z','Undo(U)','<Ctrl>Z'),
+                                    ('Redo(R) Ctrl+Y','Redo(R)','<Ctrl>Y'),
+                                    ('Copy(C) Ctrl+C','Copy(C)','<Ctrl>C'),
+                                    ('Copy(C)\tCtrl+C','Copy(C)','<Ctrl>C'),
+                                    ('Zoom In Ctrl++','Zoom In','<Ctrl>+'),
+                                    ('Paste','Paste','<Control>v')]:
+            with self.subTest(raw=raw):
+                self.b.objects['print'].update(name=raw,binding=';Alt+E;<Control>v')
+                head = self.s.learn()[0]
+                leaf = head['children'][0]
+                self.assertEqual((leaf['label'],leaf['accel']),(expected,hint))
+                self.s.activate([head,leaf])
+        self.assertEqual(self.b.events,['print']*6)
+
+    def test_generic_and_private(self):
+        self.b.objects['heading'].update(name='Werkzeuge',children=['print','recent','path'])
+        self.b.objects['print']['name'] = 'Bild drehen'
+        self.b.add('recent',33,'Recent Documents',['secret'])
+        self.b.add('secret',35,'Private name')
+        self.b.add('path',35,'/home/private/example.pdf')
+        menus = self.s.learn()
+        self.assertEqual(len(menus[0]['children']),1)
+        saved = a.persistent(menus)
+        for forbidden in ('Private','Werkzeuge','Bild drehen','/home','_state',':1.42'):
+            self.assertNotIn(forbidden,json.dumps(saved))
+        self.assertFalse(a.render(saved,{})[0]['enabled'])
+        self.s.refresh(saved)
+        self.assertEqual(a.render(saved,{})[0]['children'][0]['label'],'Bild drehen')
+        self.b.objects['print']['name'] = 'Other action'
+        self.assertRaises(Refused,self.s.activate,[saved[0],saved[0]['children'][0]])
+
+    def test_live_state(self):
+        self.b.add('radio',45,'Fit Width',state=ACTIVE|{4})
+        self.b.add('check',8,'Show Grid',state={25,30})
+        self.b.objects['heading']['children'] = ['radio','check']
+        saved = a.persistent(self.s.learn())
+        self.assertNotIn('_state',json.dumps(saved))
+        for flag in (True,False):
+            self.b.objects['radio']['state'] = ACTIVE | ({4} if flag else set())
+            self.b.objects['check']['state'] = {25,30} if flag else ACTIVE|{4}
+            radio,check = a.render(self.s.refresh(saved),{})[0]['children']
+            self.assertEqual((radio['toggleType'],radio['toggleState']),('radio',flag))
+            self.assertEqual((check['enabled'],check['toggleState']),(not flag,not flag))
+
+    def detached(self):
+        b = self.b
+        b.add('heading',35,'File',state=ACTIVE|{42})
+        b.add('popupWindow',69,'',['popup'])
+        b.add('popup',41,'',['nested'])
+        b.objects['popup']['parent'] = 'heading'
+        b.add('nested',33,'Export',state=ACTIVE|{9})
+        b.add('secondWindow',69,'',['second'])
+        b.add('second',33,'Export',['print'])
+        b.objects['heading']['on_open'] = lambda: b.objects['root'].update(children=['frame','popupWindow'])
+        b.objects['nested']['on_open'] = lambda: b.objects['root'].update(
+            children=['frame','popupWindow','secondWindow'])
+
+    def test_detached_nested(self):
+        self.detached()
+        menus = self.s.learn()
+        self.assertEqual(self.b.events,['heading','nested'])
+        self.b.objects['root']['children'] = ['frame']
+        self.b.objects['print']['name'] = 'Print…'
+        actions = {}
+        a.render(a.persistent(menus),actions)
+        self.s.walk = Mock(side_effect=AssertionError('warm traversal'))
+        self.s.activate(next(iter(actions.values())))
+        self.assertEqual(self.b.events[-3:],['heading','nested','print'])
+
+    def test_detached_wrong_parent(self):
+        self.detached()
+        menus = self.s.learn()
+        self.b.objects['popup'].update(name='File',parent='frame')
+        actions = {}
+        a.render(menus,actions)
+        self.assertRaises(Refused,self.s.activate,next(iter(actions.values())))
+        self.assertNotIn('print',self.b.events)
+
+    def test_accesskit(self):
+        self.b.add('bar',63,'Toolbar',['control'])
+        self.b.add('control',62,'Show Outline')
+        selector = dict(role=62,name='Show Outline',parent=dict(role=63,name='Toolbar'))
+        self.s.control(selector)
+        self.b.add('another',62,'Show Outline')
+        self.b.objects['bar']['children'].append('another')
+        self.assertRaises(Refused,self.s.control,selector)
+        self.assertEqual(self.b.events,['control'])
+
+    def test_batch(self):
+        b = self.b
+        self.s.app = a.NOTION
+        b.objects['print']['action'] = ''
+        for i in range(4):
+            b.add(str(i),35,'Zoom In')
+        b.add('disabled',35,'Quit',state={25,30})
+        b.add('separator',50,'')
+        b.objects['heading']['children'] = ['0','1','disabled','2','separator','3','print']
+        head = self.s.learn()[0]
+        head['lazy'] = True
+        def batch(n,guard):
+            guard()
+            self.assertEqual(n,5)
+            b.objects['print']['state'].add(23)
+            return True
+        self.s.keyer.down.side_effect = batch
+        self.s.activate([head,head['children'][-1]])
+        self.s.keyer.down.assert_called_once()
+        self.s.keyer.send.assert_called_once_with('Return')
+
+    def test_cancel_during_call(self):
+        self.s.cancelled = lambda: True
+        self.assertRaises(Refused,self.s.learn)
+        self.assertEqual(self.b.events,[])
+
+
+class Platform(unittest.TestCase):
+    def test_proxy_different_parents_and_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ('1/root/run/flatpak','2/root/run/user','2/fd','2/net'):
+                (root/folder).mkdir(parents=True)
+            (root/'1/status').write_text('PPid: 30')
+            (root/'2/status').write_text('PPid: 40')
+            path = root/'2/root/run/user/endpoint'
+            os.mknod(path, stat.S_IFSOCK | 0o600)
+            os.link(path,root/'1/root/run/flatpak/at-spi-bus')
+            (root/'2/net/unix').write_text('000: 00000002 00000000 00010000 0001 01 99 /run/user/endpoint\n')
+            (root/'2/fd/4').symlink_to('socket:[99]')
+            self.assertTrue(proxy_socket(1,2,root))
+            (root/'2/fd/4').unlink()
+            (root/'2/fd/4').symlink_to('socket:[100]')
+            self.assertFalse(proxy_socket(1,2,root))
+
+    def test_niri_same_application(self):
+        windows = [dict(id=i,app_id='same',pid=i) for i in (1,2)]
+        with patch('compatibility.comm',return_value='native'), patch(
+                'compatibility.subprocess.check_output') as read:
+            read.return_value = json.dumps(windows)
+            self.assertTrue(unique_process_window((1,'same',1,'start')))
+            windows[1]['pid'] = 1
+            read.return_value = json.dumps(windows)
+            self.assertFalse(unique_process_window((1,'same',1,'start')))
+
+    def test_single_batch(self):
+        with patch('keyer.subprocess.run',return_value=Mock(returncode=0)) as run:
+            self.assertTrue(Keyer().down(5,Mock()))
+            self.assertEqual(run.call_args.args[0],['wtype']+['-k','Down']*5)
+            run.assert_called_once()
+
+    def test_pending_cancel(self):
+        d = gmd.GlobalMenuDaemon('/unused','')
+        d.pending = old = Mock()
+        d.resolve_fallthrough = Mock()
+        d.registrar = Mock(registrations={})
+        d.worker = Mock()
+        d.resolve()
+        old.cancel.assert_called_once()
+        self.assertEqual(d.generation,1)
+
+
+if __name__ == '__main__':
+    unittest.main()
