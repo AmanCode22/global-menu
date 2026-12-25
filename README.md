@@ -64,6 +64,12 @@ widget to your bar. The widget appears only when a window is focused.
   breadcrumbs appears inside submenus.
 - Menu labels that do not fit the bar's width budget stay reachable under the
   » button, which opens the popup with the overflowed menus listed.
+  Automatic fitting estimates the section from logical output dimensions,
+  bar margins, neighboring widgets and content scales. Noctalia does not
+  report the final clipped slot or text measurements to bar plugins. Dynamic
+  or unusually wide neighbors can still need a smaller explicit width.
+  Without matching placement data the fallback uses one third of the
+  logical width or half the height for a vertical bar.
 - Open or close the popup from a terminal:
 
 ```sh
@@ -122,7 +128,7 @@ plugin row); the two widget settings are edited where the widget is added.
 | `highlight_color` | `select` | `primary` | Theme color for the open menu's label and the hovered or selected row: `primary`, `secondary` or `tertiary`. |
 | `highlight_style` | `select` | `tint` | `tint` shades the highlight faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. |
 | `max_menus` | `int` (widget) | `0` | Maximum directly visible headings. Remaining menus move under ». Zero uses the size budget alone. |
-| `bar_max_width` | `int` (widget) | `0` | Max width in px for the app name and menu labels before the rest moves under »; `0` fits to half of the logical output width (height on vertical bars). |
+| `bar_max_width` | `int` (widget) | `0` | Maximum strip size in logical pixels including the app name and overflow arrow. `0` estimates space from the bar layout. |
 
 Corner radii of the menu labels and rows follow the shell's roundness setting
 (`shell.corner_radius_scale`), so a square shell gets square menus.

@@ -39,7 +39,7 @@
     },
     "bar_max_width": {
       "label": "Menu bar width budget",
-      "description": "Maximum width in px for the app name and menu labels before the rest moves under the » button; 0 fits to half of the logical output width or vertical height."
+      "description": "Maximum strip size in logical pixels including the app name and » button. Set to 0 to estimate space from the bar layout."
     }
   }
 }

@@ -14,10 +14,12 @@ local ui=setmetatable({}, {__index=function(_,kind)
     return function(t,c) t.kind=kind; t.children=c or {}; return t end
 end})
 local panelEnv
+local settings = {bar={main={start={"amancode22/global-menu:menubar"}, capsule_padding=0}}}
+local outputScale = 2
 local api={
     state={get=function(k) return state[k] end,set=set,watch=watch},
-    getConfig=function(k) return config[k] end,getSetting=noop,nowMs=function() return 123 end,
-    outputs=function() return {{name="other",width=30},{name="here",width=width,height=height,scale=2}} end,
+    getConfig=function(k) return config[k] end,getSetting=function(key)return settings[key] end,nowMs=function() return 123 end,
+    outputs=function() return {{name="other",width=30},{name="here",width=width,height=height,scale=outputScale}} end,
     setUpdateInterval=noop, json={encode=function(x)return x end},
     togglePanel=function() panelEnv.onOpen() end,
     http=function(req) request=req.body end
@@ -78,6 +80,47 @@ local result=hud.leafRow(state.menu,{label="Example",key="Menu:sub",path=""},tru
 hud.activate(result.id)
 assert(request.id==2 and request.key=="Menu:sub")
 print("Widget, overflow, panel and HUD callbacks passed")
+
+-- Fedora 44, niri, 1920x1080 at 125%. The screenshot has three icons
+-- before Chrome and a center section clipping the strip near logical x=688.
+vertical, width, height, outputScale=false,1536,864,1.25
+settings.bar.main={start={"launcher","files","chat","gm"},center={"clock"},
+                   padding=14,thickness=34,widget_spacing=6}
+settings.widget={gm={type="amancode22/global-menu:menubar"}}
+w.onConfigChanged()
+set("menuDebug",true)
+local labels={"File","Edit","View","Navigate","Bookmarks","Tabs","Tab Groups","Window","Help"}
+local headings={}
+for i,label in ipairs(labels) do
+    headings[i]={label=label,children={{label="Child",children={{label="Action",key="chrome"..i,enabled=true}}}}}
+end
+set("menu",{app="google-chrome",appName="Google Chrome",source="shortcut",tree=headings,id=3})
+assert(arrow() and state.overflow.count==6 and state.overflow.total==3)
+assert(state.layoutDebug.used+36<=state.layoutDebug.budget and state.layoutDebug.budget<=576)
+arrow().onClick()
+assert(#rows()==3)
+rows()[1].onClick()
+rows()[1].onClick()
+rows()[1].onClick()
+assert(request.id==3 and request.key=="chrome7")
+settings.bar.main.font_scale=1.3
+w.onConfigChanged()
+assert(state.overflow.total>3)
+settings.bar.main.font_scale=1
+settings.bar.main.margin_ends="10%"
+w.onConfigChanged()
+assert(state.overflow.total>3)
+settings.bar=nil
+w.onConfigChanged()
+assert(arrow() and state.layoutDebug.budget==512)
+arrow().onClick()
+width=3000
+w.update()
+assert(not arrow() and state.openMenu~="__overflow__")
+config.bar_max_width=480
+w.onConfigChanged()
+assert(arrow() and state.layoutDebug.budget==480)
+print("Chrome clipping, layout changes and overflow activation passed")
 
 -- The service must not lose pre-hello debug requests or trust stale streams.
 local now, streams, sent, errors = 1, {}, {}, 0
