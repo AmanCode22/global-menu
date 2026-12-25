@@ -301,6 +301,7 @@ class GlobalMenuDaemon(object):
                                      on_update=self._on_windows_changed,
                                      log=self.log)
         if not self.wayland.start():
+            self.wayland.stop()
             self.wayland = None
             self.log('no wayland tracking; menus match by single '
                      'registration only')
@@ -745,7 +746,14 @@ class GlobalMenuDaemon(object):
         return identifiers
 
     def _reader_changed(self):
-        GLib.idle_add(self._reader_changed_idle)
+        reader = self.reader
+
+        def publish():
+            if not self._stopping and reader is self.reader:
+                self._reader_changed_idle()
+            return False
+
+        GLib.idle_add(publish)
 
     def _reader_changed_idle(self):
         if self.reader is not None and self.reader.empty() and self.source_name in ('dbusmenu','gtk'):
@@ -923,6 +931,8 @@ class GlobalMenuDaemon(object):
                 GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
 
     def _reemit_after_activate(self):
+        if self._stopping:
+            return False
         if self.reader is not None:
             try:
                 self.reader.refresh()
@@ -979,7 +989,7 @@ class GlobalMenuDaemon(object):
         for source in (self._heartbeat_id, self._initial_id, self._watch_id, self._resolve_id):
             if source:
                 GLib.source_remove(source)
-        if self._death_watch:
+        if self._death_watch is not None:
             self._death_watch.remove()
         if self.reader is not None:
             try:
@@ -992,9 +1002,11 @@ class GlobalMenuDaemon(object):
             self._http.shutdown()
             self._http.server_close()
             self._http = None
+            CommandServer.daemon_ref = None
+        self.reader = None
         if self.registrar:
             self.registrar.stop()
-        if self.session:
+        if self.session and self.session.get_is_connected():
             self.session.close()
 
 

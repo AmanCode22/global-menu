@@ -66,6 +66,7 @@ class BaseReader(object):
         raise NotImplementedError
 
     def stop(self):
+        self.on_changed = None
         for matcher in self.signal_matcher:
             try:
                 matcher.remove()

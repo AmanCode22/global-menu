@@ -52,6 +52,10 @@ class External(dbus.service.Object):
 class Menu(dbus.service.Object):
     calls = 0
 
+    @dbus.service.method('com.canonical.dbusmenu', in_signature='isvu')
+    def Event(self, item, event, payload, timestamp):
+        print(event, item, flush=True)
+
     @dbus.service.method('com.canonical.dbusmenu', in_signature='iias',
                          out_signature='u(ia{sv}av)')
     def GetLayout(self, parent, depth, fields):
@@ -173,6 +177,40 @@ def accessibility():
     print('8 AT-SPI fixture sessions, 4 guarded DoAction calls and 4 refusals passed')
 
 
+def menu_process():
+    remote = bus()
+    menu = Menu(remote, '/MenuBar/test')
+    registrar = remote.get_object(REGISTRAR_NAME, REGISTRAR_PATH, introspect=False)
+    registrar.RegisterWindow(dbus.UInt32(123), dbus.ObjectPath('/MenuBar/test'),
+                             dbus_interface=REGISTRAR_NAME, timeout=3)
+    GLib.MainLoop().run()
+
+
+def activation(daemon, bridge):
+    from waybridge import Toplevel
+    window = Toplevel(123)
+    window.app_id = Path(sys.executable).resolve().name
+    window.activated = True
+    bridge.toplevels = {123: window}
+    bridge.focused_wid = 123
+    bridge._enqueue('focus', None)
+    bridge.drain()
+    with subprocess.Popen([sys.executable, '-u', __file__, '--menu'],
+                          stdout=subprocess.PIPE) as app:
+        try:
+            until(lambda: daemon.source_name == 'dbusmenu' and
+                  123 in daemon.registrar.registrations, 8)
+            command = daemon.last_tree[0]
+            post({'port': daemon._http_port, 'token': daemon.token},
+                 cmd='activate', id=daemon.out.tree_seq, key=command['key'])
+            until(lambda: select.select([app.stdout], [], [], 0)[0])
+            assert app.stdout.readline() == b'clicked 1\n'
+        finally:
+            app.terminate()
+    until(lambda: not daemon.registrar.registrations and daemon.reader is None)
+    print('Registered application received Event(clicked) via HTTP, focus guard and reader')
+
+
 def focus_changes(data):
     from globalmenu_daemon import GlobalMenuDaemon
     from waybridge import WaylandBridge, Toplevel
@@ -199,6 +237,7 @@ def focus_changes(data):
                           row['generation'] == daemon.generation for row in
                           map(json.loads, log.read_text().splitlines())), 9)
         assert daemon.window is window and daemon.app_id == window.app_id
+        activation(daemon, bridge)
         daemon.resolve()
     finally:
         daemon.shutdown()
@@ -278,6 +317,9 @@ def lifecycle(data):
 
 if __name__ == '__main__':
     assert os.getenv('GLOBAL_MENU_TEST_BUS') == '1', 'Use the isolated test command'
+    if sys.argv[1:] == ['--menu']:
+        menu_process()
+        sys.exit()
     with tempfile.TemporaryDirectory() as tmp:
         os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, WAYLAND_DISPLAY='unavailable')
         os.environ.pop('NIRI_SOCKET', None)

@@ -209,12 +209,20 @@ class WaylandBridge(object):
 
     def stop(self):
         self._running = False
-        try:
-            if self._sock:
-                self._sock.close()
-        except OSError:
-            pass
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._sock.close()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
         self._sock = None
+        if self._rfd is not None:
+            os.close(self._rfd)
+            os.close(self._wfd)
+            self._rfd = self._wfd = None
 
     # ------------------------------------------------------------------ wire
 
