@@ -165,6 +165,7 @@ class Session:
         self.end = time.monotonic() + 12
         self.opened = False
         session = dbus.SessionBus(private=True)
+        session.set_exit_on_disconnect(False)
         try:
             obj = session.get_object('org.a11y.Bus', '/org/a11y/bus', introspect=False)
             require(dbus.Interface(obj, PROPS).Get('org.a11y.Status', 'IsEnabled', timeout=.5),
@@ -173,6 +174,7 @@ class Session:
         finally:
             session.close()
         self.bus = dbus.bus.BusConnection(str(address))
+        self.bus.set_exit_on_disconnect(False)
         try:
             self._select_root(pid)
         except Exception:

@@ -24,7 +24,9 @@ context = GLib.MainContext.default()
 
 
 def bus():
-    return dbus.SessionBus(private=True, mainloop=loop)
+    connection = dbus.SessionBus(private=True, mainloop=loop)
+    connection.set_exit_on_disconnect(False)
+    return connection
 
 
 def until(condition, seconds=5):
@@ -63,6 +65,7 @@ def ownership():
     local = bus()
     registrar = Registrar(local)
     for i in range(24):
+        if i % 6 == 0: print("Ownership cycle", i)
         remote = bus()
         external = External(remote, REGISTRAR_PATH)
         assert remote.request_name(REGISTRAR_NAME, 4) == 1
@@ -113,6 +116,7 @@ def lifecycle(data):
     log = data / 'menu-debug.jsonl'
     for i in range(4):
         count = menu.calls
+        print("Daemon cycle", i)
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0) as child:
             try:
                 assert select.select([child.stdout], [], [], 6)[0]

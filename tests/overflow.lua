@@ -78,3 +78,30 @@ local result=hud.leafRow(state.menu,{label="Example",key="Menu:sub",path=""},tru
 hud.activate(result.id)
 assert(request.id==2 and request.key=="Menu:sub")
 print("Widget, overflow, panel and HUD callbacks passed")
+
+-- The service must not lose pre-hello debug requests or trust stale streams.
+local now, streams, sent, errors = 1, {}, {}, 0
+api.nowMs=function() return now end
+api.pluginDir=function() return "/plugin" end
+api.pluginDataDir=function() return "/data" end
+api.readFile=noop
+api.log=noop
+api.notifyError=function() errors=errors+1 end
+api.runStream=function(_,cb) table.insert(streams,cb); return true end
+api.json.decode=function(x) return x end
+api.http=function(r) table.insert(sent,r.body) end
+local service=entry("service")
+service.onIpc("debug-on")
+assert(#sent==0)
+for i=1,3 do
+    streams[i]({type="hello",port=i,token="test"})
+    assert(state.port==i and sent[#sent-1].cmd=="debug" and sent[#sent-1].enabled)
+    if i>1 then
+        streams[i-1]({type="hello",port=999})
+        assert(state.port==i)
+    end
+    now=now+18000
+    service.update()
+end
+assert(#streams==3 and errors==1 and state.port==nil)
+print("Service debug replay and bounded restart passed")

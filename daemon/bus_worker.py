@@ -72,6 +72,7 @@ def main():
     request = json.loads(sys.stdin.readline())
     if 'native' in request:
         bus = dbus.SessionBus(private=True)
+        bus.set_exit_on_disconnect(False)
         try:
             return native(bus, **request['native'])
         finally:

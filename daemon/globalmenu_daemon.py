@@ -277,6 +277,8 @@ class GlobalMenuDaemon(object):
         self.trace('startup')
         try:
             self.session = dbus.SessionBus(private=True, mainloop=DBusGMainLoop())
+            self.session.set_exit_on_disconnect(False)
+            self.session.call_on_disconnection(self._disconnected)
         except dbus.exceptions.DBusException as exc:
             self.out.line({'type': 'fatal', 'error':
                            'no session bus: %s' % exc})
@@ -323,6 +325,11 @@ class GlobalMenuDaemon(object):
         self._initial_id = GLib.timeout_add(600, self._initial_resolve)
         return True
 
+    def _disconnected(self, _connection):
+        if self._ready:
+            self.trace("bus_disconnected")
+            os.kill(os.getpid(), signal.SIGTERM)
+
     def _schedule_resolve(self):
         if self._ready and not self._resolve_id:
             self._resolve_id = GLib.idle_add(self._deferred_resolve)
@@ -342,7 +349,7 @@ class GlobalMenuDaemon(object):
     def _emit_hello(self):
         """The one-time handshake: port + private token for the HTTP API."""
         self.out.line({
-            'type': 'hello', 'protocol': PROTOCOL,
+            'type': 'hello', 'protocol': PROTOCOL, 'debug': self.debug,
             'port': self._http_port,
             'token': self.token,
             'features': {
