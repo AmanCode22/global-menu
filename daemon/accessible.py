@@ -46,7 +46,7 @@ ENABLED, FOCUSED, SELECTED, SHOWING, VISIBLE = 8, 12, 23, 25, 30
 
 
 MOD = r'(?:Ctrl|Control|Shift|Alt|Primary|Super|Meta)'
-KEY = r'(?:F(?:2[0-4]|1[0-9]|[1-9])|Delete|Enter|Return|Tab|Space|Escape|Backspace|Home|End|Left|Right|Up|Down|PageUp|PageDown|[A-Z0-9=+.,/\\-])'
+KEY = r'(?:F(?:2[0-4]|1[0-9]|[1-9])|Delete|Enter|Return|Tab|Space|Escape|Backspace|Home|End|Left|Right|Up|Down|PageUp|PageDown|[A-Z0-9=+.,/\[\]\\-])'
 BINDING = re.compile(rf'(?:(?:{MOD}\+)+{KEY}|F(?:2[0-4]|1[0-9]|[1-9]))', re.I)
 DYNAMIC = re.compile(r'recent|document[s]? list|chat|conversation|account|profile|reopen file|previous files|最近|最近使用|récent|zuletzt', re.I)
 
@@ -163,7 +163,8 @@ def render(nodes, actions, parents=()):
         elif parents and parents[0].get('surface'):
             raise Refused('Refresh required')
         if not parents and node.get('bar'):
-            require(node['route'][:-1] == node['bar'])
+            require(node['route'][:len(node['bar'])] == node['bar'] and
+                    len(node['route']) - len(node['bar']) in (1, 4))
         if parents:
             parent = parents[-1]
             require(node['route'][:-1] == parent.get('popup', parent['route']))
@@ -283,7 +284,9 @@ class Session:
             require(len(seen) <= 800 and len(path) <= 32, 'Menu too large')
             role = self.role(ref)
             yield ref, path, role
-            if role not in (8, 35, 45, 50, 60, 95):
+            # Menu rows are read separately with dynamic-label filtering.
+            # Never enumerate document bodies or infer chrome inside them.
+            if role not in (8, 34, 35, 45, 50, 60, 82, 92, 93, 94, 95, 96):
                 pending.extend((c, path+[i]) for i,c in enumerate(self.kids(ref)))
                 require(len(pending) <= 800, 'Menu too large')
 
@@ -419,6 +422,16 @@ class Session:
                   if kind in (4,15) for s,p in refs}
         if owners:
             return owners == {heading}
+        # Some bridges publish only CONTROLLER_FOR on the heading.
+        # Explicit conflicting relationships defeat label matching.
+        try:
+            links = self.call(heading, 'GetRelationSet')
+        except dbus.exceptions.DBusException:
+            return False
+        targets = {(str(s or heading[0]), str(p)) for kind,refs in links
+                   if kind == 3 for s,p in refs}
+        if targets:
+            return targets == {popup}
         # In the current window an unrelated menu can have the same name.
         # Without an explicit relation also require an expanded heading.
         if same_branch and 10 not in self.state(heading):
@@ -427,11 +440,33 @@ class Session:
 
     def popup(self, node, route):
         ref = self.at(route)
+        if self.role(ref) == 33 and len(route) == 5 and self.role(self.at(route[:2])) == 34:
+            outer = self.at(route[:-3])
+            heading = self.resolve(node)
+            require(route[0] != node['route'][0] and 10 in self.state(heading)
+                    and 1 in self.state(self.at(route[:1]))
+                    and SHOWING in self.state(outer)
+                    and self.associated(outer, heading, node['label'], False)
+                    and self.bar_rows(outer, route[:-3], popup=True) == (ref, route))
+            return ref
         if self.role(ref) not in (33,41) or SHOWING not in self.state(ref):
             return None
         require(self.associated(ref, self.resolve(node), node['label'],
                                 route[0] == node['route'][0]))
         return ref
+
+    def live_popup(self, node):
+        """Detached Electron frames are allocated in opening order."""
+        heading = self.resolve(node)
+        if 10 not in self.state(heading):
+            return None
+        matches = [(ref, path) for ref, path in self.sibling_popups(node['route'])
+                   if len(path) == 2 and self.role(ref) == 34
+                   and 1 in self.state(self.at(path[:1]))
+                   and self.associated(ref, heading, node['label'], False)]
+        require(len(matches) <= 1, 'Ambiguous window')
+        if matches:
+            return self.bar_rows(*matches[0], popup=True)
 
     def sibling_popups(self, route):
         """Inspect sibling containers along the route, including other popup windows.
@@ -459,7 +494,10 @@ class Session:
             seen.add(item)
             require(len(seen) <= 800 and len(path) <= 32, 'Menu too large')
             role = self.role(item)
-            if role in (33,41):
+            if role == 34 and path[0] != route[0] and self.name(item):
+                if SHOWING in self.state(item):
+                    yield item, path
+            elif role in (33,41):
                 if SHOWING in self.state(item):
                     yield item, path
             elif role in (20,23,28,30,39,46,49,69,85,99):
@@ -477,7 +515,14 @@ class Session:
             try:
                 if 'popup' in node:
                     ref = self.at(node['popup'])
-                    return self.role(ref) not in (33,41) or SHOWING not in self.state(ref)
+                    # Chromium retains the submenu tree with SHOWING set.
+                    # Require focus back on the collapsed heading.
+                    if (len(node['popup']) == 5 and self.role(ref) == 33
+                            and self.role(self.at(node['popup'][:2])) == 34):
+                        state = self.state(self.resolve(node))
+                        return (10 not in state and FOCUSED in state and
+                                1 in self.state(self.at(node['route'][:1])))
+                    return self.role(ref) not in (33,39,41) or SHOWING not in self.state(ref)
                 heading = self.resolve(node)
                 return 10 not in self.state(heading) and not any(
                     SHOWING in self.state(child) for child in self.kids(heading)
@@ -485,8 +530,14 @@ class Session:
             except IndexError:
                 return True
 
-        poll(closed)
+        poll(closed, timeout=1.25 if 'popup' in node else .35)
         self.opened = depth > 0
+        if node.get('hidden') and 'popup' in node:
+            try:
+                bar = self.at(node['bar'])
+                self.opened = self.role(bar) == 34 and SHOWING in self.state(bar)
+            except IndexError:
+                pass
 
     def ensure_bar(self, node):
         """Escape may also hide the menubar. Only reveal when absent."""
@@ -514,7 +565,15 @@ class Session:
                           if self.associated(r, ref, node['label'],
                                              path[0] == node['route'][0])]
             require(len(candidates) <= 1, 'Ambiguous window')
-            return candidates[0] if candidates else None
+            if not candidates:
+                return None
+            item, path = candidates[0]
+            if self.role(item) == 34:
+                require(len(path) == 2)
+                if 10 not in self.state(ref) or 1 not in self.state(self.at(path[:1])):
+                    return None
+                return self.bar_rows(item, path, popup=True)
+            return item, path
 
         parent, route = poll(locate)
         if route != node['route']:
@@ -691,21 +750,56 @@ class Session:
         require(result, 'No menubar')
         return result
 
+    def bar_rows(self, ref, path, popup=False):
+        """Electron can wrap its headings in panels and an anonymous menu."""
+        require(self.role(ref) == 34)
+        label = self.name(ref) if popup else ''
+        for role in (39, 39, 33):
+            if popup and role == 33 and not self.kids(ref):
+                return None
+            children = self.kids(ref)
+            if not popup and self.role(ref) == 34:
+                if len(children) != 1:
+                    return ref, path
+                require(children[0][0] == self.root[0])
+                if self.role(children[0]) != 39:
+                    return ref, path
+            require(len(children) <= 16 and all(c[0] == self.root[0] for c in children))
+            shown = [(i,c) for i,c in enumerate(children) if SHOWING in self.state(c)]
+            require(len(shown) == 1)
+            index, ref = shown[0]
+            require(self.role(ref) == role and self.name(ref) == (label if role == 33 else ""))
+            path = path + [index]
+        return ref, path
+
+    def check_bar(self, node):
+        path = node['bar']
+        _, parent = self.bar_rows(self.at(path), path)
+        require(node['route'][:-1] == parent)
+
     def learn(self):
         snapshot = list(self.walk())
         bars = [(r,p) for r,p,k in snapshot if k == 34]
         require(not any(k in (33,41) and SHOWING in self.state(r)
                         and all(p[:len(path)] != path for _,path in bars)
                         for r,p,k in snapshot), 'Cancelled')
-        hidden = not bars and self.app == NOTION
+        # Electron can keep an invisible bar in the tree after Escape.
+        # Never toggle an ambiguous bar or dispatch Alt to another app.
+        hidden = self.app == NOTION and (not bars or
+            (len(bars) == 1 and SHOWING not in self.state(bars[0][0])))
         if hidden:
             self.reveal()
-            bars = poll(lambda: [(r,p) for r,p,k in self.walk() if k == 34])
+            def revealed():
+                found = [(r,p) for r,p,k in self.walk() if k == 34]
+                require(len(found) <= 1, 'No menubar')
+                return found if found and SHOWING in self.state(found[0][0]) else None
+
+            bars = poll(revealed)
         if not bars:
             return self.learn_surfaces(snapshot)
         require(len(bars) == 1, 'No menubar')
         result = []
-        for node in self.rows(*bars[0]):
+        for node in self.rows(*self.bar_rows(*bars[0])):
             if node.get('separator'):
                 continue
             node.update(hidden=hidden, bar=bars[0][1])
@@ -779,13 +873,15 @@ class Session:
                 if not reveal:
                     continue
                 self.ensure_bar(node)
-            require(node['route'][:-1] == node['bar'] and self.role(self.at(node['bar'])) == 34)
+            self.check_bar(node)
             visit(node)
         return menus
 
     def activate(self, chain):
-        head, leaf = chain[0], chain[-1]
+        # Rebind only this invocation, not the persistent structural cache.
         require(len(chain) >= 2)
+        chain = [dict(item) for item in chain]
+        head, leaf = chain[0], chain[-1]
         if head.get('surface'):
             valid(head)
             require(len(chain) == 2 and leaf['route'][:-1] == head['route']
@@ -800,10 +896,11 @@ class Session:
             require(self.action(ref, requested=leaf['control_action']))
             return
         require('control_action' not in leaf)
+        wrapped = bool(head.get('bar') and len(head['route']) == len(head['bar']) + 4)
         if head.get('hidden'):
             self.ensure_bar(head)
         if 'bar' in head:
-            require(head['route'][:-1] == head['bar'] and self.role(self.at(head['bar'])) == 34)
+            self.check_bar(head)
         for level,parent in enumerate(chain[:-1]):
             ref = self.resolve(parent)
             live = self.state(ref)
@@ -814,7 +911,22 @@ class Session:
                 lazy = SHOWING not in self.state(self.resolve(child))
             if lazy:
                 self.open(parent)
-                if 'popup' in parent:
+                if wrapped and 'popup' in parent and len(parent['popup']) == 5:
+                    child = chain[level+1]
+                    old = parent['popup']
+                    require(child['route'][:-1] == old)
+                    _, path = poll(lambda: self.live_popup(parent))
+                    require(path[1:] == old[1:])
+                    parent['popup'] = path
+                    # Descendants within this same frame must follow the
+                    # validated new prefix. Independent popup routes are
+                    # still checked by their own subsequent open.
+                    for descendant in chain[level+1:]:
+                        for field in ('route', 'popup'):
+                            route = descendant.get(field)
+                            if route and route[:len(old)] == old:
+                                descendant[field] = path + route[len(old):]
+                elif 'popup' in parent:
                     poll(lambda: self.popup(parent, parent['popup']))
         def ready():
             item = self.resolve(leaf)
@@ -825,8 +937,14 @@ class Session:
         require({ENABLED, SHOWING, VISIBLE} <= state)
         accel = {'Zoom Out':'<Ctrl>minus','Actual Size':'<Ctrl>0'}.get(command(leaf['label']))
         if self.app == NOTION and accel and command(head['label']) == 'View' and self.opened:
-            self.opened = False
-            self.key('Escape')
+            if wrapped and 'popup' in head:
+                self.close_level(head, 0)
+                if self.opened:
+                    self.opened = False
+                    self.key('Escape')
+            else:
+                self.opened = False
+                self.key('Escape')
             self.key(accel)
             return
         if self.app != NOTION and self.action(ref):

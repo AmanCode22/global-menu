@@ -57,6 +57,8 @@ class Bus:
                 return [(item['action'], '', item.get('binding',''))]
 
             def GetRelationSet(obj, timeout):
+                if 'controls' in item:
+                    return [(3,[self.ref(item['controls'])])]
                 return [(15,[self.ref(item['parent'])])] if 'parent' in item else []
 
             def DoAction(obj, index, timeout):
@@ -80,6 +82,83 @@ class Wire(unittest.TestCase):
         self.s.work,self.s.app = False,'unknown'
         self.s.end = time.monotonic()+3
         self.s.guard,self.s.keyer,self.s.opened = Mock(),Mock(),False
+
+    def test_wrapped_electron_bar_and_detached_menu(self):
+        b = self.b
+        b.objects['bar']['children'] = ['outer']
+        b.add('outer',39,'',['hidden','inner'])
+        b.add('hidden',39,'',state=set())
+        b.add('inner',39,'',['menu'])
+        b.add('menu',33,'',['heading'])
+        b.add('heading',35,'File',state=ACTIVE | {9})
+        b.add('window',23,'',['popup'],state=ACTIVE | {1})
+        b.add('popup',34,'File',['wrapper'])
+        b.add('wrapper',39,'',['rows'])
+        b.add('rows',39,'',['contents'])
+        b.add('contents',33,'File',['print'])
+        def show():
+            b.objects['heading']['state'].add(10)
+            b.objects['root']['children'].append('window')
+        def close(key):
+            b.objects['heading']['state'].discard(10)
+            b.objects['root']['children'].remove('window')
+            return True
+        b.objects['heading']['on_open'] = show
+        self.s.keyer.send.side_effect = close
+        menus = self.s.learn()
+        head = menus[0]
+        self.assertEqual(head['children'][0]['label'], 'Print…')
+        self.assertTrue(a.render(menus, {}))
+        self.s.check_bar(head)
+        # Frame allocation changes after a restart. Rebind only the live
+        # frame, leaving the saved route intact.
+        b.add('other',23,'')
+        b.objects['root']['children'].append('other')
+        before = list(head['popup'])
+        child_before = list(head['children'][0]['route'])
+        self.s.activate([head,head['children'][0]])
+        self.assertEqual(b.events[-1], 'print')
+        self.assertEqual(head['popup'], before)
+        self.assertEqual(head['children'][0]['route'], child_before)
+        close('Escape')
+        b.objects['root']['children'].remove('other')
+        show()
+        self.assertEqual(self.s.popup(head,head['popup']), b.ref('contents'))
+        b.objects['window']['state'].discard(1)
+        self.assertRaises(Refused,self.s.popup,head,head['popup'])
+        b.objects['window']['state'].add(1)
+        b.objects['popup']['name'] = 'Other'
+        self.assertRaises(Refused,self.s.popup,head,head['popup'])
+        b.objects['hidden']['state'].add(a.SHOWING)
+        self.assertRaises(Refused,self.s.check_bar,head)
+
+    def test_retained_hidden_bar(self):
+        self.s.app = a.NOTION
+        bar = self.b.objects['bar']
+        bar['state'].discard(a.SHOWING)
+        self.s.keyer.send.side_effect = lambda key: bar['state'].add(a.SHOWING) or True
+        self.assertTrue(self.s.learn()[0]['hidden'])
+        self.s.keyer.send.assert_called_once_with('Alt_L')
+
+    def test_document_and_menu_pruning(self):
+        self.b.objects['frame']['children'].append('body')
+        for role in (82,92,93,94,95,96):
+            self.b.add('body',role,'',['missing'] * 801)
+            self.assertEqual(len(list(self.s.walk())), 4)
+            self.assertEqual(self.s.learn()[0]['children'][0]['label'], 'Print…')
+
+    def test_controller_only_popup(self):
+        b = self.b
+        b.add('popup',41,'')
+        b.objects['heading']['controls'] = 'popup'
+        self.assertTrue(self.s.associated(b.ref('popup'),b.ref('heading'),'File',True))
+        b.objects['heading']['controls'] = 'other'
+        b.objects['popup']['name'] = 'File'
+        self.assertFalse(self.s.associated(b.ref('popup'),b.ref('heading'),'File',False))
+
+    def test_history_bindings(self):
+        self.assertEqual(a.command('Back Ctrl+['), 'Back')
+        self.assertEqual(a.command('Forward Ctrl+]'), 'Forward')
 
     def test_workbuddy_labels(self):
         for raw, expected, hint in [('Undo(U) Ctrl+Z','Undo(U)','<Ctrl>Z'),
@@ -587,11 +666,11 @@ class Platform(unittest.TestCase):
         with patch('compatibility.comm',return_value='native'), patch(
                 'compatibility.focus_provider',return_value='niri'), patch(
                 'compatibility._start_time',return_value='start'), patch(
-                'compatibility.subprocess.check_output') as read:
-            read.return_value = json.dumps(windows)
+                'compatibility._read_json') as read:
+            read.return_value = list(windows)
             self.assertTrue(unique_process_window((1,'same',1,'start')))
             windows[1]['pid'] = 1
-            read.return_value = json.dumps(windows)
+            read.return_value = list(windows)
             self.assertFalse(unique_process_window((1,'same',1,'start')))
 
     def test_single_batch(self):

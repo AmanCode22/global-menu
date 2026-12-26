@@ -266,3 +266,27 @@ localized and arbitrary custom controls are not universally supported.
 The frontend harness now uses portable bounds and a successful queue
 stub. Repeat real panel interaction, overflow, restart and multi-window
 tests before merging.
+
+
+## Phase 4 Notion discovery follow-up (user-reported nested tests)
+
+The submitted three-commit patch based on be85c46 corrected the IPC
+mock, pruned document bodies during chrome discovery, recognized
+retained hidden Notion menubars and controller-only popup relations,
+and recognized wrapped Electron headings and detached frames.
+The agent reported an exact Flatpak proxy match, discovery of all six
+Notion headings in 2.84 seconds including Help/Troubleshooting,
+and reopening a saved View route under a new process. These were
+direct daemon accessibility-code tests, not complete panel tests.
+Zoom activation remained unverified after Niri IPC timed out; the
+nested session ended during the Print test. WorkBuddy startup failed
+and the compositor reported PID 0; safe dispatch remains unavailable
+in that case. ArtCraft, full panel interaction, and comprehensive
+cache refresh across restarts remain open.
+
+Reviewed integration adds active detached-frame validation at popup
+recheck, and rebinds descendant routes within a verified changed
+frame for this invocation only. Unknown or ambiguous structure still
+refuses; no PID or keyboard focus check was relaxed. The supported
+wrapper shape is specific structural evidence, not universal
+recognition of arbitrary custom Electron menus.
