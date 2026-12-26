@@ -22,7 +22,6 @@ Activation is by the full path key ("File  »  Open  »  Recent").
 
 import functools
 import time
-import traceback
 
 import dbus
 
@@ -32,7 +31,7 @@ from treelib import Tree
 
 from menu_item import DbusGtkMenuItem, DbusAppMenuItem
 
-CLIENT_TIMEOUT = 2          # seconds; a frozen app must not hold us
+CLIENT_TIMEOUT = .5          # seconds; a frozen app must not hold us
 LABEL_SEPARATOR = u'\u0020\u0020\u00bb\u0020\u0020'
 
 
@@ -67,6 +66,7 @@ class BaseReader(object):
         raise NotImplementedError
 
     def stop(self):
+        self.on_changed = None
         for matcher in self.signal_matcher:
             try:
                 matcher.remove()
@@ -122,10 +122,11 @@ class DbusMenuReader(BaseReader):
         self.menu_path = menu_path
         self.interface = None
         self.results = None
+        self.layout_dirty = False
 
     def start(self):
         try:
-            obj = self.session.get_object(self.sender, self.menu_path)
+            obj = self.session.get_object(self.sender, self.menu_path, introspect=False)
             self.interface = dbus.Interface(obj, 'com.canonical.dbusmenu')
             for signal, handler in (
                     ('ItemsPropertiesUpdated', self.on_actions_changed),
@@ -142,9 +143,11 @@ class DbusMenuReader(BaseReader):
         try:
             self.results = self.interface.GetLayout(
                     0, -1, dbus.Array(signature='s'), timeout=CLIENT_TIMEOUT)
+            self.clear()
+            self.layout_dirty = False
+            self.lazy_until = time.monotonic() + .5
             self.collect_entries(self.results[1])
         except dbus.exceptions.DBusException:
-            traceback.print_exc()
             self.clear()
             return
         if self.empty():
@@ -166,21 +169,21 @@ class DbusMenuReader(BaseReader):
         menu_item = DbusAppMenuItem(item, labels)
         menu_path = labels
 
-        if 'children-display' in item[1]:
+        if 'children-display' in item[1] and not item[2] and time.monotonic() < self.lazy_until:
             item_id = item[0]
             try:
                 self.interface.AboutToShow(item_id, timeout=CLIENT_TIMEOUT)
             except Exception:
                 pass
             try:
-                self.interface.Event(item_id, 'opened', 'not used',
+                self.interface.Event(item_id, 'opened', dbus.Int32(0, variant_level=1),
                                      dbus.UInt32(time.time()), timeout=CLIENT_TIMEOUT)
                 item = self.interface.GetLayout(
                         item_id, -1, dbus.Array(signature='s'),
                         timeout=CLIENT_TIMEOUT)[1]
                 # qt apps stay in menu open state and stop taking keys
                 # unless the menu is closed again
-                self.interface.Event(item_id, 'closed', 'not used',
+                self.interface.Event(item_id, 'closed', dbus.Int32(0, variant_level=1),
                                      dbus.UInt32(time.time()), timeout=CLIENT_TIMEOUT)
             except dbus.exceptions.DBusException:
                 pass
@@ -205,19 +208,24 @@ class DbusMenuReader(BaseReader):
     # dbusmenu signals -----------------------------------------------------
 
     def on_actions_changed(self, updated, removed):
-        touched = False
-        for upd in updated:
-            node = self.tree.get_node(int(upd[0]))
-            if node is not None:
-                node.data.update_props(upd[1])
-                if 'children-display' in upd[1]:
-                    self.schedule_refresh()
-                    return
-                touched = True
-        if touched:
+        # Labels and accelerators are part of action keys; property removal
+        # restores defaults, not necessarily the old value. Rebuild on these
+        # or structural changes, and prevent dispatch until the refresh.
+        state_only = {'enabled', 'visible', 'toggle-state', 'toggle-type'}
+        if removed or any(set(props) - state_only or self.tree.get_node(int(item)) is None
+                          for item, props in updated):
+            self.layout_dirty = True
             self.schedule_refresh(0)
+            return
+        if self.layout_dirty:
+            return
+        for item, props in updated:
+            self.tree.get_node(int(item)).data.update_props(props)
+        if updated:
+            self._notify()
 
     def layout_updated(self, revision, parent):
+        self.layout_dirty = True
         self.schedule_refresh()
 
     def on_activation_requested(self, item_id, event_id):
@@ -225,9 +233,15 @@ class DbusMenuReader(BaseReader):
 
     def _activate_action(self, selection, action):
         try:
-            self.interface.Event(action, 'clicked', 0, 0, timeout=CLIENT_TIMEOUT)
+            self.interface.Event(dbus.Int32(action), 'clicked',
+                                 dbus.Int32(0, variant_level=1), dbus.UInt32(0),
+                                 timeout=CLIENT_TIMEOUT)
             return True
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            code = exc.get_dbus_name().rsplit('.', 1)[-1]
+            self.dispatch_error = code if code in (
+                'UnknownObject', 'UnknownMethod', 'InvalidArgs', 'AccessDenied',
+                'NoReply', 'Timeout', 'ServiceUnknown', 'NameHasNoOwner') else 'dbus_error'
             return False
 
 
@@ -257,7 +271,7 @@ class GtkMenuReader(BaseReader):
     def start(self):
         for path in filter(None, (self.menubar_path, self.appmenu_path)):
             try:
-                obj = self.session.get_object(self.bus_name, path)
+                obj = self.session.get_object(self.bus_name, path, introspect=False)
                 interface = dbus.Interface(obj, dbus_interface='org.gtk.Menus')
             except dbus.exceptions.DBusException:
                 continue
@@ -295,7 +309,7 @@ class GtkMenuReader(BaseReader):
             return False
         target = self.targets.get(selection)
         try:
-            obj = self.session.get_object(self.bus_name, path)
+            obj = self.session.get_object(self.bus_name, path, introspect=False)
             interface = dbus.Interface(obj, dbus_interface='org.gtk.Actions')
             # target keeps its dbus type so it must match the action parameter
             parameter = dbus.Array([] if target is None else [target], signature='v')
@@ -303,7 +317,11 @@ class GtkMenuReader(BaseReader):
                                dbus.Dictionary({}, signature='sv'),
                                timeout=CLIENT_TIMEOUT)
             return True
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            code = exc.get_dbus_name().rsplit('.', 1)[-1]
+            self.dispatch_error = code if code in (
+                'UnknownObject', 'UnknownMethod', 'InvalidArgs', 'AccessDenied',
+                'NoReply', 'Timeout', 'ServiceUnknown', 'NameHasNoOwner') else 'dbus_error'
             return False
 
     # org.gtk.Menus --------------------------------------------------------
@@ -388,7 +406,7 @@ class GtkMenuReader(BaseReader):
             self.action_groups[prefix] = None
             return None
         try:
-            obj = self.session.get_object(self.bus_name, path)
+            obj = self.session.get_object(self.bus_name, path, introspect=False)
             described = dbus.Interface(obj, dbus_interface='org.gtk.Actions')
             raw = described.DescribeAll(timeout=CLIENT_TIMEOUT)
             group = {str(name): (desc[0], list(desc[2]))
@@ -401,7 +419,7 @@ class GtkMenuReader(BaseReader):
 
     def _apply_action(self, item):
         prefix, dot, name = item.action.partition('.')
-        group = self._action_group(prefix + dot)
+        group = self._action_group(prefix) if dot else None
         if group is None:
             return
         enabled, state = group.get(name, (False, []))
@@ -416,7 +434,7 @@ class GtkMenuReader(BaseReader):
             if not path:
                 continue
             try:
-                obj = self.session.get_object(self.bus_name, path)
+                obj = self.session.get_object(self.bus_name, path, introspect=False)
                 iface = dbus.Interface(obj, dbus_interface='org.gtk.Actions')
                 self.signal_matcher.append(iface.connect_to_signal(
                         'Changed', functools.partial(
@@ -475,11 +493,14 @@ class GtkMenuReader(BaseReader):
         if not self.tree.children('Root'):
             self.tree = Tree()
 
-    def collect_entries(self, menus, labels, parent, link=(0, 0)):
+    def collect_entries(self, menus, labels, parent, link=(0, 0), ancestors=()):
         section = (link[0], link[1])
+        if section in ancestors or len(ancestors) >= 32:
+            return
+        ancestors = ancestors + (section,)
         for menu in menus.get(section, []):
             if ':section' in menu:
-                self.collect_entries(menus, labels, parent, menu[':section'])
+                self.collect_entries(menus, labels, parent, menu[':section'], ancestors)
             elif 'label' in menu:
                 if len(labels) == 0:
                     self.top_level_menus.append(menu.get('label', None))
@@ -501,7 +522,7 @@ class GtkMenuReader(BaseReader):
 
                 if ':submenu' in menu:
                     self.collect_entries(menus, menu_path, node_id,
-                                         menu[':submenu'])
+                                         menu[':submenu'], ancestors)
                 elif 'action' in menu:
                     key = claim_key(menu_item, self.actions)
                     self.actions[key] = menu_item.action

@@ -1,0 +1,290 @@
+"""Run from daemon/ with python3 test_compatibility.py. No live bus."""
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+# Reuse the daemon suite's offline dbus and GLib environment.
+from test_daemon import gmd
+import accessible as a
+from compatibility import Cache, Refused, matches
+from native_probe import inspect_owner, DBUSMENU, GTK, SNI
+from shortcuts import ShortcutStore
+
+
+def row(name='Print', route=None, role=35, children=None):
+    return dict(label=name, route=route or [0,0], role=role, down=1,
+                children=children or [])
+
+
+def tree():
+    return [row('File', [0], 33, [row()])]
+
+
+class Backend(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache = Cache(tmp.name, 'example')
+        d = self.d = gmd.GlobalMenuDaemon(tmp.name, '')
+        d.app_id = 'example'
+        d.worker = Mock()
+        d.emit_current = Mock()
+        d.fallback = Mock()
+        d.fallback.build_tree.return_value = ([{'label':'Session'}], {})
+        d.mapping = None
+        d.target = None
+        d.config['accessibleMenus'] = True
+
+    def test_private_atomic(self):
+        self.cache.write('Ready', tree())
+        path = self.cache.path
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        with patch('os.replace', side_effect=OSError):
+            self.assertRaises(OSError, self.cache.write, 'Cleared')
+        self.assertEqual(self.cache.read()['menus'], tree())
+        self.assertRaises(Refused, self.cache.write, 'Ready', ['x'*300000])
+
+    def test_failure_survives_restart(self):
+        for status in ('Interrupted','Cancelled','No menubar','Accessibility disabled',
+                       'Timeout','Cleared','Discovery failed','Ambiguous window'):
+            self.cache.write(status)
+            self.d.resolve_fallthrough()
+            self.assertEqual(self.d.status, status)
+            self.assertEqual(self.d.source_name, 'fallback')
+        self.d.worker.submit.assert_not_called()
+
+    def test_retry_clear_and_old_revision(self):
+        d = self.d
+        d.resolve = Mock()
+        d.handle_command(dict(cmd='clearMenu',id=0))
+        self.assertEqual(self.cache.read()['status'],'Cleared')
+        d.handle_command(dict(cmd='retryMenu',id=2))
+        self.assertTrue(self.cache.path.exists())
+        d.handle_command(dict(cmd='retryMenu',id=0))
+        self.assertIsNone(self.cache.read())
+
+    def test_corrupt(self):
+        for raw in ('!', '{}', '{"schema": 3}', '[]'):
+            self.cache.path.write_text(raw)
+            self.d.resolve_fallthrough()
+            self.assertEqual(self.d.status,'Invalid cache')
+        self.d.worker.submit.assert_not_called()
+
+    def test_once(self):
+        self.d.resolve_fallthrough()
+        self.assertEqual(self.d.status,'Setting up')
+        self.d.resolve_fallthrough()
+        self.d.worker.submit.assert_called_once()
+        self.d._access_done(0,self.cache,'Ready',tree())
+        self.assertEqual(self.d.source_name,'atspi')
+
+    def test_late_results(self):
+        self.d.generation = 2
+        self.d._access_done(1,self.cache,'Ready',tree())
+        self.d._finish_probe(1,None,('other','/bar'),None)
+        self.assertIsNone(self.cache.read())
+        self.d.emit_current.assert_not_called()
+
+    def test_mapping_and_blank_priority(self):
+        self.cache.write('Ready',tree())
+        self.d.mapping = {'blank':True}
+        self.d.resolve_fallthrough()
+        self.assertEqual(self.d.last_tree,[])
+        self.d.store = ShortcutStore('shortcuts/apps',None)
+        self.assertGreaterEqual(len(self.d.store.mappings),293)
+        self.d.mapping = {'menus':[{'label':'View','items':[
+            {'label':'Zoom','accesskit':{'role':43,'name':'Zoom In'}}]}]}
+        self.d.resolve_fallthrough()
+        self.assertEqual(self.d.source_name,'shortcut')
+        self.assertIn('accesskit',next(iter(self.d.shortcut_actions.values())))
+
+    def test_off(self):
+        self.d.config.update(accessibleMenus=False,fallbackMenus=False)
+        self.d.resolve_fallthrough()
+        self.assertEqual(self.d.last_tree,[])
+        self.d.worker.submit.assert_not_called()
+
+    def test_native_priority(self):
+        for match, gtk, source in [(('s','/bar'),{},'dbusmenu'),(None,{'bus_name':'s'},'gtk')]:
+            with patch.object(gmd,'DbusMenuReader') as db, patch.object(gmd,'GtkMenuReader') as gm:
+                self.d.tree_payload = Mock(return_value=tree())
+                db.return_value.empty.return_value = gm.return_value.empty.return_value = False
+                self.d._finish_probe(self.d.generation,None,match,gtk)
+                self.assertEqual(self.d.source_name,source)
+                if match:
+                    gm.assert_not_called()
+
+    def test_window_change(self):
+        d = self.d
+        d.window = Mock(activated=True)
+        d.wayland = Mock()
+        d.wayland.focused_window.return_value = d.window
+        with patch.object(gmd,'focus',return_value=(2,'example',3,'4')):
+            self.assertRaises(Refused,d._guard,0,(1,'example',3,'4'))
+            d._guard(0,(2,'example',3,'4'))
+            d.window.activated = False
+            self.assertRaises(Refused,d._guard,0,(2,'example',3,'4'))
+
+
+    def test_native_stale_activation_requires_independent_identity(self):
+        d = self.d
+        d.window = Mock(activated=False)
+        d.wayland = Mock()
+        d.wayland.focused_window.return_value = d.window
+        target = (2, 'example', 3, '4')
+        with patch.object(gmd, 'focus', return_value=target) as live, patch.object(
+                gmd, 'comm', return_value='native') as name:
+            for source in ('dbusmenu', 'gtk'):
+                d.source_name = source
+                d._guard(0, target, native_dispatch=True)
+                self.assertRaises(Refused, d._guard, 0, target)
+            for changed in ((2,'example',3,'5'), (7,'example',3,'4'),
+                            (2,'different',3,'4'), (2,'example',8,'4'), None):
+                live.return_value = changed
+                self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+            live.return_value = target
+            self.assertRaises(Refused, d._guard, 0, None, native_dispatch=True)
+            self.assertRaises(Refused, d._guard, 0, (2,'example',3,''), native_dispatch=True)
+            for process in ('xwayland-satellite', 'xdg-dbus-proxy', ''):
+                name.return_value = process
+                self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+            name.return_value = 'native'
+            for source in ('shortcut', 'atspi', 'fallback'):
+                d.source_name = source
+                self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+            d.source_name = 'dbusmenu'
+            def changed_window():
+                d.wayland.focused_window.return_value = Mock(activated=True)
+                return target
+            live.side_effect = changed_window
+            self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+
+
+class Protocol(unittest.TestCase):
+    def test_native_paths(self):
+        bus = Mock()
+        def obj(owner,path,**kw):
+            self.assertFalse(kw['introspect'])
+            children = {'/':['StatusNotifierItem'], '/MenuBar':['0'],
+                        '/MenuBar/0':['x','y'], '/org/appmenu/gtk/window':['menus'],
+                        '/org/appmenu/gtk/window/menus':['menubar']}
+            interface = {'/StatusNotifierItem':SNI,'/MenuBar/0/x':DBUSMENU,
+                         '/MenuBar/0/y':DBUSMENU,'/org/appmenu/gtk/window/menus/menubar':GTK}
+            o = Mock()
+            xml = ''.join(f'<node name="{n}"/>' for n in children.get(path,[]))
+            o.Introspect.return_value = f'<node>{xml}<interface name="{interface.get(path)}"/></node>'
+            o.Get.return_value = '/MenuBar/0/y'
+            return o
+        bus.get_object.side_effect = obj
+        self.assertCountEqual(inspect_owner(bus,'owner',time.monotonic()+1),
+            [('/MenuBar/0/x',DBUSMENU),('/org/appmenu/gtk/window/menus/menubar',GTK)])
+        self.assertRaises(Refused,inspect_owner,bus,'owner',0)
+
+    def test_identity(self):
+        with patch('compatibility.comm',return_value='xwayland-satell'):
+            self.assertFalse(matches('app',1,1))
+        names = {1:'app',2:'xdg-dbus-proxy'}
+        with patch('compatibility.comm',side_effect=names.get):
+            self.assertTrue(matches('app',1,1))
+            self.assertFalse(matches('app',1,2))
+            with patch('compatibility.sandbox',return_value=('app','instance')), patch('compatibility.proxy_socket',return_value=True):
+                self.assertTrue(matches('app',1,2))
+
+    def test_privacy(self):
+        for label in ('Alice','/home/name','Recent','file.pdf','name@example.org','Chat','Window 1'):
+            self.assertIsNone(a.command(label))
+        session = object.__new__(a.Session)
+        session.root = ('s','/')
+        session.kids = lambda r: [('s','/button')]
+        session.role = lambda r: 43
+        session.raw_name = Mock()
+        self.assertEqual(session.rows(session.root,[]),[])
+        session.raw_name.assert_not_called()
+
+    def test_nested_and_duplicates(self):
+        menus = tree()
+        menus[0]['children'] += [{'separator':True},row('Zoom',[0,2],33,
+             [row('Print',[0,2,0],8),row('Print',[0,2,1],45)])]
+        actions = {}
+        rendered = a.render(menus,actions)
+        self.assertEqual(len(actions),3)
+        self.assertEqual(rendered[0]['children'][2]['children'][1]['toggleType'],'radio')
+        menus[0]['children'][0]['route'] = [2,0]
+        self.assertRaises(Refused,a.render,menus,{})
+
+    def test_stale_route(self):
+        session = object.__new__(a.Session)
+        session.root = ('owner','/')
+        session.kids = lambda r: [('owner','/x')]
+        session.role = lambda r: 35
+        session.name = lambda r: 'Exit'
+        self.assertRaises(Refused,session.resolve,row())
+
+    def test_accel(self):
+        self.assertEqual(a.accelerator('Copy\tCtrl+C',[]),'<Ctrl>C')
+        self.assertEqual(a.accelerator('Copy',[('click','',';;<Control>c')]),'<Control>c')
+        self.assertEqual(a.accelerator('Copy\tprivate',[]),'')
+
+    @patch.object(a.dbus, "Int32", int, create=True)
+    def test_actions(self):
+        s = object.__new__(a.Session)
+        s.work = False
+        s.app = 'app'
+        s.guard = Mock()
+        s.state = lambda ref: {8,25,30}
+        s.call = Mock(return_value=[('','','')])
+        self.assertFalse(s.action('ref'))
+        s.call.side_effect = [[('Click','','')],TimeoutError()]
+        self.assertRaises(TimeoutError,s.action,'ref')
+        self.assertEqual(s.call.call_count,3)
+        s.call.side_effect = [[('click','','')]]
+        s.state = lambda ref: {25,30}
+        self.assertRaises(Refused,s.action,'ref')
+
+    def test_navigation(self):
+        s = object.__new__(a.Session)
+        s.app, s.work, s.opened = a.NOTION,False,True
+        s.resolve = lambda n: n['label']
+        s.open = Mock()
+        s.key = Mock()
+        s.state = Mock(side_effect=[{8},{8,25,30},{8,25,30},{8,25,30,23}])
+        with patch('accessible.time.sleep'):
+            s.activate([tree()[0],row()])
+        self.assertEqual([x.args[0] for x in s.key.call_args_list],['Down','Return'])
+
+    def test_no_enter_after_switch(self):
+        s = object.__new__(a.Session)
+        s.app, s.work, s.opened = a.NOTION, False, True
+        s.resolve = lambda n: n['label']
+        s.open = Mock()
+        s.keyer = Mock()
+        s.guard = Mock(side_effect=[None, Refused('Cancelled')])
+        s.state = Mock(side_effect=[{8},{8,25,30},{8,25,30},{8,25,30,23}])
+        with patch('accessible.time.sleep'):
+            self.assertRaises(Refused, s.activate, [tree()[0],row()])
+        s.keyer.send.assert_called_once_with('Down')
+
+    def test_gtk_cycle(self):
+        reader = gmd.GtkMenuReader(None, 'app', '/', None, '/bar', None)
+        reader.results['/bar'] = {(0,0):[{':section':(0,0)}]}
+        reader.build_tree()
+        self.assertTrue(reader.empty())
+
+    def test_gtk_disabled(self):
+        reader = gmd.GtkMenuReader(None, 'app', '/', None, '/bar', None)
+        reader.action_groups['app'] = {'open':(False, [])}
+        reader.results['/bar'] = {(0,0):[{'action':'app.open','label':'Open'}]}
+        reader.build_tree()
+        self.assertFalse(gmd.GlobalMenuDaemon.tree_payload(reader)[0]['enabled'])
+
+    def test_failed_injection(self):
+        with patch('keyer.subprocess.run',side_effect=OSError):
+            self.assertFalse(gmd.Keyer().send('<Ctrl>c'))
+
+
+if __name__ == '__main__':
+    unittest.main()

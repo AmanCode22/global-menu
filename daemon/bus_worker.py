@@ -1,0 +1,112 @@
+"""One synchronous discovery operation per interpreter. No GLib dispatch."""
+import json
+import sys
+import time
+
+import dbus
+
+import accessible
+from compatibility import Refused, require
+from keyer import Keyer
+from native_probe import inspect_owner, DBUSMENU
+from resolver import Registrar, Registration, GtkProbe
+
+
+def native(bus, app, pid, tracked, snapshot):
+    probe = Registrar(bus)  # inert, never export a service here
+    probe.restore_caches(snapshot['caches'])
+    probe.registrations = {w: Registration(w, s, p)
+                           for w, s, p in snapshot['registrations']}
+    match = gtk = None
+    if pid:
+        hits = [r for r in probe.registrations.values()
+                if probe._sender_pid(r.sender) == pid]
+        hits = probe._distinct(hits)
+        if len(hits) == 1:
+            match = hits[0].sender, hits[0].menu_path
+    else:
+        match = probe.match(app, '', tracked)
+    if match:
+        # dbus-python only accepts well-known names in get_name_owner.
+        # Introspect the unique sender directly to prove it is still live.
+        owner = match[0] if match[0].startswith(':') else str(bus.get_name_owner(match[0]))
+        try:
+            paths = inspect_owner(bus, owner, time.monotonic()+2, match[1])
+        except (dbus.exceptions.DBusException, Refused, ValueError):
+            paths = []
+        match = (owner, match[1]) if (match[1], DBUSMENU) in paths else None
+    if not match and app:
+        match = probe.discover_unregistered(app, pid)
+        if not match and len(probe.module) == 1:
+            owner, path = probe.module[0]
+            gtk = dict(bus_name=owner, app_path='/org/appmenu/gtk',
+                       win_path='/org/appmenu/gtk/window',
+                       menubar_path=path, appmenu_path=None)
+        if not match and not gtk:
+            gtk = GtkProbe(bus).discover(app)
+            if gtk:
+                owner = str(bus.get_name_owner(gtk['bus_name']))
+                if pid and probe._sender_pid(owner) != pid:
+                    gtk = None
+                else:
+                    gtk['bus_name'] = owner
+    return dict(match=match, gtk=gtk, caches=probe.caches())
+
+
+def guard():
+    # Every input still requires live compositor proof in the parent.
+    print('guard', flush=True)
+    require(sys.stdin.readline() == 'ok\n', 'Cancelled')
+
+
+def access(target, learn, entry):
+    session = accessible.Session(target, guard, Keyer())
+    try:
+        if learn:
+            return session.learn()
+        if isinstance(entry, dict) and 'refresh' in entry:
+            if entry['reveal'] and any(n.get('surface') for n in entry['refresh']):
+                # Explicit live-state load discovers the current ribbon page.
+                guard()
+                return session.learn_surfaces(list(session.walk()))
+            return session.refresh(entry['refresh'], entry['reveal'])
+        if isinstance(entry, dict):
+            session.control(entry['accesskit'])
+        else:
+            session.activate(entry)
+            if entry and entry[0].get('surface') in ('tabs', 'strip'):
+                # Only a user-selected command can cause this lazy read. No
+                # automatic tab cycling, and never repeat a dispatched click.
+                try:
+                    guard()
+                    time.sleep(.12)
+                    guard()
+                    return session.learn_surfaces(list(session.walk()))
+                except (Refused, dbus.exceptions.DBusException, IndexError):
+                    return None
+    finally:
+        session.cleanup()
+
+
+def main():
+    request = json.loads(sys.stdin.readline())
+    if 'native' in request:
+        bus = dbus.SessionBus(private=True)
+        bus.set_exit_on_disconnect(False)
+        try:
+            return native(bus, **request['native'])
+        finally:
+            bus.close()
+    return dict(menus=access(**request['access']))
+
+
+if __name__ == '__main__':
+    try:
+        result = main()
+    except Refused as exc:
+        result = dict(refused=str(exc))
+    except Exception as exc:
+        import traceback
+        where = traceback.extract_tb(exc.__traceback__)[-1]
+        result = dict(error=type(exc).__name__, line=where.lineno, method=where.name)
+    print(json.dumps(result, default=list), flush=True)

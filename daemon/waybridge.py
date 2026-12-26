@@ -5,10 +5,9 @@ global-menu plugin.
 
 Implements a minimal Wayland client for the
 zwlr_foreign_toplevel_management_unstable_v1 protocol by hand over the
-session Wayland socket. The protocol is supported by every compositor
-Noctalia runs on (Hyprland, niri, sway, river, Wayfire, labwc, MangoWC,
-KWin, Umbriel, ...), so no compositor-specific IPC (hyprctl, niri msg,
-swaymsg, ...) is used anywhere.
+session Wayland socket. The protocol is supported by many Wayland compositors. This transport
+does not require compositor-specific IPC. Separate optional focus providers
+supply process identity for guarded accessibility discovery.
 
 Wire protocol notes:
   * every message: u32 object id, u32 (size u16 | opcode u16), args
@@ -209,12 +208,20 @@ class WaylandBridge(object):
 
     def stop(self):
         self._running = False
-        try:
-            if self._sock:
-                self._sock.close()
-        except OSError:
-            pass
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._sock.close()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
         self._sock = None
+        if self._rfd is not None:
+            os.close(self._rfd)
+            os.close(self._wfd)
+            self._rfd = self._wfd = None
 
     # ------------------------------------------------------------------ wire
 
@@ -231,8 +238,10 @@ class WaylandBridge(object):
         with self._lock:
             try:
                 self._sock.sendall(header + payload)
+                return True
             except (OSError, AttributeError):
                 self._log('wayland send failed')
+                return False
 
     @staticmethod
     def _pack_string(text):
@@ -428,10 +437,18 @@ class WaylandBridge(object):
                 'maximized': win.maximized, 'minimized': win.minimized,
                 'fullscreen': win.fullscreen}
 
-    def window_action(self, action):
+    def window_action(self, action, expected=None):
         win = self.focused_window()
         if win is None:
             return False
+        if expected is not None:
+            if (action not in ('maximize', 'minimize') or win is not expected
+                    or not win.activated or self.toplevels.get(win.wid) is not win):
+                return False
+            # Address the captured handle rather than re-resolving focus.
+            opcode = (REQ_SET_MINIMIZED if action == 'minimize' else
+                      REQ_UNSET_MAXIMIZED if win.maximized else REQ_SET_MAXIMIZED)
+            return bool(self._send(win.wid, opcode))
         wid = win.wid
         if action == 'minimize':
             self._send(wid, REQ_SET_MINIMIZED)

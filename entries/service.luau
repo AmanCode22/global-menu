@@ -12,7 +12,8 @@ local dataDir = noctalia.pluginDataDir()
 local pluginDir = noctalia.pluginDir()
 local PANEL_ID = "amancode22/global-menu:menu"
 
-local daemonHandle = nil
+local streamId = 0
+local requestedDebug = nil
 local lastPingMs = 0
 local lastSpawnMs = 0
 local pendingChunks = nil      -- { id, part, chunks, body }
@@ -117,7 +118,6 @@ local function onLine(line)
 
     local kind = msg.type
     if kind == "hello" then
-        failedStarts = 0
         lastErrorLine = nil
         port = tonumber(msg.port)
         token = tostring(msg.token or "")
@@ -133,11 +133,18 @@ local function onLine(line)
                     tostring(features.wtype == true),
                     tostring(features.registrar == true),
                     tonumber(features.shortcuts or 0)))
+        -- Replay a request made before hello or during a restart.
+        if requestedDebug == nil then requestedDebug = msg.debug == true end
+        noctalia.state.set("menuDebug", requestedDebug)
+        if requestedDebug ~= (msg.debug == true) then
+            postCommand(noctalia.json.encode({cmd="debug", enabled=requestedDebug}))
+        end
         -- push the plugin settings so the daemon gates match the UI
         postCommand(noctalia.json.encode({
             cmd = "config",
             shortcutMenus = noctalia.getConfig("shortcut_menus") == true,
             fallbackMenus = noctalia.getConfig("fallback_menus") == true,
+            accessibleMenus = noctalia.getConfig("accessible_menus") == true,
         }))
     elseif kind == "menu" then
         lastPingMs = noctalia.nowMs()
@@ -153,7 +160,8 @@ local function onLine(line)
             if pendingChunks.part >= pendingChunks.chunks then
                 local menu = {
                     app = msg.app, title = msg.title,
-                    appName = msg.appName, windowId = msg.windowId,
+                    appName = msg.appName,
+                    status = msg.status, windowId = msg.windowId,
                     source = msg.source, id = msg.id,
                 }
                 pendingChunks.menu = menu
@@ -172,7 +180,8 @@ local function onLine(line)
             pendingChunks = nil
             local menu = {
                 app = msg.app, title = msg.title,
-                appName = msg.appName, windowId = msg.windowId,
+                appName = msg.appName,
+                status = msg.status, windowId = msg.windowId,
                 source = msg.source, tree = msg.tree or {}, id = msg.id,
             }
             closePanelForMenu(menu)
@@ -196,6 +205,8 @@ local function onLine(line)
         -- live state of the focused window (maximized/minimized/fullscreen);
         -- nil when no window is focused
         noctalia.state.set("window", msg.state)
+    elseif kind == "diagnostic" then
+        log("diagnostic failure " .. tostring(msg.error) .. " errno " .. tostring(msg.errno))
     elseif kind == "fatal" then
         noctalia.notifyError("Global Menu", tostring(msg.error or "daemon failed"))
         log("fatal: " .. tostring(msg.error))
@@ -207,7 +218,7 @@ end
 local function spawnDaemon()
     if killed or gaveUp then return end
     local nowMs = noctalia.nowMs()
-    if nowMs - lastSpawnMs < 10000 then return end
+    if lastSpawnMs > 0 and nowMs - lastSpawnMs < 10000 then return end
     lastSpawnMs = nowMs
 
     local script = pluginDir .. "/daemon/globalmenu_daemon.py"
@@ -216,7 +227,12 @@ local function spawnDaemon()
         shq(script), shq(dataDir),
         shq(pluginDir .. "/daemon/shortcuts/apps"),
         shq("amancode22/global-menu"))
-    local ok = noctalia.runStream(cmd, onLine)
+    streamId = streamId + 1
+    pendingChunks = nil
+    local current = streamId
+    local ok = noctalia.runStream(cmd, function(line)
+        if not killed and current == streamId then onLine(line) end
+    end)
     if not ok then
         log("could not start the daemon; is python3-dbus installed?")
         noctalia.notifyError("Global Menu",
@@ -228,6 +244,7 @@ end
 
 local function killDaemon()
     killed = true
+    streamId = streamId + 1
     local raw = noctalia.readFile(dataDir .. "/daemon.pid")
     if raw == nil then return end
     local pid = tonumber(tostring(raw):match("^%s*(%d+)"))
@@ -279,7 +296,8 @@ function update()
         return
     end
     if nowMs - lastPingMs > 15000 then
-        log("daemon heartbeat lost; restarting it")
+        failedStarts = failedStarts + 1
+        log("daemon heartbeat lost")
         killDaemon()
         killed = false
         lastPingMs = 0
@@ -287,9 +305,16 @@ function update()
         token = nil
         noctalia.state.set("port", nil)
         noctalia.state.set("token", nil)
-        -- a moment for the old process to die before starting a new one
+        if failedStarts >= MAX_FAILED_STARTS then
+            gaveUp = true
+            noctalia.notifyError("Global Menu",
+                "Repeated daemon heartbeat loss. Check diagnostics and reload the plugin.")
+            return
+        end
         lastSpawnMs = 0
         spawnDaemon()
+    elseif nowMs - lastSpawnMs >= 60000 then
+        failedStarts = 0
     end
 end
 
@@ -299,11 +324,24 @@ function onConfigChanged()
         cmd = "config",
         shortcutMenus = noctalia.getConfig("shortcut_menus") == true,
         fallbackMenus = noctalia.getConfig("fallback_menus") == true,
+        accessibleMenus = noctalia.getConfig("accessible_menus") == true,
     }))
 end
 
+noctalia.state.watch("layoutDebug", function(value)
+    if value and noctalia.state.get("menuDebug") then
+        postCommand(noctalia.json.encode({cmd="layout", budget=value.budget, used=value.used,
+            visible=value.visible, overflow=value.overflow, vertical=value.vertical}))
+    end
+end)
+
 function onIpc(event, payload)
-    if event == "refresh" then
+    if event == "debug-on" or event == "debug-off" then
+        local enabled = event == "debug-on"
+        requestedDebug = enabled
+        postCommand(noctalia.json.encode({cmd="debug", enabled=enabled}))
+        noctalia.state.set("menuDebug", enabled)
+    elseif event == "refresh" then
         postCommand('{"cmd":"refresh"}')
     elseif event == "reload-shortcuts" then
         postCommand('{"cmd":"reloadShortcuts"}')

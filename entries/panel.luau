@@ -107,7 +107,8 @@ end
 
 local commandSeq = 0
 
-local function postCommand(body, label)
+local function postCommand(body, revision, label)
+    body.id = revision or (data and data.id)
     local port = getPort()
     if port == nil then
         noctalia.notifyError("Global Menu", "The menu service is not ready.")
@@ -236,6 +237,25 @@ local function buildAppMenu()
     items[#items + 1] = { label = "About " .. name, view = "__about__",
                           fontWeight = "bold" }
     items[#items + 1] = { separator = true }
+    if data and noctalia.getConfig("accessible_menus") == true then
+        local status = data.status or ""
+        if status ~= "" then
+            items[#items + 1] = { label = status, enabled = false }
+        end
+        if data.source == "atspi" then
+            items[#items + 1] = { label = "Load live menu state", action = { cmd = "readMenu" } }
+        end
+        if status == "Setting up" then
+            items[#items + 1] = { label = "Cancel discovery", action = { cmd = "clearMenu" } }
+        else
+            items[#items + 1] = { label = "Retry / refresh accessible menu", action = { cmd = "retryMenu" } }
+            items[#items + 1] = { label = "Clear accessible menu", action = { cmd = "clearMenu" } }
+        end
+        items[#items + 1] = { separator = true }
+    elseif data and (data.status or "") ~= "" then
+        items[#items + 1] = { label = data.status, enabled = false }
+        items[#items + 1] = { separator = true }
+    end
     items[#items + 1] = { label = "Minimize",
                           action = { cmd = "window", action = "minimize" },
                           enabled = tl and win.minimized ~= true }
@@ -282,12 +302,14 @@ local function buildAppMenu()
 end
 
 local function buildOverflowMenu()
-    local list = noctalia.state.get("overflow")
+    local snapshot = noctalia.state.get("overflow")
     local items = {}
-    if type(list) == "table" then
-        for _, label in ipairs(list) do
-            if type(label) == "string" and label ~= "" then
-                items[#items + 1] = { label = label, openMenuLabel = label }
+    if data and snapshot and snapshot.id == data.id then
+        local index = 0
+        for _, node in ipairs(data.tree or {}) do
+            if not node.separator and node.label and node.label ~= "" then
+                index = index + 1
+                if index > snapshot.count then table.insert(items, node) end
             end
         end
     end
@@ -350,7 +372,7 @@ end
 
 -- ------------------------------------------------------------- activation
 
-local function activate(item, index)
+local function activate(item, index, revision)
     if item == nil or item.separator == true then return end
     selIndex = index
     if hasRealChildren(item) then
@@ -363,7 +385,7 @@ local function activate(item, index)
         render()
         return
     end
-    if item.enabled == false then return end
+    if item.enabled == false and not item.deferred then return end
     if item.view ~= nil then
         -- move to a synthetic surface (the About view)
         noctalia.state.set("openMenu", item.view)
@@ -380,12 +402,12 @@ local function activate(item, index)
     end
     if item.action ~= nil then
         -- synthetic command: window control or app-menu action
-        postCommand(item.action, item.label)
+        postCommand(item.action, revision, item.label)
         panel.close()
         return
     end
     postCommand({ cmd = "activate", key = item.key or item.label or "" },
-                item.label)
+                revision, item.label)
     panel.close()
 end
 
@@ -398,11 +420,11 @@ local function renderRow(item, index, items)
                               orientation = "horizontal" })
     end
 
-    local enabled = item.enabled ~= false
+    local enabled = item.enabled ~= false or item.deferred == true
     local selected = index == selIndex
     local hovered = index == hoverIndex
     -- formatted by the daemon (accelLabel), shared with the HUD
-    local accel = item.accelLabel
+    local accel = item.deferred and "Verify on use" or item.accelLabel
     if accel == "" then accel = nil end
     local navigable = hasRealChildren(item)
 
@@ -429,7 +451,7 @@ local function renderRow(item, index, items)
     if item.toggleType ~= nil and item.toggleType ~= "" and
             item.toggleState == true then
         table.insert(row, ui.glyph({
-            name = "check", size = 14,
+            name = item.toggleType == "radio" and "circle-dot" or "check", size = 14,
             color = enabled and (onSolid and litForeground() or accentRole()) or "on_surface/0.4",
         }))
     else
@@ -466,6 +488,7 @@ local function renderRow(item, index, items)
         }))
     end
 
+    local revision = data and data.id
     return ui.row({
         key = rowKey(index),
         height = ROW_HEIGHT,
@@ -474,7 +497,7 @@ local function renderRow(item, index, items)
         radius = getRadius(ROW_RADIUS),
         fill = fill,
         paddingH = ROW_PAD_H,
-        onClick = function() activate(item, index) end,
+        onClick = function() activate(item, index, revision) end,
         onHover = function(state)
             if state == "true" then
                 if enabled then
@@ -555,6 +578,7 @@ end
 local function sourceText()
     local source = data ~= nil and data.source or nil
     if source == "dbusmenu" then return "Application menu (D-Bus)" end
+    if source == "atspi" then return "Accessibility cache" end
     if source == "gtk" then return "GTK menu bar" end
     if source == "shortcut" then return "Shortcut mapping" end
     if source == "fallback" then return "Built-in fallback" end
@@ -713,6 +737,7 @@ function render()
     end
 
     local rows = {}
+    local maxItems = mode == MODE_OVERFLOW and #items or 400
     for index, item in ipairs(items) do
         rows[#rows + 1] = renderRow(item, index, items)
     end
@@ -785,7 +810,7 @@ function onKey(chord, pressed)
         end
     elseif chord == "Right" then
         local item = items[selIndex]
-        if item ~= nil and hasRealChildren(item) and item.enabled ~= false then
+        if item ~= nil and hasRealChildren(item) and (item.enabled ~= false or item.deferred) then
             activate(item, selIndex)
         end
     elseif chord == "Left" or chord == "BackSpace" then
@@ -804,7 +829,13 @@ end
 
 -- assigns the forward-declared local above so early helpers see it
 function syncFromState()
+    local previous = data
     data = noctalia.state.get("menu")
+    if previous and data and (previous.app ~= data.app or previous.source ~= data.source) then
+        nav = nil
+        depthLabels = {}
+        selIndex = 1
+    end
     local selection = noctalia.state.get("openMenu")
     local nextMode = modeForLabel(selection)
     if nextMode ~= mode then
@@ -843,7 +874,7 @@ function syncFromState()
     -- heading) when menus change or a panel is opened.
     local items = currentItems()
     if items ~= nil then
-        selIndex = math.clamp(selIndex, 1, math.max(1, #items))
+        selIndex = math.max(1, math.min(selIndex, #items))
         if not selectable(items[selIndex]) then
             selIndex = findSelectable(items, selIndex, 1)
                     or findSelectable(items, selIndex - 1, -1)
@@ -905,6 +936,18 @@ end)
 noctalia.state.watch("window", function(_value)
     -- window state drives the app menu's checkmarks and enabled rows
     if mode == MODE_APP or mode == MODE_ABOUT then
+        syncFromState()
+        render()
+    end
+end)
+
+noctalia.state.watch("overflow", function(value)
+    if data and mode == MODE_OVERFLOW and value and value.id == data.id then
+        if specialRoot and #specialRoot ~= value.total then
+            nav = {}
+            depthLabels = {}
+            selIndex = 1
+        end
         syncFromState()
         render()
     end

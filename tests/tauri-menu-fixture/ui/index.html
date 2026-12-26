@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Menu fixture</title>
+<style>
+body { font: 16px system-ui; padding: 2rem; max-width: 48rem; }
+li { margin: .6rem 0; }
+</style>
+<h1>Native Tauri menu fixture</h1>
+<p>The window title and terminal report each received menu event. Nothing writes user documents.</p>
+<ul>
+<li>File → Ping (Ctrl+Shift+P): increments the counter.</li>
+<li>File → Unavailable: must never fire.</li>
+<li>File → Nested → Nested action: increments the counter.</li>
+<li>View → Show outline: toggles the native checkbox.</li>
+<li>View → Reset counter: resets the counter.</li>
+</ul>
+<p>Compare the in-window menu with the Noctalia global menu. Use the event counter to detect duplicate dispatch.</p>
+</html>

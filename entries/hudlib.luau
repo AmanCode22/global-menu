@@ -34,7 +34,7 @@ end
 -- or children
 function M.usable(node)
     return type(node) == "table" and node.separator ~= true and
-            node.enabled ~= false
+            (node.enabled ~= false or node.deferred == true)
 end
 
 function M.hasChildren(node)
@@ -74,10 +74,17 @@ local function score(item, words, query)
         if hay:find(word, 1, true) == nil then return nil end
     end
     if query == "" then return 0 end
-    if label:sub(1, #query) == query then return 3 end
-    if label:find(query, 1, true) then return 2 end
-    if label:find(words[1], 1, true) then return 1 end
-    return 0
+    if label:sub(1, #query) == query then return 1000 end
+    if label:find(query, 1, true) then return 900 end
+    local found, prefixes = 0, 0
+    for _, word in ipairs(words) do
+        if label:find(word, 1, true) then
+            found = found + 1
+            if label:sub(1, #word) == word then prefixes = prefixes + 1 end
+        end
+    end
+    if found == #words then return 800 + math.min(prefixes, 99) end
+    return math.min(found, 99) * 2 + math.min(prefixes, 1)
 end
 
 -- one launcher row for a leaf; the activation key itself is the row id,
@@ -92,7 +99,7 @@ function M.leafRow(menu, item, showPath)
     if item.accel ~= nil and item.accel ~= "" then
         title = title .. "   (" .. item.accel .. ")"
     end
-    return { id = item.key, title = title, icon = menu.app, glyph = "menu-2" }
+    return { id = tostring(menu.id) .. ":" .. item.key, title = title, icon = menu.app, glyph = "menu-2" }
 end
 
 -- the leaf item record for a single tree node
@@ -135,6 +142,9 @@ function M.search(query, menu, nodes, basePath, text)
     -- stable: best score first, then menu order
     table.sort(matches, function(a, b)
         if a.score ~= b.score then return a.score > b.score end
+        if text ~= "" and #a.item.label ~= #b.item.label then
+            return #a.item.label < #b.item.label
+        end
         return a.order < b.order
     end)
 
@@ -152,7 +162,8 @@ end
 
 function M.activate(key)
     if key ~= nil and key ~= "" then
-        postCommand({ cmd = "activate", key = key })
+        local id, selection = key:match("^(%d+):(.+)$")
+        if id then postCommand({ cmd = "activate", id = tonumber(id), key = selection }) end
     end
 end
 

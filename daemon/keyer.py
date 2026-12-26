@@ -6,8 +6,8 @@ activates GTK actions on the application's action bus.
 Shortcut-menu items carry either a GTK action name (optionally with an
 integer target and a fallback accelerator) or a GTK accelerator string
 ("<Ctrl><Shift>P"). Actions are activated with org.gtk.Actions.Activate
-on the session bus; if the application has no action bus or refuses
-the call, the fallback accelerator is typed instead. Accelerators are
+on the session bus; once a D-Bus call is attempted its effect may be
+unknown, so it is never repeated with a keyboard shortcut. Accelerators are
 synthesised with `wtype`, which uses the standard
 virtual-keyboard-unstable-v1 Wayland protocol. That protocol is
 supported by every compositor Noctalia runs on, so this stays
@@ -18,6 +18,7 @@ through; single letters are lowercased because wtype resolves keysym
 names case-sensitively for the letter range.
 """
 
+import os
 import shutil
 import subprocess
 import threading
@@ -49,9 +50,17 @@ class Keyer(object):
     def __init__(self, log=None):
         self._log = log or (lambda msg: None)
         self._lock = threading.Lock()
+        self.last_error = ''
+
+    def _find_wtype(self):
+        return shutil.which('wtype') or shutil.which('wtype',
+            path=os.pathsep.join(('/usr/bin', '/usr/local/bin', '/bin')))
 
     def available(self):
-        return shutil.which('wtype') is not None
+        return self._find_wtype() is not None
+
+    def _command(self):
+        return self._find_wtype() or 'wtype'
 
     def parse_accel(self, accel):
         """'<Ctrl><Shift>P' -> (['ctrl', 'shift'], 'p') or None."""
@@ -78,12 +87,13 @@ class Keyer(object):
         return mods, key
 
     def send(self, accel, delay_ms=0, on_failure=None):
+        self.last_error = ''
         parsed = self.parse_accel(accel)
         if parsed is None:
-            message = 'unparseable accelerator: %r' % accel
-            self._log(message)
+            self.last_error = 'Keyboard shortcut unavailable'
+            self._log('unparseable accelerator')
             if on_failure:
-                on_failure(message)
+                on_failure(self.last_error)
             return False
         mods, key = parsed
         if delay_ms:
@@ -96,12 +106,7 @@ class Keyer(object):
 
     def activate_action(self, bus_name, object_path, action, target=None,
                         fallback_accel=None, delay_ms=0, on_failure=None):
-        """Activate a GTK action on the application's action bus.
-
-        Calls org.gtk.Actions.Activate at the application object path;
-        if the call fails (no action bus, refused, timeout) the fallback
-        accelerator is typed into the focused window instead.
-        """
+        """Activate a GTK action; do not retry a call whose result is uncertain."""
         if delay_ms:
             timer = threading.Timer(
                     delay_ms / 1000.0, self._activate_action,
@@ -137,17 +142,31 @@ class Keyer(object):
         except Exception as exc:
             message = 'action %r failed on %s: %s' % (action, bus_name, exc)
             self._log(message)
-            if fallback_accel:
-                return self._fallback_type(fallback_accel, on_failure)
             if on_failure:
                 on_failure(message)
+            # Delivery is uncertain after a call. Never send a second command.
             return False
 
     def _fallback_type(self, accel, on_failure=None):
-        return self.send(accel, on_failure=on_failure) if accel else False
+        if accel:
+            return self.send(accel, on_failure=on_failure)
+        return False
+
+    def down(self, count, guard):
+        """One subprocess per short batch. Recheck focus inside the lock."""
+        if type(count) is not int or not 1 <= count <= 8:
+            return False
+        try:
+            with self._lock:
+                guard()
+                result = subprocess.run([self._command()] + ['-k', 'Down'] * count,
+                                        capture_output=True, timeout=1)
+                return result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def _type(self, mods, key, on_failure=None):
-        argv = ['wtype']
+        argv = [self._command()]
         for mod in mods:
             argv += ['-M', mod]
         argv += ['-P', key, '-p', key]
@@ -157,18 +176,23 @@ class Keyer(object):
             with self._lock:
                 result = subprocess.run(
                         argv, capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError) as exc:
-            message = 'wtype failed: %s' % exc
-            self._log(message)
+        except FileNotFoundError:
+            self.last_error = 'Keyboard input unavailable: install wtype'
+            self._log(self.last_error)
             if on_failure:
-                on_failure(message)
+                on_failure(self.last_error)
+            return False
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.last_error = 'Keyboard input failed'
+            self._log(self.last_error)
+            if on_failure:
+                on_failure('%s: %s' % (self.last_error, exc))
             return False
         if result.returncode != 0:
-            message = 'wtype exit %d: %s' % (
-                    result.returncode,
-                    result.stderr.decode('utf-8', 'replace').strip())
-            self._log(message)
+            self.last_error = 'Keyboard input rejected or unavailable'
+            self._log(self.last_error)
             if on_failure:
-                on_failure(message)
+                detail = result.stderr.decode('utf-8', 'replace').strip()
+                on_failure('%s: %s' % (self.last_error, detail))
             return False
         return True

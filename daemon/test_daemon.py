@@ -145,9 +145,9 @@ kids = payload[0]['children']
 assert kids[0]['label'] == 'Save & Close', 'a literal & must survive'
 assert kids[1]['label'] == 'snake_case', kids[1]
 gmd._add_accel_labels(payload)
-assert kids[0]['accelLabel'] == 'Control+Shift+s', kids[0]
+assert kids[0]['accelLabel'] == 'Ctrl+Shift+s', kids[0]
 assert 'accelLabel' not in kids[1]
-assert gmd.accel_label('<Primary>Page_Up') == 'Primary+Page Up'
+assert gmd.accel_label('<Primary>Page_Up') == 'Ctrl+Page Up'
 print('label cleanup + accelLabel OK')
 
 # --- wayland self-pipe drain must never block ------------------------------
@@ -182,24 +182,19 @@ class FakeSession(object):
     def add_signal_receiver(self, *args, **kwargs):
         pass
 
+    def request_name(self, name, flags):
+        return 3
+
+    def get_name_owner(self, name):
+        return ':1.42'
+
     def get_object(self, *args, **kwargs):
-        return types.SimpleNamespace(GetMenus=lambda timeout=2: {})
+        return types.SimpleNamespace(GetMenus=lambda **kw: kw['reply_handler']([]))
 
 
-class NameTaken(Exception):
-    pass
-
-
-def _busy(*args, **kwargs):
-    raise NameTaken('name already owned')
-
-
-original = resolver.dbus.service.BusName
-resolver.dbus.service.BusName = _busy
-try:
-    registrar = resolver.Registrar(FakeSession())
-finally:
-    resolver.dbus.service.BusName = original
+registrar = resolver.Registrar(FakeSession())
+assert not registrar.external
+registrar.start()
 assert registrar.owned is False and registrar.external is True, \
     'must adopt an external registrar instead of aborting setup'
 print('registrar adoption OK')
@@ -481,7 +476,9 @@ class GtkBus(object):
     def __init__(self):
         self.paths = []
 
-    def get_object(self, service, path):
+    def get_object(self, service, path, introspect=True):
+        if service != "org.freedesktop.DBus":
+            assert not introspect, "GTK probe must not trigger automatic introspection"
         if '-' in path:
             raise ValueError('Invalid object path %r' % path)
         self.paths.append(path)
