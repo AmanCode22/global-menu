@@ -720,10 +720,21 @@ class GlobalMenuDaemon(object):
         self.pending = self.worker.submit(self._access, self.generation, self.target,
                                           None, dict(refresh=record['menus'], reveal=reveal))
 
-    def _guard(self, token, target):
+    def _guard(self, token, target, native_dispatch=False):
         require(token == self.generation, 'generation_changed')
-        require(self.window and self.window is self.wayland.focused_window(), 'window_changed')
-        require(self.window.activated, 'inactive')
+        window = self.window
+        require(window and window is self.wayland.focused_window(), 'window_changed')
+        # A popup can leave the foreign-toplevel activation bit stale.
+        # Only an explicitly requested native D-Bus dispatch can use
+        # independent compositor identity instead. Discovery and all
+        # keyboard input retain the original activation requirement.
+        source = self.source_name
+        native_identity = False
+        if native_dispatch and source in ('dbusmenu', 'gtk') and target and target[3]:
+            name = comm(target[2])
+            native_identity = bool(name and not name.startswith(
+                ('xwayland-satell', 'xdg-dbus-proxy')))
+        require(window.activated or native_identity, 'inactive')
         live = focus()
         if target is None:
             require(live is None, 'probe_pending')
@@ -732,8 +743,10 @@ class GlobalMenuDaemon(object):
             require(live[0] == target[0], 'compositor_window_changed')
             require(live[1] == target[1], 'app_changed')
             require(live[2:] == target[2:], 'process_changed')
-        require(token == self.generation and self.window is self.wayland.focused_window()
-                and self.window.activated, 'focus_changed')
+        require(token == self.generation and window is self.window
+                and window is self.wayland.focused_window()
+                and (window.activated or (native_identity and source == self.source_name)),
+                'focus_changed')
 
     def _access(self, token, target, cache, entry):
         guard = lambda: self._guard(token, target)
@@ -913,7 +926,8 @@ class GlobalMenuDaemon(object):
                 report_failure(reason)
                 return False
             try:
-                self._guard(token, self.target)
+                self._guard(token, self.target,
+                            native_dispatch=self.source_name in ('dbusmenu', 'gtk'))
             except (Refused, OSError, subprocess.SubprocessError, ValueError) as exc:
                 reason = str(exc) if isinstance(exc, Refused) else 'ipc_unavailable'
                 self.trace('focus_wait' if remaining else 'focus_timeout', reason=reason)
@@ -960,7 +974,7 @@ class GlobalMenuDaemon(object):
             require(old is not None, 'missing_native_action')
             require(enabled_key(self.tree_payload(reader), key), 'native_disabled')
             self.trace('action_resolved')
-            self._guard(self.generation, self.target)
+            self._guard(self.generation, self.target, native_dispatch=True)
             accepted = reader.activate(key)
             self.trace('native_request', accepted=bool(accepted),
                        error=None if accepted else getattr(reader, 'dispatch_error', 'rejected'))

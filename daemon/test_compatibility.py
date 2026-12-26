@@ -130,6 +130,40 @@ class Backend(unittest.TestCase):
             self.assertRaises(Refused,d._guard,0,(2,'example',3,'4'))
 
 
+    def test_native_stale_activation_requires_independent_identity(self):
+        d = self.d
+        d.window = Mock(activated=False)
+        d.wayland = Mock()
+        d.wayland.focused_window.return_value = d.window
+        target = (2, 'example', 3, '4')
+        with patch.object(gmd, 'focus', return_value=target) as live, patch.object(
+                gmd, 'comm', return_value='native') as name:
+            for source in ('dbusmenu', 'gtk'):
+                d.source_name = source
+                d._guard(0, target, native_dispatch=True)
+                self.assertRaises(Refused, d._guard, 0, target)
+            for changed in ((2,'example',3,'5'), (7,'example',3,'4'),
+                            (2,'different',3,'4'), (2,'example',8,'4'), None):
+                live.return_value = changed
+                self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+            live.return_value = target
+            self.assertRaises(Refused, d._guard, 0, None, native_dispatch=True)
+            self.assertRaises(Refused, d._guard, 0, (2,'example',3,''), native_dispatch=True)
+            for process in ('xwayland-satellite', 'xdg-dbus-proxy', ''):
+                name.return_value = process
+                self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+            name.return_value = 'native'
+            for source in ('shortcut', 'atspi', 'fallback'):
+                d.source_name = source
+                self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+            d.source_name = 'dbusmenu'
+            def changed_window():
+                d.wayland.focused_window.return_value = Mock(activated=True)
+                return target
+            live.side_effect = changed_window
+            self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
+
+
 class Protocol(unittest.TestCase):
     def test_native_paths(self):
         bus = Mock()

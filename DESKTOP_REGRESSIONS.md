@@ -208,3 +208,28 @@ gsettings set org.appmenu.gtk-module.wayland always-show-inner-menu true
 
 See [module settings](https://github.com/guiodic/appmenu-gtk-module-wayland#gsettings)
 and [the remaining desktop checks](LIVE_CHECKS.md).
+
+
+## Nested Niri / Noctalia test follow-up (user-provided report)
+
+A nested Niri 26.04 / Noctalia 5.8.0 session used private Wayland,
+IPC, D-Bus and XDG directories. Starting the private accessibility
+registry after enabling accessibility allowed Mousepad enumeration
+(331 objects, exact PID, no traversal errors). Two ATK warnings remained.
+Mousepad's native menu was displayed and a Line Numbers toggle was
+visually observed after keyboard selection and a focus-guard adjustment.
+The report does not isolate whether refocusing the nested window or
+the code change was decisive. Chrome's mapped Zoom In was submitted
+but its visual effect was not verified. Craft apps, Notion and FeatherPad
+published fallback menus; WorkBuddy publication timed out. No full
+compatibility claim is warranted. Tauri compilation was blocked by
+missing WebKitGTK development dependencies. No new median or p95
+activation measurement was established.
+
+The reviewed guard adjustment is intentionally narrower than the
+submitted local patch. Only explicit native D-Bus dispatch may bypass
+a stale activation bit, with exact live compositor window/app/PID/start
+identity and normal native owner/action checks. Discovery, keyboard
+input, XWayland satellite identity and protocol-only targets cannot
+use this exception. Tests cover identity changes, missing IPC, stale
+or absent process identity, and window switching.
