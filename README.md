@@ -18,8 +18,9 @@ under a » button instead of being cut off.
 
 ## Requirements
 
-- Noctalia with plugin API level 26 or newer, which is needed to read the
-  shell's corner radius. Version 1.6.0 raised this from level 24.
+- Noctalia with plugin API level 42 or newer. This version uses content-sized
+  panels (API 42) and keyboard scroll-to-selection (API 33), as well as the
+  shell's corner-radius setting (API 26).
 - `python3` with `python3-dbus` and `python3-gi` on `PATH` (the manifest
   declares exactly these). The plugin spawns its Python companion daemon
   automatically; you never run it by hand.
@@ -59,9 +60,24 @@ widget to your bar. The widget appears only when a window is focused.
   (*Restore Size*, *Maximize*, *Fullscreen*) and *Quit \<app\>* — which
   activates the application's own Quit item when it exports one, and
   otherwise closes every window of the app.
-- Inside the popup: `Up`/`Down` move the selection, `Right` enters a submenu,
-  `Left` goes back, `Return` activates. Clicks work too, and a back row with
-  breadcrumbs appears inside submenus.
+- Inside the popup: `Up`/`Down` move the selection and keep it visible,
+  `Right` enters a submenu, `Left` or `Backspace` goes back, and `Return`
+  activates. The About view's back row and the same keys return to the app menu.
+  Clicks work too; hovering a submenu highlights it but does not open it. Click
+  the submenu or press `Right` to enter. Hovering another bar label while the popup
+  is open switches to that menu, matching KDE's appmenu behavior. A back row
+  with breadcrumbs appears inside submenus. The bar widget's mouse wheel also
+  moves the selection through the currently open menu.
+- **Hover menu navigation** in Settings → Plugins controls switching
+  top-level menus and selecting rows on hover; submenus still require click or
+  `Right`.
+- The popup grows to fit its contents and is capped at 720 logical px; larger
+  menus scroll with the mouse wheel, while arrow-key navigation reveals the
+  selected row. Failed menu-service requests or rejected actions are logged
+  and shown as an error notification.
+- Noctalia's plugin API does not expose a press-and-release pointer grab across
+  the bar and panel, so the exact macOS click-on-menu-button/release-on-action
+  gesture cannot be implemented in this plugin alone.
 - Menu labels that do not fit the bar's width budget stay reachable under the
   » button, which opens the popup with the overflowed menus listed.
   Automatic fitting estimates the section from logical output dimensions,
@@ -70,6 +86,8 @@ widget to your bar. The widget appears only when a window is focused.
   or unusually wide neighbors can still need a smaller explicit width.
   Without matching placement data the fallback uses one third of the
   logical width or half the height for a vertical bar.
+- When the focused window changes or disappears, the old popup closes and the
+  menu selection resets to the application menu.
 - Open or close the popup from a terminal:
 
 ```sh
@@ -123,6 +141,7 @@ plugin row); the two widget settings are edited where the widget is added.
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `show_app_name` | `bool` | `true` | Show the focused app's name in front of its menus. |
+| `hover_navigation` | `bool` | `true` | Switch top-level menus and select rows by hovering; submenus still require click or `Right`. |
 | `shortcut_menus` | `bool` | `true` | Curated menus for apps that export none; clicks activate GTK actions or send keystrokes (`wtype`). |
 | `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
 | `highlight_color` | `select` | `primary` | Theme color for the open menu's label and the hovered or selected row: `primary`, `secondary` or `tertiary`. |

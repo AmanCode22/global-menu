@@ -86,49 +86,50 @@ class Keyer(object):
         key = NAMED_KEYS.get(rest.lower(), rest)
         return mods, key
 
-    def send(self, accel, delay_ms=0):
+    def send(self, accel, delay_ms=0, on_failure=None):
         self.last_error = ''
         parsed = self.parse_accel(accel)
         if parsed is None:
             self.last_error = 'Keyboard shortcut unavailable'
             self._log('unparseable accelerator')
+            if on_failure:
+                on_failure(self.last_error)
             return False
         mods, key = parsed
         if delay_ms:
             timer = threading.Timer(delay_ms / 1000.0, self._type,
-                                    args=(mods, key))
+                                    args=(mods, key, on_failure))
             timer.daemon = True
             timer.start()
-        else:
-            return self._type(mods, key)
-        return True
+            return True
+        return self._type(mods, key, on_failure)
 
     def activate_action(self, bus_name, object_path, action, target=None,
-                        fallback_accel=None, delay_ms=0):
-        """Activate a GTK action on the application's action bus.
-
-        Calls org.gtk.Actions.Activate at the application object path;
-        a fallback is safe only before the first dispatch attempt.
-        """
+                        fallback_accel=None, delay_ms=0, on_failure=None):
+        """Activate a GTK action; do not retry a call whose result is uncertain."""
         if delay_ms:
             timer = threading.Timer(
                     delay_ms / 1000.0, self._activate_action,
                     args=(bus_name, object_path, action, target,
-                          fallback_accel))
+                          fallback_accel, on_failure))
             timer.daemon = True
             timer.start()
-        else:
-            return self._activate_action(bus_name, object_path, action, target,
-                                  fallback_accel)
+            return True
+        return self._activate_action(bus_name, object_path, action, target,
+                                     fallback_accel, on_failure)
 
     def _activate_action(self, bus_name, object_path, action, target,
-                         fallback_accel):
+                         fallback_accel, on_failure=None):
         try:
             from gi.repository import Gio, GLib
         except ImportError:
             self._log('gio unavailable; typing accelerator instead of '
                       'activating %r' % action)
-            return self._fallback_type(fallback_accel)
+            if fallback_accel:
+                return self._fallback_type(fallback_accel, on_failure)
+            if on_failure:
+                on_failure('Gio is unavailable and there is no accelerator fallback')
+            return False
         parameters = [] if target is None else [GLib.Variant('i', int(target))]
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -139,13 +140,17 @@ class Keyer(object):
                           None, Gio.DBusCallFlags.NONE, 2000, None)
             return True
         except Exception as exc:
-            self._log('action %r failed on %s: %s'
-                      % (action, bus_name, exc))
-        # Delivery is uncertain after a call. Never send a second command.
+            message = 'action %r failed on %s: %s' % (action, bus_name, exc)
+            self._log(message)
+            if on_failure:
+                on_failure(message)
+            # Delivery is uncertain after a call. Never send a second command.
+            return False
 
-    def _fallback_type(self, accel):
+    def _fallback_type(self, accel, on_failure=None):
         if accel:
-            return self.send(accel)
+            return self.send(accel, on_failure=on_failure)
+        return False
 
     def down(self, count, guard):
         """One subprocess per short batch. Recheck focus inside the lock."""
@@ -160,7 +165,7 @@ class Keyer(object):
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _type(self, mods, key):
+    def _type(self, mods, key, on_failure=None):
         argv = [self._command()]
         for mod in mods:
             argv += ['-M', mod]
@@ -174,12 +179,20 @@ class Keyer(object):
         except FileNotFoundError:
             self.last_error = 'Keyboard input unavailable: install wtype'
             self._log(self.last_error)
+            if on_failure:
+                on_failure(self.last_error)
             return False
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
             self.last_error = 'Keyboard input failed'
             self._log(self.last_error)
+            if on_failure:
+                on_failure('%s: %s' % (self.last_error, exc))
             return False
         if result.returncode != 0:
             self.last_error = 'Keyboard input rejected or unavailable'
             self._log(self.last_error)
-        return result.returncode == 0
+            if on_failure:
+                detail = result.stderr.decode('utf-8', 'replace').strip()
+                on_failure('%s: %s' % (self.last_error, detail))
+            return False
+        return True

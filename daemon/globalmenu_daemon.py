@@ -88,11 +88,13 @@ class StdoutBridge(object):
             sys.stdout.write(data + '\n')
             sys.stdout.flush()
 
-    def emit_menu(self, app_id, title, source, tree, app_name='', status=''):
+    def emit_menu(self, app_id, title, source, tree, app_name='', status='',
+                  window_id=None):
         self.tree_seq += 1
         header = {'type': 'menu', 'app': app_id or '', 'title': title or '',
                   'appName': app_name or '', 'source': source,
-                  'id': self.tree_seq, 'status': status}
+                  'windowId': window_id, 'id': self.tree_seq,
+                  'status': status}
         try:
             body = json.dumps(tree)
         except (TypeError, ValueError):
@@ -448,12 +450,21 @@ class GlobalMenuDaemon(object):
         GLib.idle_add(self._run_command, request)
 
     def _run_command(self, request):
-        if not self._ready:
-            return False
-        try:
-            self.handle_command(request)
-        except Exception as exc:      # never die from a bad command
-            self.log('command error: %s' % exc)
+        if not getattr(self, '_ready', True):
+            ok = False
+        else:
+            try:
+                ok = bool(self.handle_command(request))
+            except Exception as exc:      # never die from a bad command
+                self.log('command error: %s' % exc)
+        request_id = request.get('requestId')
+        if request_id is not None:
+            self.out.line({
+                'type': 'command-result',
+                'id': str(request_id),
+                'label': str(request.get('label') or 'Menu action'),
+                'ok': ok,
+            })
         return False
 
     def handle_command(self, request):
@@ -472,28 +483,28 @@ class GlobalMenuDaemon(object):
                        hyprland=bool(os.getenv('HYPRLAND_INSTANCE_SIGNATURE')),
                        sway=bool(os.getenv('SWAYSOCK')),
                        wtype=self.keyer.available(), accessible=self.config['accessibleMenus'])
-            return
+            return True
         if cmd == 'layout':
             self.trace('layout', **{k:request[k] for k in ('budget','used','visible','overflow','vertical')
                                     if type(request.get(k)) in (int,float,bool)})
-            return
+            return True
         if cmd == 'activate':
             revision = request.get('id')
             if not self.revisions:
                 self.trace('no_published_menu')
-                return
+                return False
             if type(revision) is float and revision.is_integer():
                 revision = int(revision)
             self.trace('received', requested=revision if type(revision) is int else -1)
             if not isinstance(request.get('key'), str) or type(revision) is not int:
                 self.trace('invalid_request')
-                return
+                return False
             reason = self._revision_error(revision, request.get('key'))
             if reason:
                 self.trace(reason)
-                return
+                return False
         if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu') and request.get('id') != self.out.tree_seq:
-            return
+            return False
         if cmd in ('retryMenu', 'clearMenu') and self.app_id:
             cache = Cache(self.data_dir, self.app_id)
             if cmd == 'retryMenu':
@@ -501,32 +512,43 @@ class GlobalMenuDaemon(object):
             else:
                 cache.write('Cleared')
             self.resolve()
+            return True
         elif cmd == 'readMenu' and self.source_name == 'atspi':
             self._read_states(True)
+            return True
         elif cmd == 'activate':
-            self.activate(request.get('key', ''))
+            return self.activate(request.get('key', ''),
+                                 request.get('requestId'),
+                                 request.get('label'))
         elif cmd == 'config':
             for key in ('shortcutMenus', 'fallbackMenus', 'accessibleMenus'):
                 if key in request:
                     self.config[key] = bool(request[key])
             self._save_config()
             self.resolve()
+            return True
         elif cmd == 'refresh':
             self.last_snapshot = None
             self.emit_current()
+            return True
         elif cmd == 'reloadShortcuts':
             self.store.reload()
             self.resolve()
+            return True
         elif cmd == 'window':
             if self.wayland and self.window is self.wayland.focused_window():
-                self.wayland.window_action(request.get('action', ''))
+                return bool(self.wayland.window_action(
+                        request.get('action', '')))
+            return False
         elif cmd == 'session':
-            if self.fallback:
-                self.fallback.execute('session', request.get('action', ''))
+            return bool(self.fallback and self.fallback.execute(
+                    'session', request.get('action', '')))
         elif cmd == 'ping':
             self.out.line({'type': 'pong'})
+            return True
         else:
             self.log('unknown command: %r' % cmd)
+            return False
 
     # -------------------------------------------------------------- resolve
 
@@ -854,7 +876,18 @@ class GlobalMenuDaemon(object):
             return 'disabled_or_hidden'
         return None
 
-    def activate(self, key):
+    def activate(self, key, request_id=None, label=None):
+        def report_failure(reason):
+            if request_id is None:
+                return
+            self.out.line({
+                'type': 'command-result',
+                'id': str(request_id),
+                'label': str(label or 'Menu action'),
+                'ok': False,
+                'error': str(reason),
+            })
+
         if self.source_name == 'atspi' and self.access_busy == 'passive' and enabled_key(self.last_tree, key):
             self.generation += 1
             self.pending.cancel()
@@ -871,10 +904,13 @@ class GlobalMenuDaemon(object):
                 self.trace('layout_pending' if remaining else 'layout_timeout')
                 if remaining:
                     GLib.timeout_add(50, restored, remaining-1)
+                else:
+                    report_failure('layout_timeout')
                 return False
             reason = self._revision_error(revision, key)
             if reason:
                 self.trace(reason)
+                report_failure(reason)
                 return False
             try:
                 self._guard(token, self.target)
@@ -883,17 +919,22 @@ class GlobalMenuDaemon(object):
                 self.trace('focus_wait' if remaining else 'focus_timeout', reason=reason)
                 if remaining and reason in ('inactive', 'No focused application', 'probe_pending', 'ipc_unavailable'):
                     GLib.timeout_add(50, restored, remaining-1)
+                else:
+                    report_failure(reason)
                 return False
             self.trace('focus_restored', niri=bool(self.target))
             try:
                 self._dispatch(str(key))
             except Refused as exc:
                 self.trace('rejected', reason=str(exc))
+                report_failure(str(exc))
             except Exception as exc:
                 self.trace('dispatch_error', error=type(exc).__name__)
+                report_failure(type(exc).__name__)
             return False
 
         GLib.timeout_add(250 if self.source_name == 'shortcut' else 80, restored, 14)
+        return True
 
     def _dispatch(self, key):
         source = self.source_name
@@ -923,6 +964,7 @@ class GlobalMenuDaemon(object):
             accepted = reader.activate(key)
             self.trace('native_request', accepted=bool(accepted),
                        error=None if accepted else getattr(reader, 'dispatch_error', 'rejected'))
+            require(accepted, 'native_rejected')
             if accepted:
                 GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
         elif source in ('shortcut', 'atspi'):
@@ -956,7 +998,6 @@ class GlobalMenuDaemon(object):
             if action:
                 self.fallback.execute(*action)
                 GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
-
     def _reemit_after_activate(self):
         if self._stopping:
             return False
@@ -986,8 +1027,9 @@ class GlobalMenuDaemon(object):
             del self.revisions[next(iter(self.revisions))]
         self.trace('publish', status=self.status, headings=len(self.last_tree),
                    published=self.out.tree_seq+1)
+        window_id = getattr(self.wayland, 'focused_wid', None)
         self.out.emit_menu(app, title, source, self.last_tree,
-                           self.app_name or '', self.status)
+                           self.app_name or '', self.status, window_id)
 
     # ------------------------------------------------------------------ run
 
