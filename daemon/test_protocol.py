@@ -401,9 +401,26 @@ class Wire(unittest.TestCase):
         self.assertRaises(Refused,self.s.activate,next(iter(actions.values())))
         self.assertEqual(b.events,['zoom'])
 
-    def test_automatic_zoom_pair_in_generic_panel(self):
+    def test_anonymous_command_strip_excludes_unrelated_buttons(self):
         b = self.b
-        b.add('bar',39,'',['zoom','out','other'])
+        names = ['Save', 'Undo', 'Redo', 'Home', 'Private template']
+        b.add('bar', 39, '', names)
+        for name in names:
+            b.add(name, 43, name)
+        menus = self.s.learn()
+        self.assertEqual([x['label'] for x in menus[0]['children']], names[:-1])
+        actions = {}
+        a.render(menus, actions)
+        b.objects['Home']['name'] = 'Private file'
+        self.assertRaises(Refused, self.s.activate, next(iter(actions.values())))
+        self.assertFalse(b.events)
+
+    def test_status_bar_zoom_pair(self):
+        self.test_automatic_zoom_pair_in_generic_panel(54)
+
+    def test_automatic_zoom_pair_in_generic_panel(self, role=39):
+        b = self.b
+        b.add('bar',role,'',['zoom','out','other'])
         b.add('zoom',43,'Zoom In')
         b.add('out',43,'Zoom Out')
         b.add('other',43,'Unrelated content')

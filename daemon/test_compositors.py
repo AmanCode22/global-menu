@@ -117,5 +117,56 @@ class ImportedRegressions(unittest.TestCase):
         self.assertTrue(all(call.args[0]==':1.1' for call in bus.get_object.call_args_list))
 
 
+class HandleGuard(unittest.TestCase):
+    def test_window_request_pinned_to_live_active_handle(self):
+        from waybridge import WaylandBridge, Toplevel
+        bridge = Mock()
+        win = Toplevel(42)
+        bridge.toplevels = {42: win}
+        bridge.focused_window.return_value = win
+        send = lambda: WaylandBridge.window_action(bridge, 'maximize', expected=win)
+        self.assertFalse(send())
+        win.activated = True
+        bridge.focused_window.return_value = Toplevel(43)
+        self.assertFalse(send())
+        bridge.focused_window.return_value = win
+        bridge.toplevels.clear()
+        self.assertFalse(send())
+        bridge._send.assert_not_called()
+        bridge.toplevels[42] = win
+        self.assertFalse(WaylandBridge.window_action(bridge, 'close', expected=win))
+        bridge._send.return_value = True
+        self.assertTrue(send())
+        bridge._send.assert_called_once()
+        bridge._send.return_value = False
+        self.assertFalse(send())
+
+
+class NativeIPC(unittest.TestCase):
+    def test_socket_reply_and_errors(self):
+        with patch.dict(c.os.environ, {'NIRI_SOCKET': '/test'}), patch.object(
+                c.socket, 'socket') as factory:
+            client = factory.return_value.__enter__.return_value
+            argv = ['niri', 'msg', '-j', 'windows']
+            for reply in (b'{"Err":"busy"}\n', b'{}\n', b''):
+                client.recv.side_effect = None
+                client.recv.return_value = reply
+                self.assertRaises(c.Refused, c._read_json, argv)
+            client.recv.side_effect = [b'{"Ok":', b'{"Windows":[]}}\n']
+            self.assertEqual(c._read_json(argv), [])
+            client.connect.assert_called_with('/test')
+            client.sendall.assert_called_with(b'"Windows"\n')
+            client.recv.side_effect = TimeoutError()
+            self.assertRaises(c.Refused, c._read_json, argv)
+            client.connect.side_effect = FileNotFoundError()
+            self.assertRaises(c.Refused, c._read_json, argv)
+
+    def test_null_socket_focus_is_not_keyboard_permission(self):
+        with patch.dict(c.os.environ, {'NIRI_SOCKET': '/test'}), patch.object(
+                c, 'focus_provider', return_value='niri'), patch.object(
+                c, '_read_json', return_value=None):
+            self.assertRaises(c.Refused, c.focus)
+
+
 if __name__ == '__main__':
     unittest.main()

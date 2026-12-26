@@ -238,8 +238,10 @@ class WaylandBridge(object):
         with self._lock:
             try:
                 self._sock.sendall(header + payload)
+                return True
             except (OSError, AttributeError):
                 self._log('wayland send failed')
+                return False
 
     @staticmethod
     def _pack_string(text):
@@ -435,10 +437,18 @@ class WaylandBridge(object):
                 'maximized': win.maximized, 'minimized': win.minimized,
                 'fullscreen': win.fullscreen}
 
-    def window_action(self, action):
+    def window_action(self, action, expected=None):
         win = self.focused_window()
         if win is None:
             return False
+        if expected is not None:
+            if (action not in ('maximize', 'minimize') or win is not expected
+                    or not win.activated or self.toplevels.get(win.wid) is not win):
+                return False
+            # Address the captured handle rather than re-resolving focus.
+            opcode = (REQ_SET_MINIMIZED if action == 'minimize' else
+                      REQ_UNSET_MAXIMIZED if win.maximized else REQ_SET_MAXIMIZED)
+            return bool(self._send(win.wid, opcode))
         wid = win.wid
         if action == 'minimize':
             self._send(wid, REQ_SET_MINIMIZED)

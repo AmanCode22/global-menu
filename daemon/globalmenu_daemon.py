@@ -690,6 +690,7 @@ class GlobalMenuDaemon(object):
         try:
             cache = Cache(self.data_dir, self.app_id)
             record = cache.read()
+            self.trace('cache_lookup', hit=record is not None)
             if record is None:
                 cache.write('Interrupted')
                 self.status = 'Setting up'
@@ -772,7 +773,7 @@ class GlobalMenuDaemon(object):
             self.trace('access_error', error=type(exc).__name__)
             status = 'Discovery failed' if cache else 'Refresh required'
         replace_surface = bool(not cache and menus and (
-            (isinstance(entry, list) and entry and entry[0].get('surface') == 'tabs') or
+            (isinstance(entry, list) and entry and entry[0].get('surface') in ('tabs', 'strip')) or
             (isinstance(entry, dict) and entry.get('reveal') and
              any(n.get('surface') for n in entry.get('refresh', [])))))
         GLib.idle_add(self._access_done, token, cache, status, menus, replace_surface)
@@ -841,7 +842,8 @@ class GlobalMenuDaemon(object):
         if not self.debug:
             return
         identity = hashlib.sha256((self.app_id or '').encode()).hexdigest()[:10]
-        record = dict(time=int(time.time()), event=event, app=identity,
+        record = dict(time=int(time.time()), monotonic_ms=round(time.monotonic()*1000),
+                      event=event, app=identity,
                       backend=self.source_name, generation=self.generation,
                       revision=self.out.tree_seq, **fields)
         try:
@@ -908,6 +910,7 @@ class GlobalMenuDaemon(object):
             self.revisions.clear()
             self.revisions[self.out.tree_seq] = (self.generation, self.source_name, self._bindings())
         token, revision = self.generation, self.out.tree_seq
+        requested_window = self.window
 
         def restored(remaining):
             if token != self.generation:
@@ -926,6 +929,18 @@ class GlobalMenuDaemon(object):
                 report_failure(reason)
                 return False
             try:
+                # Only reversible window requests may address the captured
+                # Wayland handle while an application probe is pending.
+                # Never use this path for keys, application actions or close.
+                if self.source_name == 'fallback' and self.target is None:
+                    action = self.fallback.actions.get(key)
+                    if action in (('window', 'maximize'), ('window', 'minimize')):
+                        require(requested_window is not None and self.window is requested_window,
+                                'window_changed')
+                        require(requested_window.activated, 'inactive')
+                        require(self.wayland.window_action(action[1], expected=requested_window),
+                                'window_changed')
+                        return False
                 self._guard(token, self.target,
                             native_dispatch=self.source_name in ('dbusmenu', 'gtk'))
             except (Refused, OSError, subprocess.SubprocessError, ValueError) as exc:

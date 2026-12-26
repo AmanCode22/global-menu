@@ -26,7 +26,7 @@ COMMANDS = set(('File|Edit|View|History|Window|Help|About|Tools|Format|Search|'
     'About ExcaliApp|Insert|Options|Go|Bookmarks|Terminal|Run|Selection|Code').split('|'))
 ROLES = (8, 33, 35, 45)
 CONTROL_ROLES = (7, 37, 43, 44, 62)
-SURFACE_ROLES = (23, 38, 39, 46, 63, 69, 99)
+SURFACE_ROLES = (23, 38, 39, 46, 54, 63, 69, 99)
 # Semantic headings are fallback evidence for weakly typed panels, not app IDs
 # or per-application command mappings. Real toolbars can expose unknown labels.
 COMMAND_GROUPS = {'File', 'Edit', 'View', 'Insert', 'Format', 'Tools', 'Help',
@@ -120,7 +120,7 @@ def persistent(nodes):
 
 def valid(node):
     if node.get('surface'):
-        require(node['surface'] in ('toolbar', 'zoom', 'group', 'toolbar_group', 'tabs')
+        require(node['surface'] in ('toolbar', 'zoom', 'strip', 'group', 'toolbar_group', 'tabs')
                 and node['role'] in SURFACE_ROLES
                 and 'control_action' not in node and 'digest' not in node)
         base = node['label'].rsplit(' ', 1)
@@ -130,7 +130,7 @@ def valid(node):
                     and base == node['surface_name'] and node['role'] in (39,46,99))
         else:
             require(base == {'toolbar':'Tools', 'toolbar_group':'Tools',
-                             'zoom':'View', 'tabs':'Tabs'}[node['surface']])
+                             'zoom':'View', 'tabs':'Tabs', 'strip':'Tools'}[node['surface']])
             require('surface_name' not in node)
     elif 'control_action' in node:
         require(node['role'] in CONTROL_ROLES and node['control_action'] in NAMED_ACTIONS
@@ -242,6 +242,7 @@ class Session:
                 raise
             except dbus.exceptions.DBusException:
                 continue
+        require(roots, 'No accessible root')
         require(len(roots) == 1, 'Ambiguous window')
         self.root = roots[0]
         require(self.root[0].startswith(':') and self.role(self.root) == 75,
@@ -578,6 +579,20 @@ class Session:
                      and self.role(c) in (7,43,44,62)]
             require(len({n for n in names if n in STANDARD_CONTROLS
                          and names.count(n) == 1}) >= 2)
+        elif kind == 'strip':
+            # Weakly typed application chrome: require a shallow anonymous
+            # panel, dense visible controls and distinct familiar commands.
+            # Generic content and unknown labels are never exposed here.
+            require(node['role'] == 39 and len(node['route']) <= 3 and not self.name(ref))
+            children = self.kids(ref)
+            require(4 <= len(children) <= 96)
+            controls = [c for c in children if c[0] == self.root[0]
+                        and self.role(c) in (43, 62)
+                        and {SHOWING, VISIBLE} <= self.state(c)]
+            require(len(controls) * 4 >= len(children) * 3)
+            names = [self.name(c) for c in controls]
+            require(len({n for n in names if n in STANDARD_CONTROLS
+                         and names.count(n) == 1}) >= 4)
         elif kind == 'zoom':
             names = [self.name(child) for child in self.kids(ref)
                      if child[0] == self.root[0] and self.role(child) in (43,62)]
@@ -597,6 +612,8 @@ class Session:
             return False
         if kind == 'zoom':
             return label in ZOOM_PAIR
+        if kind == 'strip':
+            return role in (43, 62) and label in STANDARD_CONTROLS | COMMAND_GROUPS
         if kind == 'group':
             return label in STANDARD_CONTROLS
         return True
@@ -622,6 +639,8 @@ class Session:
                     if name in COMMAND_GROUPS:
                         candidates.append(('group', name))
                 candidates.append(('zoom', 'View'))
+                if role == 39 and len(route) <= 3 and not name:
+                    candidates.append(('strip', 'Tools'))
             for kind, base in candidates:
                 group = dict(surface=kind, role=role, route=route, down=0,
                              label=base, children=[], _state={ENABLED, SHOWING, VISIBLE})

@@ -233,3 +233,36 @@ identity and normal native owner/action checks. Discovery, keyboard
 input, XWayland satellite identity and protocol-only targets cannot
 use this exception. Tests cover identity changes, missing IPC, stale
 or absent process identity, and window switching.
+
+
+## Phase 3 nested desktop follow-up (supplied test report)
+
+Base: 87e178055473ff528b69e6252a38a6fec4cab5d1. On the nested
+Niri 26.04 session, the submitted patch enabled status-bar zoom-pair
+discovery and anonymous shallow command strips. WordCraft Zoom In/Out
+and Insert and DeckCraft zoom and Insert had visible effects through
+normal authenticated service dispatch; this skips panel navigation.
+Mousepad File/New created a visible tab via the panel, and Chrome
+New Tab changed the title four times. FeatherPad RPM and Geany
+exported native D-BusMenu; FeatherPad action effect was unverified.
+GNOME Text Editor used mappings. ArtCraft partially discovered tools
+and settings, then IPC failed; Notion had no menubar on retry;
+WorkBuddy had a traversal error and IPC failure. No full compatibility
+claim. Tauri build remained blocked by missing WebKitGTK development
+files. Cache reuse was observed after a shell restart, not comprehensively
+after application restart. The final timeout changes were not live-tested.
+
+Ten Niri Windows IPC requests per method on the loaded laptop:
+CLI median 115.31 ms, p95 998.78 ms; direct socket median 15.67 ms,
+p95 30.31 ms. Chrome service New Tab to title-change median 667 ms,
+p95 3015 ms (four samples). These are not whole-menu speedups or
+independent validation of the reviewed revision.
+
+The imported changes have additional bounded socket reads, explicit
+no-focused-window refusal, distinct visible command-strip evidence
+and reversible window requests pinned to the captured active handle.
+The weakly typed strip recognizer remains vocabulary-dependent;
+localized and arbitrary custom controls are not universally supported.
+The frontend harness now uses portable bounds and a successful queue
+stub. Repeat real panel interaction, overflow, restart and multi-window
+tests before merging.

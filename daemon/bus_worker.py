@@ -74,8 +74,8 @@ def access(target, learn, entry):
             session.control(entry['accesskit'])
         else:
             session.activate(entry)
-            if entry and entry[0].get('surface') == 'tabs':
-                # Only a user-selected tab can cause this lazy read. No
+            if entry and entry[0].get('surface') in ('tabs', 'strip'):
+                # Only a user-selected command can cause this lazy read. No
                 # automatic tab cycling, and never repeat a dispatched click.
                 try:
                     guard()

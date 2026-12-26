@@ -874,7 +874,7 @@ function syncFromState()
     -- heading) when menus change or a panel is opened.
     local items = currentItems()
     if items ~= nil then
-        selIndex = math.clamp(selIndex, 1, math.max(1, #items))
+        selIndex = math.max(1, math.min(selIndex, #items))
         if not selectable(items[selIndex]) then
             selIndex = findSelectable(items, selIndex, 1)
                     or findSelectable(items, selIndex - 1, -1)

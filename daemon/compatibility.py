@@ -5,8 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 
 
 class Refused(Exception):
@@ -35,13 +38,48 @@ def focus_provider():
     return active[0] if active else None
 
 
+def _niri_request(path, request):
+    """Bound both total wall time and bytes, even for a stalled partial reply."""
+    deadline = time.monotonic() + (
+        .35 if threading.current_thread() is threading.main_thread() else 1.25)
+    limit = 4 * 1024 * 1024
+    reply = bytearray()
+
+    def remaining():
+        left = deadline - time.monotonic()
+        require(left > 0, 'ipc_unavailable')
+        return left
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(remaining())
+        client.connect(path)
+        client.settimeout(remaining())
+        client.sendall((json.dumps(request) + '\n').encode())
+        while b'\n' not in reply:
+            require(len(reply) < limit, 'ipc_unavailable')
+            client.settimeout(remaining())
+            chunk = client.recv(min(65536, limit - len(reply)))
+            require(chunk, 'ipc_unavailable')
+            reply.extend(chunk)
+    value = json.loads(reply.split(b'\n', 1)[0])
+    require(isinstance(value, dict) and isinstance(value.get('Ok'), dict)
+            and request in value['Ok'], 'ipc_unavailable')
+    return value['Ok'][request]
+
+
 def _read_json(argv):
     # Missing tools leave the protocol-only path available. A broken IPC
     # connection is different: don't substitute a different compositor.
+    path = os.getenv('NIRI_SOCKET') if argv[:3] == ['niri', 'msg', '-j'] else None
     try:
+        if path:
+            request = {'focused-window': 'FocusedWindow', 'windows': 'Windows'}.get(argv[3])
+            require(request, 'ipc_unavailable')
+            return _niri_request(path, request)
         raw = subprocess.check_output(argv, timeout=.35, stderr=subprocess.DEVNULL)
         return json.loads(raw)
     except FileNotFoundError:
+        require(not path, 'ipc_unavailable')
         return None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise Refused('ipc_unavailable')
@@ -97,8 +135,9 @@ def focus():
     if provider == 'niri':
         win = _read_json(['niri', 'msg', '-j', 'focused-window'])
         if win is None:
-            # Missing CLI is compatible with protocol-only mode. JSON null
-            # (no focused window) is also checked via the active wlr handle.
+            # An actual socket reply of null means no focused application.
+            # Do not convert that into permission to inject keyboard input.
+            require(not os.getenv('NIRI_SOCKET'), 'No focused application')
             return None
         require(isinstance(win, dict), 'No focused application')
         return _identity(win.get('id'), win.get('app_id'), win.get('pid'))
@@ -194,7 +233,8 @@ class Cache:
             Path(path).unlink(missing_ok=True)
 
 
-REASONS = {'Interrupted', 'Cancelled', 'Discovery failed', 'Accessibility disabled',
+REASONS = {'ipc_unavailable', 'probe_pending', 'inactive', 'process_changed',
+           'No accessible root', 'Interrupted', 'Cancelled', 'Discovery failed', 'Accessibility disabled',
            'Ambiguous window', 'No menubar', 'Timeout', 'Menu too large',
            'Refresh required', 'Ready', 'Cleared', 'No focused application'}
 

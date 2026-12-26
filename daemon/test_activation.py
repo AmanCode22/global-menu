@@ -158,7 +158,8 @@ class Activation(unittest.TestCase):
 
     def test_missing_cli_uses_active_wlr_only(self):
         import compatibility
-        with patch.object(compatibility,'focus_provider',return_value='niri'), patch.object(
+        with patch.dict(compatibility.os.environ, {'NIRI_SOCKET': ''}), patch.object(
+                compatibility,'focus_provider',return_value='niri'), patch.object(
                 compatibility.subprocess,'check_output',side_effect=FileNotFoundError):
             self.assertIsNone(compatibility.focus())
             self.focus.side_effect = compatibility.focus

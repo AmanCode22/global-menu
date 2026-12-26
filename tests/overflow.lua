@@ -22,7 +22,7 @@ local api={
     outputs=function() return {{name="other",width=30},{name="here",width=width,height=height,scale=outputScale}} end,
     setUpdateInterval=noop, json={encode=function(x)return x end},
     togglePanel=function() panelEnv.onOpen() end,
-    http=function(req) request=req.body end
+    http=function(req) request=req.body return true end
 }
 local function entry(name)
     local env=setmetatable({noctalia=api,ui=ui,
