@@ -208,17 +208,21 @@ class DbusMenuReader(BaseReader):
     # dbusmenu signals -----------------------------------------------------
 
     def on_actions_changed(self, updated, removed):
-        touched = False
-        for upd in updated:
-            node = self.tree.get_node(int(upd[0]))
-            if node is not None:
-                node.data.update_props(upd[1])
-                if 'children-display' in upd[1]:
-                    self.schedule_refresh()
-                    return
-                touched = True
-        if touched:
+        # Labels and accelerators are part of action keys; property removal
+        # restores defaults, not necessarily the old value. Rebuild on these
+        # or structural changes, and prevent dispatch until the refresh.
+        state_only = {'enabled', 'visible', 'toggle-state', 'toggle-type'}
+        if removed or any(set(props) - state_only or self.tree.get_node(int(item)) is None
+                          for item, props in updated):
+            self.layout_dirty = True
             self.schedule_refresh(0)
+            return
+        if self.layout_dirty:
+            return
+        for item, props in updated:
+            self.tree.get_node(int(item)).data.update_props(props)
+        if updated:
+            self._notify()
 
     def layout_updated(self, revision, parent):
         self.layout_dirty = True

@@ -18,20 +18,112 @@ def require(condition, reason='Refresh required'):
         raise Refused(reason)
 
 
-def focus():
-    if not os.getenv('NIRI_SOCKET'):
-        return None
+# Focus providers are supplementary to the standard foreign-toplevel
+# bridge. Select one session, never mix window IDs from two compositors.
+PROVIDERS = {'niri':'NIRI_SOCKET', 'hyprland':'HYPRLAND_INSTANCE_SIGNATURE',
+             'sway':'SWAYSOCK'}
+
+
+def focus_provider():
+    requested = os.getenv('GLOBAL_MENU_FOCUS_PROVIDER')
+    if requested:
+        require(requested in PROVIDERS and os.getenv(PROVIDERS[requested]),
+                'ipc_unavailable')
+        return requested
+    active = [name for name, var in PROVIDERS.items() if os.getenv(var)]
+    require(len(active) <= 1, 'ipc_unavailable')
+    return active[0] if active else None
+
+
+def _read_json(argv):
+    # Missing tools leave the protocol-only path available. A broken IPC
+    # connection is different: don't substitute a different compositor.
     try:
-        raw = subprocess.check_output(['niri', 'msg', '-j', 'focused-window'],
-                                      timeout=.35, stderr=subprocess.DEVNULL)
+        raw = subprocess.check_output(argv, timeout=.35, stderr=subprocess.DEVNULL)
+        return json.loads(raw)
     except FileNotFoundError:
-        # A shell service may inherit the socket without the CLI in PATH.
         return None
-    win = json.loads(raw)
-    require(win and win.get('pid') and win.get('app_id'), 'No focused application')
-    pid = int(win['pid'])
-    start = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
-    return win['id'], win['app_id'], pid, start
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused('ipc_unavailable')
+
+
+def _start_time(pid):
+    try:
+        value = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+        return value if value.isdecimal() else ''
+    except (OSError, IndexError, ValueError):
+        return ''
+
+
+def _identity(key, app, pid):
+    require(type(key) is int and key > 0 and isinstance(app, str) and app.strip()
+            and type(pid) is int and pid > 0, 'No focused application')
+    started = _start_time(pid)
+    require(started, 'process_changed')
+    return key, app, pid, started
+
+
+def _address(row):
+    try:
+        address = row.get('address', '')
+        return int(address, 16) if isinstance(address, str) and address.startswith('0x') else None
+    except ValueError:
+        return None
+
+
+def _sway_nodes(tree):
+    require(isinstance(tree, dict), 'ipc_unavailable')
+    stack = [tree]
+    seen = 0
+    while stack:
+        row = stack.pop()
+        require(isinstance(row, dict), 'ipc_unavailable')
+        seen += 1
+        require(seen <= 10000, 'ipc_unavailable')
+        yield row
+        for field in ('nodes', 'floating_nodes'):
+            children = row.get(field, [])
+            require(isinstance(children, list), 'ipc_unavailable')
+            stack.extend(children)
+
+
+def focus():
+    """Return (window ID, app ID, host PID, process start time).
+
+    Only supported, explicitly selected compositor IPC can supply PID proof.
+    The foreign-toplevel protocol alone intentionally returns no PID.
+    """
+    provider = focus_provider()
+    if provider == 'niri':
+        win = _read_json(['niri', 'msg', '-j', 'focused-window'])
+        if win is None:
+            # Missing CLI is compatible with protocol-only mode. JSON null
+            # (no focused window) is also checked via the active wlr handle.
+            return None
+        require(isinstance(win, dict), 'No focused application')
+        return _identity(win.get('id'), win.get('app_id'), win.get('pid'))
+    if provider == 'hyprland':
+        win = _read_json(['hyprctl', '-j', 'activewindow'])
+        if win is None:
+            return None
+        require(isinstance(win, dict) and win.get('mapped') and not win.get('hidden'),
+                'No focused application')
+        if win.get('xwayland'):
+            # X11 class/PID metadata is not native client identity proof.
+            return None
+        return _identity(_address(win), win.get('class') or win.get('initialClass'),
+                         win.get('pid'))
+    if provider == 'sway':
+        tree = _read_json(['swaymsg', '-r', '-t', 'get_tree'])
+        if tree is None:
+            return None
+        rows = [row for row in _sway_nodes(tree) if row.get('focused') is True]
+        require(len(rows) == 1, 'No focused application')
+        win = rows[0]
+        if not win.get('app_id') and win.get('window_properties'):
+            return None  # XWayland: retain the protocol-only backend.
+        return _identity(win.get('id'), win.get('app_id'), win.get('pid'))
+    return None
 
 
 def comm(pid):
@@ -155,9 +247,31 @@ def proxy_socket(pid, owner, proc=Path('/proc')):
 
 
 def unique_process_window(target):
-    """Only use a PID-scoped export if niri ties it to one window."""
-    if not target or comm(target[2]).startswith('xwayland-satell'):
+    """Prove that one live compositor window belongs to the target PID."""
+    if not target or not target[3] or comm(target[2]).startswith('xwayland-satell'):
         return False
-    windows = json.loads(subprocess.check_output(
-        ['niri', 'msg', '-j', 'windows'], timeout=.35, stderr=subprocess.DEVNULL))
-    return [w['id'] for w in windows if w.get('pid') == target[2]] == [target[0]]
+    if _start_time(target[2]) != target[3]:
+        return False
+    provider = focus_provider()
+    if provider == 'niri':
+        rows = _read_json(['niri', 'msg', '-j', 'windows'])
+        if not isinstance(rows, list):
+            return False
+        keys = [row.get('id') for row in rows if isinstance(row, dict)
+                and row.get('pid') == target[2]]
+    elif provider == 'hyprland':
+        rows = _read_json(['hyprctl', '-j', 'clients'])
+        if not isinstance(rows, list):
+            return False
+        keys = [_address(row) for row in rows if isinstance(row, dict)
+                and row.get('pid') == target[2]]
+    elif provider == 'sway':
+        tree = _read_json(['swaymsg', '-r', '-t', 'get_tree'])
+        if tree is None:
+            return False
+        keys = [row.get('id') for row in _sway_nodes(tree)
+                if row.get('pid') == target[2] and
+                (row.get('app_id') or row.get('window_properties'))]
+    else:
+        return False
+    return keys == [target[0]] and _start_time(target[2]) == target[3]

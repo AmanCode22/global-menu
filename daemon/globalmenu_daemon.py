@@ -469,6 +469,8 @@ class GlobalMenuDaemon(object):
                 self.out.line(dict(type='diagnostic', error='debug_flag', errno=exc.errno))
             self.trace('debug_started', socket=bool(os.getenv('NIRI_SOCKET')),
                        niri_cli=bool(shutil.which('niri')),
+                       hyprland=bool(os.getenv('HYPRLAND_INSTANCE_SIGNATURE')),
+                       sway=bool(os.getenv('SWAYSOCK')),
                        wtype=self.keyer.available(), accessible=self.config['accessibleMenus'])
             return
         if cmd == 'layout':
@@ -615,7 +617,7 @@ class GlobalMenuDaemon(object):
             match = None
         if gtk and gtk['bus_name'] in departed:
             gtk = None
-        self.trace('probe_complete', niri=bool(target), registered_or_exported=bool(match), gtk=bool(gtk))
+        self.trace('probe_complete', compositor_pid=bool(target), registered_or_exported=bool(match), gtk=bool(gtk))
         self.target = target
         if target and target[1] != self.app_id:
             self.target = None
@@ -705,7 +707,7 @@ class GlobalMenuDaemon(object):
             require(live is None, 'probe_pending')
         else:
             require(live is not None, 'ipc_unavailable')
-            require(live[0] == target[0], 'niri_window_changed')
+            require(live[0] == target[0], 'compositor_window_changed')
             require(live[1] == target[1], 'app_changed')
             require(live[2:] == target[2:], 'process_changed')
         require(token == self.generation and self.window is self.wayland.focused_window()
@@ -945,6 +947,9 @@ class GlobalMenuDaemon(object):
             elif entry.get('accel'):
                 sent = self.keyer.send(entry['accel'])
                 self.trace('keyboard_request', sent=sent)
+                if not sent:
+                    self.status = self.keyer.last_error or 'Keyboard input failed'
+                    self.emit_current()
                 require(sent, 'keyboard_failed')
         elif source == 'fallback':
             action = self.fallback.actions.get(key)
@@ -1084,7 +1089,10 @@ def strip_mnemonics(label):
 def accel_label(raw):
     """'<Ctrl><Shift>c' -> 'Ctrl+Shift+c': the accelerator as the panel
     and the HUD display it."""
-    out = re.sub(r'<([^<>]*)>', lambda m: m.group(1) + '+', str(raw or ''))
+    modifiers = {'primary':'Ctrl','control':'Ctrl','ctrl':'Ctrl',
+                 'shift':'Shift','alt':'Alt','super':'Super','meta':'Meta'}
+    out = re.sub(r'<([^<>]*)>', lambda m: modifiers.get(
+        m.group(1).lower(), m.group(1)) + '+', str(raw or ''))
     if out.endswith('+'):
         out = out[:-1]
     return out.replace('_', ' ')

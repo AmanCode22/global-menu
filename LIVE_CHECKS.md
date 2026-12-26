@@ -168,3 +168,7 @@ arbitrary labels, and never executes commands or changes accessibility
 settings. A missing root under XWayland or a Flatpak proxy does not prove
 the app lacks accessibility. A partial traversal cannot prove absence of a
 menubar. For Tauri, see [the minimal native-menu fixture](tests/tauri-menu-fixture/README.md).
+
+## Additional compositor acceptance checks
+
+Repeat the native, mapped and accessibility tests under Hyprland and Sway, with actual native Wayland clients and two same-process windows. Compare hyprctl -j activewindow/clients or swaymsg -r -t get_tree against the plugin diagnostic without publishing raw titles. Verify focus changes, refusal on PID reuse and virtual-keyboard rejection. For other Wayland compositors verify foreign-toplevel support first; native exports and mappings are the expected fallback, not PID-scoped AT-SPI discovery.

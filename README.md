@@ -335,3 +335,34 @@ are used for direct keyboard dispatch. No bulk Cache.GetItems dependency
 or automatic retry after uncertain dispatch.
 
 See the [implementation and evidence matrix](COMPATIBILITY.md).
+
+
+## Wayland compositor compatibility
+
+The window tracker uses the standard wlr foreign-toplevel management
+protocol where advertised. Native D-BusMenu/GTK exports and explicit
+shortcut mappings are independent of compositor-specific PID APIs.
+Accessibility discovery and PID-scoped activation require additional
+window identity proof. Providers now support niri (niri IPC), Hyprland
+(hyprctl), and Sway (swaymsg tree IPC), including floating windows.
+The process start time must be readable and unchanged. Multiple windows
+with the same PID remain ambiguous for window-specific commands.
+
+On other compatible Wayland compositors (for example labwc, Wayfire,
+river, or other wlroots-derived desktops), native exports and mappings
+can work through foreign-toplevel management, but AT-SPI discovery is
+not enabled without a verified PID provider. On compositors lacking that
+protocol, the plugin cannot reliably follow focus. KDE/GNOME support
+requires a suitable compositor-side integration and is not claimed here.
+Keyboard simulation requires compositor permission for the virtual
+keyboard protocol; no privileged uinput fallback is installed.
+
+When nested sessions expose multiple compositor socket variables, set
+GLOBAL_MENU_FOCUS_PROVIDER to niri, hyprland, or sway in the daemon
+environment to select the correct session. The corresponding socket
+variable must be present. Missing IPC tools fall back to the active
+foreign-toplevel handle; failed IPC reads do not switch to another
+compositor. XWayland is not used as native PID proof by the new adapters.
+
+These providers are covered by offline tests, not yet independently
+verified in live Hyprland or Sway sessions on this revision.

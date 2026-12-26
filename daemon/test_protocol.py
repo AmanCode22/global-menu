@@ -568,6 +568,8 @@ class Platform(unittest.TestCase):
     def test_niri_same_application(self):
         windows = [dict(id=i,app_id='same',pid=i) for i in (1,2)]
         with patch('compatibility.comm',return_value='native'), patch(
+                'compatibility.focus_provider',return_value='niri'), patch(
+                'compatibility._start_time',return_value='start'), patch(
                 'compatibility.subprocess.check_output') as read:
             read.return_value = json.dumps(windows)
             self.assertTrue(unique_process_window((1,'same',1,'start')))
@@ -576,7 +578,8 @@ class Platform(unittest.TestCase):
             self.assertFalse(unique_process_window((1,'same',1,'start')))
 
     def test_single_batch(self):
-        with patch('keyer.subprocess.run',return_value=Mock(returncode=0)) as run:
+        with patch('keyer.Keyer._find_wtype',return_value=None), patch(
+                'keyer.subprocess.run',return_value=Mock(returncode=0)) as run:
             self.assertTrue(Keyer().down(5,Mock()))
             self.assertEqual(run.call_args.args[0],['wtype']+['-k','Down']*5)
             run.assert_called_once()

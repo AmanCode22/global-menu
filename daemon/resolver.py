@@ -316,6 +316,7 @@ class Registrar(object):
                 continue
             candidates = [r for r in self.registrations.values()
                           if self._identity_for(r) & wanted]
+            candidates = self._distinct(candidates)
             if len(candidates) > 1:
                 return None
             if candidates:
@@ -330,6 +331,15 @@ class Registrar(object):
             best = next(iter(self.registrations.values()))
 
         return (best.sender, best.menu_path) if best else None
+
+    @staticmethod
+    def _distinct(candidates):
+        # Multiple registrations of the exact same export aren't ambiguous;
+        # different paths or owners are. Never rank by menu length.
+        unique = {}
+        for registration in candidates:
+            unique.setdefault((registration.sender, registration.menu_path), registration)
+        return list(unique.values())
 
     @staticmethod
     def _wanted(app_id):
@@ -355,8 +365,8 @@ class Registrar(object):
         protocol hide their menubar and export it at /MenuBar/<n>, but
         never call RegisterWindow, so the registrar never hears of them.
         Look for those objects on the bus connections of processes whose
-        identity matches the focused app, and pick the menubar with the
-        most top-level menus (the main window rather than a tool window).
+        identity matches the focused app. Refuse competing exports in the
+        strongest identity tier instead of guessing from menu length.
 
         A hit is cached per app id for DISCOVERED_TTL seconds and dropped
         as soon as its bus name vanishes (registrations_died), so refocusing
@@ -381,9 +391,9 @@ class Registrar(object):
                                   timeout=2)
         except dbus.exceptions.DBusException:
             return None
-        # rank: an exact identity match beats a last-segment one, then
-        # the menubar with more top-level menus wins
-        best, rank = None, (0, 0)
+        # Exact process/app identity outranks loose names, but competing
+        # exports in the same tier cannot be assigned to a window safely.
+        candidates, rank = set(), 0
         for name in names:
             if getattr(self, 'cancelled', lambda: False)() or time.monotonic() >= self.deadline:
                 return None
@@ -407,13 +417,14 @@ class Registrar(object):
                 if count is None:
                     continue
                 found = True
-                if focused_pid and best and best != (name, path):
-                    return None
-                if (tier, count) > rank:
-                    best, rank = (name, path), (tier, count)
+                if tier > rank:
+                    candidates, rank = set(), tier
+                if tier == rank:
+                    candidates.add((name, path))
             if not found and not self.module:
                 # a hung or menu-less process: do not ask it again soon
                 self._no_menubar[name] = now
+        best = next(iter(candidates)) if len(candidates) == 1 else None
         if best:
             self._discovered[cache_key] = (now, best)
             self._log('unregistered menubar %s %s for %s'

@@ -51,3 +51,10 @@ instead of an adapter. This mapping describes scope, not 25 additional passes.
 ## Orbit upstream check (2026-12-26)
 
 The upstream default branch's latest commits remain [fc2150e (#35)](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e) and [716011c (#36)](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2), dated December 15. Their applicable discovery/fallback ideas are already adapted above; no new upstream commits were found. GNOME-specific UI code is not copied into Noctalia.
+
+## Cross-compositor identity follow-up
+
+- niri, Hyprland and Sway: bounded IPC identity providers; live PID start-time and single-window proof. New providers have offline fixture tests only.
+- Other compositors exposing wlr foreign-toplevel management: native menus and explicit mappings remain available subject to existing identity and keyboard guards; PID-dependent AT-SPI refuses without a provider.
+- Compositors lacking focus/foreign-toplevel capability: no full compatibility claim. KDE/GNOME need additional compositor-side integration.
+- Imported native export deduplication is limited to identical owner/path; competing same-tier exports are refused. State-only D-BusMenu updates republish without GetLayout; removed or key/structure-changing properties rebuild first. Hung or inaccessible owners discard incomplete results to avoid tray misclassification.

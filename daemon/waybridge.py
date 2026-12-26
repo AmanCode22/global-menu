@@ -5,10 +5,9 @@ global-menu plugin.
 
 Implements a minimal Wayland client for the
 zwlr_foreign_toplevel_management_unstable_v1 protocol by hand over the
-session Wayland socket. The protocol is supported by every compositor
-Noctalia runs on (Hyprland, niri, sway, river, Wayfire, labwc, MangoWC,
-KWin, Umbriel, ...), so no compositor-specific IPC (hyprctl, niri msg,
-swaymsg, ...) is used anywhere.
+session Wayland socket. The protocol is supported by many Wayland compositors. This transport
+does not require compositor-specific IPC. Separate optional focus providers
+supply process identity for guarded accessibility discovery.
 
 Wire protocol notes:
   * every message: u32 object id, u32 (size u16 | opcode u16), args

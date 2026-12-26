@@ -215,6 +215,9 @@ local function buildAppMenu()
             items[#items + 1] = { label = "Clear accessible menu", action = { cmd = "clearMenu" } }
         end
         items[#items + 1] = { separator = true }
+    elseif data and (data.status or "") ~= "" then
+        items[#items + 1] = { label = data.status, enabled = false }
+        items[#items + 1] = { separator = true }
     end
     items[#items + 1] = { label = "Minimize",
                           action = { cmd = "window", action = "minimize" },

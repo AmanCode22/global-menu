@@ -21,6 +21,7 @@ def native(bus, app, pid, tracked, snapshot):
     if pid:
         hits = [r for r in probe.registrations.values()
                 if probe._sender_pid(r.sender) == pid]
+        hits = probe._distinct(hits)
         if len(hits) == 1:
             match = hits[0].sender, hits[0].menu_path
     else:
@@ -29,7 +30,10 @@ def native(bus, app, pid, tracked, snapshot):
         # dbus-python only accepts well-known names in get_name_owner.
         # Introspect the unique sender directly to prove it is still live.
         owner = match[0] if match[0].startswith(':') else str(bus.get_name_owner(match[0]))
-        paths = inspect_owner(bus, owner, time.monotonic()+2, match[1])
+        try:
+            paths = inspect_owner(bus, owner, time.monotonic()+2, match[1])
+        except (dbus.exceptions.DBusException, Refused, ValueError):
+            paths = []
         match = (owner, match[1]) if (match[1], DBUSMENU) in paths else None
     if not match and app:
         match = probe.discover_unregistered(app, pid)

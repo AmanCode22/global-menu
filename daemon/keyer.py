@@ -18,6 +18,7 @@ through; single letters are lowercased because wtype resolves keysym
 names case-sensitively for the letter range.
 """
 
+import os
 import shutil
 import subprocess
 import threading
@@ -49,9 +50,17 @@ class Keyer(object):
     def __init__(self, log=None):
         self._log = log or (lambda msg: None)
         self._lock = threading.Lock()
+        self.last_error = ''
+
+    def _find_wtype(self):
+        return shutil.which('wtype') or shutil.which('wtype',
+            path=os.pathsep.join(('/usr/bin', '/usr/local/bin', '/bin')))
 
     def available(self):
-        return shutil.which('wtype') is not None
+        return self._find_wtype() is not None
+
+    def _command(self):
+        return self._find_wtype() or 'wtype'
 
     def parse_accel(self, accel):
         """'<Ctrl><Shift>P' -> (['ctrl', 'shift'], 'p') or None."""
@@ -78,9 +87,11 @@ class Keyer(object):
         return mods, key
 
     def send(self, accel, delay_ms=0):
+        self.last_error = ''
         parsed = self.parse_accel(accel)
         if parsed is None:
-            self._log('unparseable accelerator: %r' % accel)
+            self.last_error = 'Keyboard shortcut unavailable'
+            self._log('unparseable accelerator')
             return False
         mods, key = parsed
         if delay_ms:
@@ -143,14 +154,14 @@ class Keyer(object):
         try:
             with self._lock:
                 guard()
-                result = subprocess.run(['wtype'] + ['-k', 'Down'] * count,
+                result = subprocess.run([self._command()] + ['-k', 'Down'] * count,
                                         capture_output=True, timeout=1)
                 return result.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
     def _type(self, mods, key):
-        argv = ['wtype']
+        argv = [self._command()]
         for mod in mods:
             argv += ['-M', mod]
         argv += ['-P', key, '-p', key]
@@ -160,11 +171,15 @@ class Keyer(object):
             with self._lock:
                 result = subprocess.run(
                         argv, capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError) as exc:
-            self._log('wtype failed: %s' % exc)
+        except FileNotFoundError:
+            self.last_error = 'Keyboard input unavailable: install wtype'
+            self._log(self.last_error)
+            return False
+        except (OSError, subprocess.SubprocessError):
+            self.last_error = 'Keyboard input failed'
+            self._log(self.last_error)
             return False
         if result.returncode != 0:
-            self._log('wtype exit %d: %s' % (
-                    result.returncode,
-                    result.stderr.decode('utf-8', 'replace').strip()))
+            self.last_error = 'Keyboard input rejected or unavailable'
+            self._log(self.last_error)
         return result.returncode == 0

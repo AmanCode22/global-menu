@@ -31,6 +31,7 @@ class Activation(unittest.TestCase):
         stub(gmd.GLib,'timeout_add',new=self.timer)
         self.focus = stub(gmd,'focus',return_value=None)
         self.run = stub(gmd.subprocess,'run',return_value=SimpleNamespace(returncode=0))
+        stub(gmd.Keyer,'_find_wtype',return_value=None)
         d.debug = True
 
     def test_owner_exit_during_snapshot(self):
@@ -157,7 +158,7 @@ class Activation(unittest.TestCase):
 
     def test_missing_cli_uses_active_wlr_only(self):
         import compatibility
-        with patch.dict(compatibility.os.environ,NIRI_SOCKET='/not-a-real-socket'), patch.object(
+        with patch.object(compatibility,'focus_provider',return_value='niri'), patch.object(
                 compatibility.subprocess,'check_output',side_effect=FileNotFoundError):
             self.assertIsNone(compatibility.focus())
             self.focus.side_effect = compatibility.focus

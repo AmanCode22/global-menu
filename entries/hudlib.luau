@@ -74,10 +74,17 @@ local function score(item, words, query)
         if hay:find(word, 1, true) == nil then return nil end
     end
     if query == "" then return 0 end
-    if label:sub(1, #query) == query then return 3 end
-    if label:find(query, 1, true) then return 2 end
-    if label:find(words[1], 1, true) then return 1 end
-    return 0
+    if label:sub(1, #query) == query then return 1000 end
+    if label:find(query, 1, true) then return 900 end
+    local found, prefixes = 0, 0
+    for _, word in ipairs(words) do
+        if label:find(word, 1, true) then
+            found = found + 1
+            if label:sub(1, #word) == word then prefixes = prefixes + 1 end
+        end
+    end
+    if found == #words then return 800 + math.min(prefixes, 99) end
+    return math.min(found, 99) * 2 + math.min(prefixes, 1)
 end
 
 -- one launcher row for a leaf; the activation key itself is the row id,
@@ -135,6 +142,9 @@ function M.search(query, menu, nodes, basePath, text)
     -- stable: best score first, then menu order
     table.sort(matches, function(a, b)
         if a.score ~= b.score then return a.score > b.score end
+        if text ~= "" and #a.item.label ~= #b.item.label then
+            return #a.item.label < #b.item.label
+        end
         return a.order < b.order
     end)
 

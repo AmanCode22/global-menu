@@ -26,8 +26,14 @@ def inspect_owner(bus, name, deadline, registered=None):
             xml = obj.Introspect(dbus_interface='org.freedesktop.DBus.Introspectable',
                                  timeout=.5)
         except dbus.exceptions.DBusException as exc:
-            if exc.get_dbus_name().endswith(('UnknownObject', 'UnknownMethod')):
+            error_name = exc.get_dbus_name() or ''
+            if error_name.endswith(('UnknownObject', 'UnknownMethod', 'InvalidArgs')):
                 continue
+            if error_name.endswith(('NoReply', 'Timeout', 'NoRoute', 'AccessDenied',
+                                    'ServiceUnknown', 'NameHasNoOwner')):
+                # The owner's tray references may not have been examined yet.
+                # Discard partial results from this owner, continue with others.
+                return []
             raise
         require(len(xml) < 262144)
         root = ElementTree.fromstring(xml)
