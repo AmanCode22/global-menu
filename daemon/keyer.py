@@ -160,7 +160,7 @@ class Keyer(object):
             with self._lock:
                 guard()
                 result = subprocess.run([self._command()] + ['-k', 'Down'] * count,
-                                        capture_output=True, timeout=1)
+                                        capture_output=True, timeout=4)
                 return result.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False

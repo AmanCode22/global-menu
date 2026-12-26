@@ -447,6 +447,201 @@ class Wire(unittest.TestCase):
             self.s.learn()
         self.assertEqual(self.b.events,['edit'])
 
+    def test_doc_web_menubar_and_unnamed_popup(self):
+        b = self.b
+        b.objects['root']['children'] = ['frame']
+        b.add('frame', 23, 'WorkBuddy AI', ['doc'])
+        b.add('doc', 95, 'WorkBuddy', ['wrap', 'privbtn'])
+        b.add('privbtn', 43, 'Private document button')
+        b.add('wrap', 39, '', ['bar'])
+        b.add('bar', 34, '', ['edit', 'help'])
+        b.add('edit', 35, 'Edit(E)', state=ACTIVE|{9, 42})
+        b.add('help', 35, 'Help(H)', state=ACTIVE|{9, 42})
+        b.add('epop', 33, '', ['undo'])  # unnamed sibling popup, zero relations
+        b.add('undo', 35, 'Undo(U) Ctrl+Z')
+        b.add('hpop', 33, '', ['res'])
+        b.add('res', 35, 'Resource Usage')
+        def open_edit():
+            b.objects['edit']['state'].add(10)
+            b.objects['doc']['children'].append('epop')
+        def open_help():
+            b.objects['help']['state'].add(10)
+            b.objects['doc']['children'].append('hpop')
+        b.objects['edit']['on_open'] = open_edit
+        b.objects['help']['on_open'] = open_help
+        def dismiss(key):
+            self.assertEqual(key, 'Escape')
+            for h in ('edit', 'help'):
+                b.objects[h]['state'].discard(10)
+            b.objects['doc']['children'] = ['wrap', 'privbtn']
+            return True
+        self.s.keyer.send.side_effect = dismiss
+        menus = self.s.learn()
+        self.assertEqual([m['label'] for m in menus], ['Edit(E)', 'Help(H)'])
+        self.assertTrue(menus[0]['unnamed_popup'])
+        self.assertEqual(menus[0]['children'][0]['label'], 'Undo(U)')
+        self.assertEqual(menus[0]['children'][0]['accel'], '<Ctrl>Z')
+        self.assertEqual(menus[1]['children'][0]['label'], 'Resource Usage')
+        self.assertNotIn('Private', str(menus))
+
+    def test_structural_ribbon_groups_and_disabled_controls(self):
+        b = self.b
+        b.objects['root']['children'] = ['frame']
+        b.add('frame', 23, 'App', ['shell'])
+        b.add('shell', 39, 'Window', ['tabs', 'page'])
+        b.add('tabs', 38, 'Ribbon', ['t_home', 't_mail', 't_fr'])
+        b.add('t_home', 37, 'Home', state=ACTIVE|{23})
+        b.add('t_mail', 37, 'Mailings')
+        b.add('t_fr', 37, 'Mise en page')
+        b.add('page', 39, '', ['g1', 'g2'])
+        b.add('g1', 39, 'Clipboard', ['paste', 'cut'])
+        b.add('paste', 43, 'Paste')
+        b.add('cut', 43, 'Cut', state={25, 30})
+        b.add('g2', 39, 'Typography', ['font_cb', 'inc'])
+        b.add('font_cb', 11, 'Font Family')
+        b.add('inc', 43, 'Increase Size')
+        menus = self.s.learn()
+        tabs = next(m for m in menus if m['surface'] == 'tabs')
+        self.assertEqual([c['label'] for c in tabs['children']], ['Home', 'Mailings', 'Mise en page'])
+        self.assertEqual(a.active_ribbon_tab(menus), 'Home')
+        g1 = next(m for m in menus if m.get('surface_name') == 'Clipboard')
+        g2 = next(m for m in menus if m.get('surface_name') == 'Typography')
+        self.assertEqual(g1['surface'], 'ribbon_group')
+        self.assertEqual([c['label'] for c in g1['children']], ['Paste', 'Cut'])
+        self.assertTrue(g1['children'][1]['control_disabled'])
+        self.assertEqual([c['label'] for c in g2['children']], ['Font Family', 'Increase Size'])
+        actions = {}
+        rendered = a.render(menus, actions)
+        r_g1 = next(m for m in rendered if m['label'] == 'Clipboard')
+        self.assertTrue(r_g1['children'][0]['enabled'])
+        self.assertFalse(r_g1['children'][1]['enabled'])
+        self.assertNotIn(r_g1['children'][1]['key'], actions)
+        # Non-standard tab key must be hashed for privacy
+        b.objects['t_home']['state'].discard(23)
+        b.objects['t_fr']['state'].add(23)
+        menus2 = self.s.learn()
+        key2 = a.active_ribbon_tab(menus2)
+        self.assertTrue(key2.startswith('tab-'))
+        self.assertNotIn('Mise', key2)
+        # Persistent cache must NOT leak unknown ribbon_group names verbatim
+        saved = a.persistent(menus)
+        saved_json = json.dumps(saved)
+        self.assertNotIn('Typography', saved_json)
+        self.assertNotIn('Font Family', saved_json)
+        # Rehydrate & refresh from persistent record (no _explicit_ribbon kept!)
+        self.s.refresh(saved)
+        tabs_saved = next(m for m in saved if m['surface'] == 'tabs')
+        self.assertIn(a.ENABLED, tabs_saved['children'][2]['_state'])
+        self.assertEqual(tabs_saved['children'][2]['label'], 'Mise en page')
+        # Activating a localized/nonstandard tab after cache load must succeed
+        self.s.activate([tabs_saved, tabs_saved['children'][1]])
+        self.assertEqual(b.events[-1], 't_mail')
+        # Re-select t_home so t_fr is unselected, then activate localized t_fr
+        b.objects['t_fr']['state'].discard(23)
+        b.objects['t_home']['state'].add(23)
+        self.s.refresh(saved)
+        self.s.activate([tabs_saved, tabs_saved['children'][2]])
+        self.assertEqual(b.events[-1], 't_fr')
+        # Rehydrated unknown ribbon_group matches live name & rejects mismatch
+        g2_saved = next(m for m in saved if m['surface'] == 'ribbon_group' and 'digest' in m)
+        self.assertEqual(g2_saved['label'], 'Typography')
+        # Rendering, activation, and a second cache write must all accept
+        # the verified rehydrated representation without leaking its name.
+        actions = {}
+        refreshed = a.render(saved, actions)
+        typography = next(m for m in refreshed if m['label'] == 'Typography')
+        self.s.activate(actions[typography['children'][0]['key']])
+        self.assertEqual(b.events[-1], 'font_cb')
+        self.assertNotIn('Typography', json.dumps(a.persistent(saved)))
+        self.assertNotIn('Font Family', json.dumps(a.persistent(saved)))
+        self.assertEqual(g2_saved['digest'], next(m for m in a.persistent(saved)
+                         if m.get('surface') == 'ribbon_group' and 'digest' in m)['digest'])
+        tampered = dict(g2_saved, surface_name='Other', label='Other')
+        self.assertRaises(Refused, a.valid, tampered)
+        # A formerly disabled control becomes actionable only after refresh.
+        b.objects['cut']['state'].add(a.ENABLED)
+        self.s.refresh(saved)
+        actions = {}
+        refreshed = a.render(saved, actions)
+        clipboard = next(m for m in refreshed if m['label'] == 'Clipboard')
+        cut = next(c for c in clipboard['children'] if c['label'] == 'Cut')
+        self.assertTrue(cut['enabled'])
+        self.s.activate(actions[cut['key']])
+        self.assertEqual(b.events[-1], 'cut')
+        b.objects['cut']['state'].discard(a.ENABLED)
+        self.assertRaises(Refused, self.s.activate, actions[cut['key']])
+        b.objects['g2']['name'] = 'Different'
+        self.assertRaises(Refused, self.s.surface_ref, g2_saved)
+
+    def test_generic_tabs_with_groups_are_not_an_explicit_ribbon(self):
+        b = self.b
+        b.objects['root']['children'] = ['frame']
+        b.add('frame', 23, 'App', ['shell'])
+        b.add('shell', 39, '', ['tabs', 'page'])
+        b.add('tabs', 38, '', ['one', 'two'])
+        b.add('one', 37, 'Private Alpha', state=ACTIVE|{23})
+        b.add('two', 37, 'Private Beta')
+        b.add('page', 39, '', ['g1', 'g2'])
+        b.add('g1', 39, 'Private Alpha', ['a'])
+        b.add('g2', 39, 'Private Beta', ['b'])
+        b.add('a', 43, 'Private Action A')
+        b.add('b', 43, 'Private Action B')
+        self.assertEqual(self.s._ribbon_tabs_explicit(b.ref('tabs'), [0,0,0]), (False, False))
+        self.assertFalse(self.s._in_ribbon_page([0,0,1,0]))
+        # Positive control: explicit ribbon evidence allows localized tabs.
+        b.objects['tabs']['name'] = 'Ribbon'
+        self.assertEqual(self.s._ribbon_tabs_explicit(b.ref('tabs'), [0,0,0]), (True, True))
+        self.assertTrue(self.s._in_ribbon_page([0,0,1,0]))
+
+    def test_unnamed_popup_revalidation_and_vanished_errors(self):
+        b = self.b
+        b.objects['root']['children'] = ['frame']
+        b.add('frame', 23, 'WorkBuddy AI', ['doc'])
+        b.add('doc', 95, 'WorkBuddy', ['wrap'])
+        b.add('wrap', 39, '', ['bar'])
+        b.add('bar', 34, '', ['help'])
+        b.add('help', 35, 'Help(H)', state=ACTIVE|{9, 42})
+        b.add('hpop', 33, '', ['res'])
+        b.add('res', 35, 'Resource Usage')
+        b.add('extra', 33, '', ['other'])
+        b.add('other', 35, 'Other')
+        def open_help():
+            b.objects['help']['state'].add(10)
+            b.objects['doc']['children'].append('hpop')
+        b.objects['help']['on_open'] = open_help
+        b.objects['res']['on_open'] = lambda: None
+        self.s.keyer.send.side_effect = lambda k: (
+            b.objects['help']['state'].discard(10),
+            b.objects['doc'].update(children=['wrap']),
+            True)[-1]
+        menus = self.s.learn()
+        saved = a.persistent(menus)
+        self.s.refresh(saved)
+        chain = [saved[0], saved[0]['children'][0]]
+        # Refuse if an unowned popup already existed before open
+        b.objects['doc']['children'].append('extra')
+        self.assertRaises(Refused, self.s.activate, chain)
+        b.objects['doc']['children'] = ['wrap']
+        # Refuse if a second unnamed popup appears during open
+        def open_both():
+            open_help()
+            b.objects['doc']['children'].append('extra')
+        b.objects['help']['on_open'] = open_both
+        self.assertRaises(Refused, self.s.activate, chain)
+        # Vanished node error is skipped, while timeout/disconnected is raised
+        class FakeDBus(a.dbus.exceptions.DBusException):
+            def __init__(self, name):
+                self._name = name
+            def get_dbus_name(self):
+                return self._name
+        self.assertTrue(a._is_vanished(FakeDBus('org.freedesktop.DBus.Error.UnknownObject')))
+        self.assertFalse(a._is_vanished(FakeDBus('org.freedesktop.DBus.Error.NoReply')))
+        self.assertFalse(a._is_vanished(FakeDBus('org.freedesktop.DBus.Error.Disconnected')))
+        orig_role = self.s.role
+        self.s.role = Mock(side_effect=FakeDBus('org.freedesktop.DBus.Error.NoReply'))
+        self.assertRaises(a.dbus.exceptions.DBusException, lambda: list(self.s.walk()))
+        self.s.role = orig_role
+
     def test_cleanup_timeout_blocks_next_heading(self):
         self.workbuddy()
         self.s.keyer.send.side_effect = lambda key: True

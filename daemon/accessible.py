@@ -25,7 +25,8 @@ COMMANDS = set(('File|Edit|View|History|Window|Help|About|Tools|Format|Search|'
     'Zoom|Full Screen|Line Numbers|Minimize|Maximize|Back|Forward|Bring All to Front|'
     'About ExcaliApp|Insert|Options|Go|Bookmarks|Terminal|Run|Selection|Code').split('|'))
 ROLES = (8, 33, 35, 45)
-CONTROL_ROLES = (7, 37, 43, 44, 62)
+CONTROL_ROLES = (7, 11, 37, 43, 44, 62)
+ACTION_CONTROL_ROLES = (7, 11, 43, 44, 62)
 SURFACE_ROLES = (23, 38, 39, 46, 54, 63, 69, 99)
 # Semantic headings are fallback evidence for weakly typed panels, not app IDs
 # or per-application command mappings. Real toolbars can expose unknown labels.
@@ -99,16 +100,59 @@ def fingerprint(label, salt):
     return hashlib.blake2b(label.encode(), salt=bytes.fromhex(salt), digest_size=16).hexdigest()
 
 
+def _ribbon_tab_key(label):
+    if label in COMMAND_GROUPS or label in COMMANDS:
+        return label
+    return 'tab-' + hashlib.sha256(('tab:' + label).encode()).hexdigest()[:16]
+
+
+def _is_vanished(exc):
+    getter = getattr(exc, 'get_dbus_name', None)
+    return callable(getter) and getter() in (
+        'org.freedesktop.DBus.Error.UnknownObject',
+        'org.freedesktop.DBus.Error.UnknownInterface',
+        'org.freedesktop.DBus.Error.UnknownMethod',
+        'org.a11y.atspi.Error.ObjectDestroyed',
+    )
+
+
+def _group_suffix(label, name):
+    """Separate only the generated duplicate-group suffix, not digits in a name."""
+    if label == name:
+        return ''
+    require(isinstance(label, str) and isinstance(name, str)
+            and re.fullmatch(re.escape(name) + r' [0-9]+', label))
+    return label[len(name):]
+
+
+def _group_digest_valid(node):
+    return all(isinstance(node.get(key), str) and re.fullmatch('[0-9a-f]{32}', node[key])
+               for key in ('salt', 'digest'))
+
+
 def persistent(nodes):
-    """Persist only standard names. Unknown commands must be rehydrated."""
+    """Persist only standard names. Unknown commands and groups must be rehydrated."""
     result = []
     for node in nodes:
         if node.get('separator'):
             result.append({'separator': True})
             continue
         saved = {k:node[k] for k in ('role','route','down','popup','hidden','lazy','accel',
-                                      'label','salt','digest','bar','surface','control_action','surface_name') if k in node}
-        if not saved.get('surface') and not command(saved.get('label','')):
+                                      'label','salt','digest','bar','surface','control_action',
+                                      'control_disabled','surface_name','unnamed_popup') if k in node}
+        if saved.get('surface') == 'ribbon_group':
+            valid(node)
+            name = saved.get('surface_name')
+            if 'digest' in saved or name not in COMMAND_GROUPS | COMMANDS:
+                # Keep an existing digest, including after live rehydration.
+                # Never serialize a recovered private group name.
+                suffix = _group_suffix(saved['label'], name if name is not None else 'Group')
+                saved.pop('surface_name', None)
+                if 'digest' not in saved:
+                    saved['salt'] = secrets.token_hex(16)
+                    saved['digest'] = fingerprint(name, saved['salt'])
+                saved['label'] = 'Group' + suffix
+        elif not saved.get('surface') and not command(saved.get('label','')):
             label = saved.pop('label', None)
             if label:
                 saved['salt'] = secrets.token_hex(16)
@@ -118,20 +162,53 @@ def persistent(nodes):
     return result
 
 
+def active_ribbon_tab(menus):
+    """Return a privacy-safe key for the currently selected ribbon tab."""
+    for node in menus or []:
+        if node.get('surface') != 'tabs':
+            continue
+        selected = [c for c in node.get('children', [])
+                    if c.get('role') == 37 and SELECTED in c.get('_state', set())]
+        if len(selected) == 1:
+            label = selected[0].get('label', '')
+            if label and safe_label(label):
+                return _ribbon_tab_key(label)
+    return None
+
+
 def valid(node):
     if node.get('surface'):
-        require(node['surface'] in ('toolbar', 'zoom', 'strip', 'group', 'toolbar_group', 'tabs')
+        require(node['surface'] in ('toolbar', 'zoom', 'strip', 'group', 'toolbar_group',
+                                    'ribbon_group', 'tabs')
                 and node['role'] in SURFACE_ROLES
-                and 'control_action' not in node and 'digest' not in node)
+                and 'control_action' not in node and 'control_disabled' not in node)
         base = node['label'].rsplit(' ', 1)
         base = base[0] if len(base) == 2 and base[1].isdigit() else node['label']
         if node['surface'] == 'group':
-            require(node.get('surface_name') in COMMAND_GROUPS
+            require('digest' not in node and node.get('surface_name') in COMMAND_GROUPS
                     and base == node['surface_name'] and node['role'] in (39,46,99))
+        elif node['surface'] == 'ribbon_group':
+            require(node['role'] in (39,46,99))
+            name = node.get('surface_name')
+            if 'digest' in node:
+                require(_group_digest_valid(node))
+                if name is None:
+                    _group_suffix(node['label'], 'Group')
+                else:
+                    require(isinstance(name, str) and safe_label(name)
+                            and fingerprint(name, node['salt']) == node['digest'])
+                    _group_suffix(node['label'], name)
+            else:
+                require(isinstance(name, str) and safe_label(name))
+                _group_suffix(node['label'], name)
         else:
+            require('digest' not in node)
             require(base == {'toolbar':'Tools', 'toolbar_group':'Tools',
                              'zoom':'View', 'tabs':'Tabs', 'strip':'Tools'}[node['surface']])
             require('surface_name' not in node)
+    elif node.get('control_disabled'):
+        require(node['role'] in CONTROL_ROLES and 'control_action' not in node
+                and not node['children'])
     elif 'control_action' in node:
         require(node['role'] in CONTROL_ROLES and node['control_action'] in NAMED_ACTIONS
                 and not node['children'])
@@ -158,7 +235,7 @@ def render(nodes, actions, parents=()):
         chain = parents + (node,)
         if node.get('surface'):
             require(not parents and node['children'])
-        if 'control_action' in node:
+        if node.get('control_disabled') or 'control_action' in node:
             require(len(parents) == 1 and parents[0].get('surface'))
         elif parents and parents[0].get('surface'):
             raise Refused('Refresh required')
@@ -172,18 +249,19 @@ def render(nodes, actions, parents=()):
         children = render(node['children'], actions, chain)
         if not children:
             require(key not in actions)
-            if not node.get('lazy'):
+            if not node.get('lazy') and not node.get('control_disabled'):
                 actions[key] = chain
         state = node.get('_state', set())
         # A closed lazy popup has unknown state. Offer a guarded request
         # only for known labels, never for a disabled or unresolved route.
-        deferred = bool('_state' not in node and chain[0].get('bar')
+        deferred = bool(not node.get('control_disabled') and '_state' not in node and chain[0].get('bar')
                         and any(p.get('lazy') or p.get('hidden') for p in chain)
                         and all(p.get('label') and ('_state' not in p or
                                 {ENABLED, VISIBLE} <= p['_state']) for p in chain)
                         and (children or key in actions))
         tree.append(dict(deferred=deferred, label=node.get('label') or 'Load menu state…', key=key,
-                         enabled=bool((children or key in actions) and node.get('label')
+                         enabled=bool(not node.get('control_disabled')
+                                      and (children or key in actions) and node.get('label')
                                       and ENABLED in state and VISIBLE in state),
                          accel=binding(node.get('accel','')), children=children,
                          toggleType={7:'checkmark',8:'checkmark',37:'radio',44:'radio',45:'radio',62:'checkmark'}.get(node['role'],''),
@@ -256,22 +334,85 @@ class Session:
         return getattr(dbus.Interface(obj, iface), method)(*args, timeout=.5)
 
     def kids(self, ref):
+        memo = getattr(self, '_memo', None)
+        if memo is not None and ('kids', ref) in memo:
+            return memo[('kids', ref)]
         children = self.call(ref, 'GetChildren')
         require(len(children) <= 800, 'Menu too large')
-        return [(str(a or ref[0]), str(b)) for a,b in children]
+        result = [(str(a or ref[0]), str(b)) for a,b in children]
+        if memo is not None:
+            memo[('kids', ref)] = result
+        return result
 
     def role(self, ref):
-        return int(self.call(ref, 'GetRole'))
+        memo = getattr(self, '_memo', None)
+        if memo is not None and ('role', ref) in memo:
+            return memo[('role', ref)]
+        value = int(self.call(ref, 'GetRole'))
+        if memo is not None:
+            memo[('role', ref)] = value
+        return value
 
     def name(self, ref):
         return split_label(self.raw_name(ref))[0]
 
     def raw_name(self, ref):
-        return str(self.call(ref, 'Get', ACC, 'Name', iface=PROPS))
+        memo = getattr(self, '_memo', None)
+        if memo is not None and ('name', ref) in memo:
+            return memo[('name', ref)]
+        value = str(self.call(ref, 'Get', ACC, 'Name', iface=PROPS))
+        if memo is not None:
+            memo[('name', ref)] = value
+        return value
 
     def state(self, ref):
+        memo = getattr(self, '_memo', None)
+        if memo is not None and ('state', ref) in memo:
+            return memo[('state', ref)]
         words = self.call(ref, 'GetState')
-        return {i for i in range(len(words)*32) if int(words[i//32]) & (1 << (i%32))}
+        value = {i for i in range(len(words)*32) if int(words[i//32]) & (1 << (i%32))}
+        if memo is not None:
+            memo[('state', ref)] = value
+        return value
+
+    def _doc_menubar_probe(self, doc_ref, doc_path):
+        """Shallow chrome-only probe inside DOCUMENT_WEB for real role=34 menubars.
+
+        Never yields document bodies, buttons, panels, links or surface nodes.
+        """
+        pending = deque([(doc_ref, doc_path, 0)])
+        seen = 0
+        while pending:
+            ref, path, depth = pending.popleft()
+            if depth >= 3 or seen >= 24:
+                continue
+            try:
+                children = self.kids(ref)
+            except Refused as exc:
+                if str(exc) == 'Menu too large':
+                    continue
+                raise
+            except dbus.exceptions.DBusException as exc:
+                if _is_vanished(exc):
+                    continue
+                raise
+            for i, child in enumerate(children[:8]):
+                if child[0] != self.root[0]:
+                    continue
+                seen += 1
+                if seen > 24:
+                    return
+                try:
+                    crole = self.role(child)
+                except dbus.exceptions.DBusException as exc:
+                    if _is_vanished(exc):
+                        continue
+                    raise
+                cpath = path + [i]
+                if crole == 34:
+                    yield child, cpath, 34
+                elif crole in (23, 39, 46, 85, 99):
+                    pending.append((child, cpath, depth + 1))
 
     def walk(self):
         pending = deque([(self.root, [])])
@@ -282,12 +423,27 @@ class Session:
                 continue
             seen.add(ref)
             require(len(seen) <= 800 and len(path) <= 32, 'Menu too large')
-            role = self.role(ref)
+            try:
+                role = self.role(ref)
+            except dbus.exceptions.DBusException as exc:
+                if _is_vanished(exc):
+                    # AccessKit/Electron can destroy transient nodes mid-switch.
+                    continue
+                raise
             yield ref, path, role
             # Menu rows are read separately with dynamic-label filtering.
-            # Never enumerate document bodies or infer chrome inside them.
-            if role not in (8, 34, 35, 45, 50, 60, 82, 92, 93, 94, 95, 96):
-                pending.extend((c, path+[i]) for i,c in enumerate(self.kids(ref)))
+            # Never enumerate document bodies or infer chrome inside them;
+            # only peek shallowly into DOCUMENT_WEB for an explicit role=34 menubar.
+            if role == 95:
+                yield from self._doc_menubar_probe(ref, path)
+            elif role not in (8, 34, 35, 45, 50, 60, 82, 92, 93, 94, 96):
+                try:
+                    children = self.kids(ref)
+                except dbus.exceptions.DBusException as exc:
+                    if _is_vanished(exc):
+                        continue
+                    raise
+                pending.extend((c, path+[i]) for i,c in enumerate(children))
                 require(len(pending) <= 800, 'Menu too large')
 
     def key(self, value):
@@ -438,6 +594,30 @@ class Session:
             return False
         return bool(label) and self.name(popup) == label
 
+    def _no_conflicting_relations(self, popup):
+        try:
+            relations = self.call(popup, 'GetRelationSet')
+        except dbus.exceptions.DBusException:
+            return False
+        return not any(kind in (4, 15) and refs for kind, refs in relations)
+
+    def _wait_popup(self, node, route, before_popups):
+        """Revalidate a popup route, enforcing strict uniqueness on unnamed popups."""
+        if node.get('unnamed_popup'):
+            if before_popups or tuple(route) in before_popups:
+                raise Refused('Ambiguous window')
+            heading = self.resolve(node)
+            if 10 not in self.state(heading):
+                return None
+            unnamed = [(r, p) for r, p in self.sibling_popups(node['route'])
+                       if tuple(p) not in before_popups and self.role(r) == 33
+                       and not self.name(r) and self._no_conflicting_relations(r)]
+            require(len(unnamed) <= 1, 'Ambiguous window')
+            if unnamed and unnamed[0][1] == route:
+                return unnamed[0][0]
+            return None
+        return self.popup(node, route)
+
     def popup(self, node, route):
         ref = self.at(route)
         if self.role(ref) == 33 and len(route) == 5 and self.role(self.at(route[:2])) == 34:
@@ -451,7 +631,11 @@ class Session:
             return ref
         if self.role(ref) not in (33,41) or SHOWING not in self.state(ref):
             return None
-        require(self.associated(ref, self.resolve(node), node['label'],
+        heading = self.resolve(node)
+        if node.get('unnamed_popup') and self.role(ref) == 33 and not self.name(ref):
+            require(10 in self.state(heading) and self._no_conflicting_relations(ref))
+            return ref
+        require(self.associated(ref, heading, node['label'],
                                 route[0] == node['route'][0]))
         return ref
 
@@ -530,7 +714,7 @@ class Session:
             except IndexError:
                 return True
 
-        poll(closed, timeout=1.25 if 'popup' in node else .35)
+        poll(closed, timeout=2.5 if 'popup' in node else .35)
         self.opened = depth > 0
         if node.get('hidden') and 'popup' in node:
             try:
@@ -555,29 +739,46 @@ class Session:
 
     def expand(self, node, depth=0):
         require(depth < 8, 'Menu too large')
+        before_popups = {tuple(path) for _, path in self.sibling_popups(node['route'])}
         self.open(node)
 
         def locate():
             ref = self.resolve(node)
             if self.kids(ref):
-                return ref, node['route']
-            candidates = [(r,path) for r,path in self.sibling_popups(node['route'])
+                return ref, node['route'], False
+            siblings = list(self.sibling_popups(node['route']))
+            candidates = [(r,path) for r,path in siblings
                           if self.associated(r, ref, node['label'],
                                              path[0] == node['route'][0])]
             require(len(candidates) <= 1, 'Ambiguous window')
-            if not candidates:
-                return None
-            item, path = candidates[0]
-            if self.role(item) == 34:
-                require(len(path) == 2)
-                if 10 not in self.state(ref) or 1 not in self.state(self.at(path[:1])):
-                    return None
-                return self.bar_rows(item, path, popup=True)
-            return item, path
+            if candidates:
+                item, path = candidates[0]
+                if self.role(item) == 34:
+                    require(len(path) == 2)
+                    if 10 not in self.state(ref) or 1 not in self.state(self.at(path[:1])):
+                        return None
+                    found = self.bar_rows(item, path, popup=True)
+                    return (found[0], found[1], False) if found else None
+                return item, path, False
+            # Some web/Electron menubars (e.g. WorkBuddy) spawn a single unnamed
+            # role=33 sibling popup without AT-SPI relations. Accept only when
+            # the heading is expanded, no popups existed before open, and exactly
+            # one unnamed conflict-free popup newly appeared.
+            if not before_popups and 10 in self.state(ref):
+                unnamed = [(r, path) for r, path in siblings
+                           if tuple(path) not in before_popups and self.role(r) == 33
+                           and not self.name(r) and self._no_conflicting_relations(r)]
+                require(len(unnamed) <= 1, 'Ambiguous window')
+                if unnamed:
+                    item, path = unnamed[0]
+                    return item, path, True
+            return None
 
-        parent, route = poll(locate)
+        parent, route, is_unnamed = poll(locate)
         if route != node['route']:
             node['popup'] = route
+            if is_unnamed:
+                node['unnamed_popup'] = True
         node['lazy'] = True
         node['children'] = self.rows(parent, route, depth+1,
                                      command(node['label']) in ('History','Window','Bookmarks'))
@@ -592,6 +793,84 @@ class Session:
                 self.expand(child, depth)
             elif child.get('children'):
                 self.expand_nested(child, depth+1)
+
+    def _is_ribbon_group_panel(self, panel_ref):
+        """True if a panel contains >=2 named child groups holding controls."""
+        groups = 0
+        for child in self.kids(panel_ref):
+            if child[0] != self.root[0] or self.role(child) not in (39, 46, 99):
+                continue
+            cname = self.name(child)
+            if not cname or not safe_label(cname):
+                continue
+            has_ctrl = any(
+                gc[0] == self.root[0] and self.role(gc) in ACTION_CONTROL_ROLES
+                for gc in self.kids(child)
+            )
+            if has_ctrl:
+                groups += 1
+                if groups >= 2:
+                    return True
+        return False
+
+    def _ribbon_tabs_explicit(self, tabs_ref, tabs_route):
+        """True when a role=38 tab list is structurally a ribbon/command strip."""
+        children = self.kids(tabs_ref)
+        tabs = [self.name(c) for c in children if c[0] == self.root[0]
+                and self.role(c) == 37]
+        if len(tabs) < 2 or len(set(tabs)) != len(tabs):
+            return False, False
+        if TAB_SURFACE_NAME.fullmatch(self.name(tabs_ref)):
+            return True, True
+        parent = self.at(tabs_route[:-1])
+        siblings = [c for c in self.kids(parent) if c[0] == self.root[0] and c != tabs_ref]
+        # Generic tab lists plus grouped controls can also be document/browser
+        # tabs. Without explicit ribbon semantics, expose only conventional
+        # command tabs; do not infer arbitrary private labels from shape alone.
+        grouped = any(self.role(c) in (39, 46, 99) and self._is_ribbon_group_panel(c)
+                      for c in siblings)
+        toolbar = any(self.role(c) == 63 for c in siblings)
+        return ((toolbar or grouped) and all(n in COMMAND_GROUPS for n in tabs)), False
+
+    def _in_ribbon_page(self, route):
+        """True if route points to a named group inside a verified ribbon's page panel."""
+        if len(route) < 3:
+            return False
+        page = self.at(route[:-1])
+        if self.role(page) not in (39, 46, 99):
+            return False
+        ribbon_parent = self.at(route[:-2])
+        for child in self.kids(ribbon_parent):
+            if child[0] != self.root[0] or self.role(child) != 38:
+                continue
+            # Unknown group/control labels require positive ribbon semantics,
+            # not just a nearby generic tab list. Conventional group discovery
+            # remains available for weakly typed panels.
+            if not TAB_SURFACE_NAME.fullmatch(self.name(child)):
+                continue
+            tabs = [self.name(t) for t in self.kids(child)
+                    if t[0] == self.root[0] and self.role(t) == 37]
+            if len(tabs) >= 2 and len(set(tabs)) == len(tabs):
+                return True
+        return False
+
+    def live_ribbon_tab(self, menus):
+        """Read the currently selected tab key directly from live AT-SPI state."""
+        for node in menus or []:
+            if node.get('surface') != 'tabs':
+                continue
+            ref = self.surface_ref(node)
+            selected = []
+            for child in self.kids(ref):
+                if child[0] != self.root[0] or self.role(child) != 37:
+                    continue
+                if SELECTED in self.state(child):
+                    label = self.name(child)
+                    if label and safe_label(label):
+                        selected.append(label)
+            if len(selected) == 1:
+                return _ribbon_tab_key(selected[0])
+        return None
 
     def surface_ref(self, node):
         """Recheck chrome ancestry and structural evidence before every action."""
@@ -614,20 +893,27 @@ class Session:
             require(node['role'] == 63)
         elif kind == 'toolbar_group':
             require(node['role'] in (39,46,99) and 63 in ancestors)
+        elif kind == 'ribbon_group':
+            name = self.name(ref)
+            require(node['role'] in (39,46,99) and safe_label(name)
+                    and self._in_ribbon_page(node['route']))
+            if 'digest' in node:
+                require(_group_digest_valid(node)
+                        and fingerprint(name, node['salt']) == node['digest'])
+                previous = node.get('surface_name')
+                require(previous is None or previous == name)
+                suffix = _group_suffix(node['label'], previous if previous is not None else 'Group')
+                node['surface_name'] = name
+                node['label'] = name + suffix
+            else:
+                require(name == node['surface_name'])
         elif kind == 'tabs':
             require(node['role'] == 38)
             # A page-tab list alone might be a browser's private open tabs.
-            # Require explicit ribbon semantics or standard command headings
-            # together with a sibling toolbar. Never learn arbitrary tabs.
-            children = self.kids(ref)
-            tabs = [self.name(c) for c in children if c[0] == self.root[0]
-                    and self.role(c) == 37]
-            parent = self.at(node['route'][:-1])
-            toolbar = any(c[0] == self.root[0] and self.role(c) == 63
-                          for c in self.kids(parent))
-            require(len(tabs) >= 2 and len(set(tabs)) == len(tabs)
-                    and (TAB_SURFACE_NAME.fullmatch(self.name(ref))
-                         or (toolbar and all(n in COMMAND_GROUPS for n in tabs))))
+            # Require explicit ribbon semantics, a sibling grouped command panel,
+            # or standard command headings together with a sibling toolbar.
+            ok, _ = self._ribbon_tabs_explicit(ref, node['route'])
+            require(ok)
         elif kind == 'group':
             require(node['role'] in (39,46,99)
                     and self.name(ref) == node['surface_name']
@@ -660,93 +946,115 @@ class Session:
             raise Refused('Refresh required')
         return ref
 
-    def allowed_control(self, group, role, label):
+    def allowed_control(self, group, role, label, explicit_ribbon=False):
         if not safe_label(label):
             return False
         kind = group['surface']
         if kind == 'tabs':
-            # Only semantic command tabs, even in an explicitly named ribbon.
-            return role == 37 and label in COMMAND_GROUPS
-        if role not in (7,43,44,62):
+            if role != 37:
+                return False
+            if explicit_ribbon or group.get('_explicit_ribbon'):
+                return True
+            return label in COMMAND_GROUPS
+        if role not in ACTION_CONTROL_ROLES:
             return False
         if kind == 'zoom':
             return label in ZOOM_PAIR
         if kind == 'strip':
             return role in (43, 62) and label in STANDARD_CONTROLS | COMMAND_GROUPS
         if kind == 'group':
-            return label in STANDARD_CONTROLS
+            return role in (7, 43, 44, 62) and label in STANDARD_CONTROLS
+        if kind == 'ribbon_group':
+            return True
         return True
 
     def learn_surfaces(self, snapshot):
         """Discover verified visible controls; never click through tabs at setup."""
         result = []
         counts = {}
-        for ref, route, role in snapshot:
-            if not route or role not in SURFACE_ROLES:
-                continue
-            name = self.name(ref)
-            if role == 63:
-                candidates = [('toolbar', 'Tools')]
-            elif role == 38:
-                candidates = [('tabs', 'Tabs')]
-            else:
-                candidates = []
-                if role in (39,46,99):
-                    # A group nested in a toolbar has stronger structural
-                    # evidence than a generic panel with a conventional name.
-                    candidates.append(('toolbar_group', 'Tools'))
-                    if name in COMMAND_GROUPS:
-                        candidates.append(('group', name))
-                candidates.append(('zoom', 'View'))
-                if role == 39 and len(route) <= 3 and not name:
-                    candidates.append(('strip', 'Tools'))
-            for kind, base in candidates:
-                group = dict(surface=kind, role=role, route=route, down=0,
-                             label=base, children=[], _state={ENABLED, SHOWING, VISIBLE})
-                if kind == 'group':
-                    group['surface_name'] = name
-                try:
-                    self.surface_ref(group)
-                except (IndexError, Refused) as exc:
-                    if isinstance(exc, Refused) and str(exc) != 'Refresh required':
-                        raise
+        self._memo = {}
+        try:
+            for ref, route, role in snapshot:
+                if not route or role not in SURFACE_ROLES:
                     continue
-                rows = []
-                for i, child in enumerate(self.kids(ref)):
-                    if child[0] != self.root[0]:
-                        continue
-                    child_role = self.role(child)
-                    if child_role not in CONTROL_ROLES:
-                        continue
-                    state = self.state(child)
-                    if not {SHOWING, VISIBLE} <= state:
-                        continue
-                    raw = self.raw_name(child)
-                    label = split_label(raw)[0]
-                    if not self.allowed_control(group, child_role, label):
-                        continue
+                name = self.name(ref)
+                if role == 63:
+                    candidates = [('toolbar', 'Tools')]
+                elif role == 38:
+                    candidates = [('tabs', 'Tabs')]
+                else:
+                    candidates = []
+                    if role in (39,46,99):
+                        # A group nested in a toolbar or verified ribbon page has
+                        # stronger structural evidence than a generic named panel.
+                        candidates.append(('toolbar_group', 'Tools'))
+                        if name and safe_label(name):
+                            candidates.append(('ribbon_group', name))
+                        if name in COMMAND_GROUPS:
+                            candidates.append(('group', name))
+                    candidates.append(('zoom', 'View'))
+                    if role == 39 and len(route) <= 3 and not name:
+                        candidates.append(('strip', 'Tools'))
+                for kind, base in candidates:
+                    group = dict(surface=kind, role=role, route=route, down=0,
+                                 label=base, children=[], _state={ENABLED, SHOWING, VISIBLE})
+                    if kind in ('group', 'ribbon_group'):
+                        group['surface_name'] = name
                     try:
-                        actions = self.call(child, 'GetActions', iface=ACTION)
-                    except dbus.exceptions.DBusException:
+                        self.surface_ref(group)
+                    except (IndexError, Refused) as exc:
+                        if isinstance(exc, Refused) and str(exc) != 'Refresh required':
+                            raise
                         continue
-                    names = [str(a[0]).lower() for a in actions
-                             if str(a[0]).lower() in NAMED_ACTIONS]
-                    if len(names) != 1:
-                        # Never invent a click for a control with no advertised action.
+                    if kind == 'tabs':
+                        _, explicit = self._ribbon_tabs_explicit(ref, route)
+                        group['_explicit_ribbon'] = explicit
+                    rows = []
+                    for i, child in enumerate(self.kids(ref)):
+                        if child[0] != self.root[0]:
+                            continue
+                        child_role = self.role(child)
+                        if child_role not in CONTROL_ROLES:
+                            continue
+                        state = self.state(child)
+                        if not {SHOWING, VISIBLE} <= state:
+                            continue
+                        raw = self.raw_name(child)
+                        label = split_label(raw)[0]
+                        if not self.allowed_control(group, child_role, label):
+                            continue
+                        if ENABLED not in state:
+                            if kind in ('ribbon_group', 'group', 'toolbar', 'toolbar_group'):
+                                rows.append(dict(role=child_role, route=route+[i], down=0,
+                                                 label=label, control_disabled=True,
+                                                 accel=accelerator(raw, []), children=[],
+                                                 _state=state))
+                            continue
+                        try:
+                            actions = self.call(child, 'GetActions', iface=ACTION)
+                        except dbus.exceptions.DBusException:
+                            continue
+                        names = [str(a[0]).lower() for a in actions
+                                 if str(a[0]).lower() in NAMED_ACTIONS]
+                        if len(names) != 1:
+                            # Never invent a click for a control with no advertised action.
+                            continue
+                        rows.append(dict(role=child_role, route=route+[i], down=0, label=label,
+                                         control_action=names[0], accel=accelerator(raw, actions),
+                                         children=[], _state=state))
+                    group.pop('_explicit_ribbon', None)
+                    group['children'] = [row for row in rows
+                                         if sum(r['label'] == row['label'] for r in rows) == 1]
+                    if kind == 'zoom' and {r['label'] for r in group['children']} != ZOOM_PAIR:
                         continue
-                    rows.append(dict(role=child_role, route=route+[i], down=0, label=label,
-                                     control_action=names[0], accel=accelerator(raw, actions),
-                                     children=[], _state=state))
-                group['children'] = [row for row in rows
-                                     if sum(r['label'] == row['label'] for r in rows) == 1]
-                if kind == 'zoom' and {r['label'] for r in group['children']} != ZOOM_PAIR:
-                    continue
-                if not group['children']:
-                    continue
-                counts[base] = counts.get(base, 0) + 1
-                group['label'] = base if counts[base] == 1 else f"{base} {counts[base]}"
-                result.append(group)
-                break
+                    if not group['children']:
+                        continue
+                    counts[base] = counts.get(base, 0) + 1
+                    group['label'] = base if counts[base] == 1 else f"{base} {counts[base]}"
+                    result.append(group)
+                    break
+        finally:
+            self._memo = None
         require(result, 'No menubar')
         return result
 
@@ -834,9 +1142,11 @@ class Session:
                 if node.get('lazy'):
                     if not reveal or ENABLED not in node['_state']:
                         return
+                    before_popups = ({tuple(p) for _, p in self.sibling_popups(node['route'])}
+                                     if node.get('unnamed_popup') else set())
                     self.open(node)
                     if 'popup' in node:
-                        poll(lambda: self.popup(node, node['popup']))
+                        poll(lambda: self._wait_popup(node, node['popup'], before_popups))
                     else:
                         poll(lambda: self.kids(ref))
                 for child in node['children']:
@@ -851,14 +1161,38 @@ class Session:
         for node in menus:
             if node.get('surface'):
                 try:
-                    self.surface_ref(node)
+                    surf_ref = self.surface_ref(node)
+                    explicit = False
+                    if node['surface'] == 'tabs':
+                        _, explicit = self._ribbon_tabs_explicit(surf_ref, node['route'])
                     node['_state'] = {ENABLED, SHOWING, VISIBLE}
                     for child in node['children']:
-                        require(child['route'][:-1] == node['route'] and 'control_action' in child)
+                        require(child['route'][:-1] == node['route'] and (
+                            'control_action' in child or child.get('control_disabled')))
                         visit(child)
                         if child.get('label') and not self.allowed_control(
-                                node, child['role'], child['label']):
+                                node, child['role'], child['label'], explicit_ribbon=explicit):
                             child['_state'] = set()
+                        elif child.get('control_disabled') and {ENABLED, SHOWING, VISIBLE} <= child.get('_state', set()):
+                            # A cached read-only row may now have an action.
+                            # Re-resolve the exact child and inspect its live action
+                            # metadata; never fabricate an action or use a stale hint.
+                            item = self.resolve(child)
+                            require(item in self.kids(surf_ref))
+                            if {ENABLED, SHOWING, VISIBLE} <= self.state(item):
+                                try:
+                                    actions = self.call(item, 'GetActions', iface=ACTION)
+                                except dbus.exceptions.DBusException as exc:
+                                    if not _is_vanished(exc):
+                                        raise
+                                    child['_state'] = set()
+                                    continue
+                                names = [str(action[0]).lower() for action in actions
+                                         if str(action[0]).lower() in NAMED_ACTIONS]
+                                if len(names) == 1:
+                                    child['control_action'] = names[0]
+                                    child['accel'] = accelerator(self.raw_name(item), actions)
+                                    child.pop('control_disabled')
                 except (IndexError, Refused) as exc:
                     if reveal or (isinstance(exc, Refused) and str(exc) != 'Refresh required'):
                         raise
@@ -885,11 +1219,15 @@ class Session:
         if head.get('surface'):
             valid(head)
             require(len(chain) == 2 and leaf['route'][:-1] == head['route']
-                    and 'control_action' in leaf)
+                    and 'control_action' in leaf and not leaf.get('control_disabled'))
             parent = self.surface_ref(head)
+            explicit = False
+            if head['surface'] == 'tabs':
+                _, explicit = self._ribbon_tabs_explicit(parent, head['route'])
             ref = self.resolve(leaf)
             require(ref in self.kids(parent) and {ENABLED, SHOWING, VISIBLE} <= self.state(ref))
-            require(self.allowed_control(head, leaf['role'], leaf['label']))
+            require(self.allowed_control(head, leaf['role'], leaf['label'],
+                                         explicit_ribbon=explicit))
             if head['surface'] == 'tabs' and SELECTED in self.state(ref):
                 # An already-selected tab is not a second command dispatch.
                 return
@@ -910,6 +1248,8 @@ class Session:
                 child = chain[level + 1]
                 lazy = SHOWING not in self.state(self.resolve(child))
             if lazy:
+                before_popups = ({tuple(p) for _, p in self.sibling_popups(parent['route'])}
+                                 if parent.get('unnamed_popup') else set())
                 self.open(parent)
                 if wrapped and 'popup' in parent and len(parent['popup']) == 5:
                     child = chain[level+1]
@@ -927,7 +1267,7 @@ class Session:
                             if route and route[:len(old)] == old:
                                 descendant[field] = path + route[len(old):]
                 elif 'popup' in parent:
-                    poll(lambda: self.popup(parent, parent['popup']))
+                    poll(lambda: self._wait_popup(parent, parent['popup'], before_popups))
         def ready():
             item = self.resolve(leaf)
             return item if SHOWING in self.state(item) else None

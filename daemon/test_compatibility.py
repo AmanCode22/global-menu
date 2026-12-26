@@ -163,6 +163,117 @@ class Backend(unittest.TestCase):
             live.side_effect = changed_window
             self.assertRaises(Refused, d._guard, 0, target, native_dispatch=True)
 
+    def test_multipage_ribbon_cache(self):
+        pages = {f'Tab{i}': tree() for i in range(15)}
+        self.cache.write('Ready', tree(), pages=pages)
+        data = self.cache.read()
+        self.assertEqual(data['schema'], 2)
+        self.assertEqual(len(data['pages']), 12)
+        self.assertNotIn('Tab0', data['pages'])
+        self.assertIn('Tab14', data['pages'])
+        # Byte budget is independent of the number of pages. The current
+        # menu remains usable when older large pages must be evicted.
+        current = tree()
+        large = [{'label': 'x' * 100000}]
+        self.cache.write('Ready', current, pages={'old': large, 'middle': large, 'new': large})
+        data = self.cache.read()
+        self.assertEqual(data['menus'], current)
+        self.assertEqual(list(data['pages']), ['middle', 'new'])
+        self.assertLessEqual(self.cache.path.stat().st_size, 256 * 1024)
+        self.cache.write('Ready', current, pages={'oversize': [{'label': 'x' * 300000}]})
+        data = self.cache.read()
+        self.assertEqual(data['schema'], 1)
+        self.assertEqual(data['menus'], current)
+        self.assertEqual(data['pages'], {})
+        # Corrupt pages must be rejected cleanly
+        raw = dict(schema=2, app=self.cache.path.stem, status='Ready', menus=[], pages='bad')
+        self.cache.path.write_text(json.dumps(raw))
+        self.assertEqual(self.cache.read()['status'], 'Invalid cache')
+        # Schema 1 records remain readable with empty pages map
+        raw1 = dict(schema=1, app=self.cache.path.stem, status='Ready', menus=tree())
+        self.cache.path.write_text(json.dumps(raw1))
+        self.assertEqual(self.cache.read()['pages'], {})
+
+    def test_transient_ipc_does_not_lock_cache(self):
+        # 1st and 2nd transient failures back off without permanent lock
+        self.cache.write('Interrupted')
+        self.d._access_done(0, self.cache, 'ipc_unavailable', None)
+        self.assertIsNone(self.cache.read())
+        self.d._accessible_menu()
+        self.d.worker.submit.assert_not_called()
+        # Simulate cooldown expiry for 2nd failure
+        self.d._ipc_retries[self.d.app_id] = (1, 0.0)
+        self.cache.write('Interrupted')
+        self.d._access_done(0, self.cache, 'ipc_unavailable', None)
+        self.assertIsNone(self.cache.read())
+        # 3rd consecutive failure writes a persistent lock
+        self.cache.write('Interrupted')
+        self.d._access_done(0, self.cache, 'ipc_unavailable', None)
+        self.assertEqual(self.cache.read()['status'], 'ipc_unavailable')
+        self.assertNotIn(self.d.app_id, self.d._ipc_retries)
+        # Real discovery failure locks immediately on 1st attempt
+        self.cache.write('Interrupted')
+        self.d._access_done(0, self.cache, 'No menubar', None)
+        self.assertEqual(self.cache.read()['status'], 'No menubar')
+
+    def test_worker_ipc_timeout_in_subprocess(self):
+        import socket, subprocess, sys, threading
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = str(Path(tmp) / 'niri.sock')
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(sock_path)
+            server.listen(4)
+            stop = threading.Event()
+            def serve():
+                server.settimeout(0.2)
+                while not stop.is_set():
+                    try:
+                        conn, _ = server.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.recv(1024)
+                        time.sleep(0.75)
+                        try:
+                            conn.sendall(b'{"Ok":{"FocusedWindow":{"id":1}}}\n')
+                        except OSError:
+                            pass
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            try:
+                code_main = (
+                    'import compatibility; '
+                    f'compatibility._niri_request({sock_path!r}, "FocusedWindow")'
+                )
+                r_main = subprocess.run([sys.executable, '-c', code_main],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(r_main.returncode, 0)
+                code_worker = (
+                    'import compatibility; compatibility.set_worker_process(True); '
+                    f'print(compatibility._niri_request({sock_path!r}, "FocusedWindow")["id"])'
+                )
+                r_worker = subprocess.run([sys.executable, '-c', code_worker],
+                                          capture_output=True, text=True, timeout=5)
+                self.assertEqual(r_worker.returncode, 0, r_worker.stderr)
+                self.assertEqual(r_worker.stdout.strip(), '1')
+            finally:
+                stop.set()
+                server.close()
+                t.join(timeout=2)
+
+    def test_guard_transient_ipc_retry(self):
+        d = self.d
+        d.window = Mock(activated=True)
+        d.wayland = Mock()
+        d.wayland.focused_window.return_value = d.window
+        target = (2, 'example', 3, '4')
+        with patch.object(gmd, 'focus', side_effect=[Refused('ipc_unavailable'), target]), patch('time.sleep'):
+            d._guard(0, target)
+        with patch.object(gmd, 'focus', side_effect=[Refused('ipc_unavailable'), (9, 'other', 3, '4')]), patch('time.sleep'):
+            self.assertRaises(Refused, d._guard, 0, target)
+
 
 class Protocol(unittest.TestCase):
     def test_native_paths(self):

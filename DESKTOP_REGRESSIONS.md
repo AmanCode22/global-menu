@@ -290,3 +290,68 @@ frame for this invocation only. Unknown or ambiguous structure still
 refuses; no PID or keyboard focus check was relaxed. The supported
 wrapper shape is specific structural evidence, not universal
 recognition of arbitrary custom Electron menus.
+
+
+## Phase 5 live validation and fixes (base: 3e362cf)
+
+- **Niri IPC / `wtype` stall root cause**: On the nested Niri 26.04 winit
+  backend (Intel i3-6100U / HD 520), opening detached Electron popups
+  stalled Niri's IPC and `wtype` roundtrips for 1.3–2.0 s (idle socket
+  latency is 0.17 ms median). Worker-thread `_niri_request` timeout was
+  raised from 1.25 s to 3.0 s (main thread remains 0.35 s), `Keyer.down()`
+  from 1 s to 4 s, and detached `close_level()` from 1.25 s to 2.5 s.
+  `_guard()` retries once on transient `ipc_unavailable` without relaxing
+  identity checks. Transient `ipc_unavailable` during cold learning no
+  longer writes a permanent failure lock to cache.
+- **Notion 7.49.0 (Flatpak, Electron 45.3.1)**: Live discovery of all six
+  headings (`File`, `Edit`, `View`, `History`, `Window`, `Help`) including
+  `Help -> Troubleshooting` (15 children) reproduced. Cached activation
+  succeeded for `View -> Zoom In` (420 ms), `View -> Zoom Out` (337 ms),
+  `View -> Actual Size` (250 ms), and `File -> Print` (406 ms, visibly
+  opened Notion's Print alert dialog). Across a fresh Notion process with
+  `Help` opened first (shifting `Help` from `[7,0,0,1,0]` to `[2,0,0,1,0]`),
+  cached `File -> Print` dynamically rebound and executed in 350 ms without
+  mutating the cached routes.
+- **WorkBuddy AI**: Launched directly in the nested compositor environment
+  with a real PID (no PID 0). Its real `role=34` menubar (`Edit(E)`,
+  `Window(W)`, `Help(H)`, `About(A)`) sits two levels inside `role=95`
+  (`DOCUMENT_WEB`) and spawns unnamed `role=33` sibling popups without
+  AT-SPI relations. Added a bounded shallow menubar-only probe inside
+  `role=95` (max depth 3, max 24 nodes, yields only `role=34`; never
+  exposes document text or surfaces) and unique newly-appeared unnamed
+  `role=33` popup association gated on `EXPANDED(10)`, zero pre-existing
+  popups, and zero conflicting relations.
+- **Structural ribbon discovery & multi-page cache**: WordCraft blank
+  document exposes an explicit `role=38` `Ribbon` with 13 tabs and a
+  sibling active-page panel containing 8 named command groups (including
+  combo boxes and disabled controls). Added structural `ribbon_group`
+  recognition (no English group/control allowlist required inside a
+  verified ribbon page), `role=11` combo box support, read-only disabled
+  control representation (`control_disabled=True`), per-`learn_surfaces()`
+  read memoization, `UnknownObject` resilience during live tab switches,
+  and schema-2 persistent multi-page caching (up to 12 pages, 256 KiB cap,
+  privacy-hashed non-standard tab keys, schema-1 backward compatible).
+  WordCraft discovery improved from 524 ms (4 surfaces, 6 controls) to
+  190.8–292.0 ms (10 surfaces, all 13 tabs, 35+ controls including 4
+  disabled commands).
+- **Noctalia panel UI**: Live nested panel verified on GNOME Text Editor
+  (7 headings, overflow arrow, launcher HUD search, and scaling at
+  100%, 125%, 150% on output `winit`). Ptyxis (5 headings), mpv (7 headings),
+  and Flatseal (4 headings) also detected via `shortcut` backend.
+- **Review fixes**: Dynamic ribbon tab revalidation on
+  `refresh()`/`activate()`, strict `_wait_popup()` revalidation on unnamed
+  WorkBuddy popups, `live_ribbon_tab()` multi-page cache reuse verified
+  across WordCraft restart, salted BLAKE2b fingerprinting for unknown
+  `ribbon_group` names, restricted `_is_vanished()` handling,
+  explicit subprocess IPC timeout and bounded transient IPC backoff.
+  Chrome disposable profile verified (shortcut backend, New Tab and Zoom In).
+  101 tests passed in the contributor's original environment.
+
+
+
+Integration follow-up: accept rehydrated ribbon-group labels only after
+fingerprint verification, redact them again on save, require explicit
+ribbon semantics for unknown groups, evict oldest pages to meet the
+cache byte budget, and revalidate disabled controls before adding an
+action. Added regression coverage. The stricter discovery and follow-up
+fixes still require live desktop validation. See TEST_REPORT.md.

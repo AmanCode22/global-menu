@@ -237,6 +237,7 @@ class GlobalMenuDaemon(object):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self.access_busy = False
+        self._ipc_retries = {}
         self.config = {'accessibleMenus': False, 'shortcutMenus': True, 'fallbackMenus': True}
         self._http = None
         self._heartbeat_id = 0
@@ -508,6 +509,7 @@ class GlobalMenuDaemon(object):
         if cmd in ('retryMenu', 'clearMenu') and self.app_id:
             cache = Cache(self.data_dir, self.app_id)
             if cmd == 'retryMenu':
+                self._ipc_retries.pop(self.app_id, None)
                 cache.path.unlink(missing_ok=True)
             else:
                 cache.write('Cleared')
@@ -692,6 +694,10 @@ class GlobalMenuDaemon(object):
             record = cache.read()
             self.trace('cache_lookup', hit=record is not None)
             if record is None:
+                retries, retry_at = self._ipc_retries.get(self.app_id, (0, 0.0))
+                if retries and time.monotonic() < retry_at:
+                    self.status = 'ipc_unavailable'
+                    return
                 cache.write('Interrupted')
                 self.status = 'Setting up'
                 self.pending = self.worker.submit(self._access, self.generation, self.target, cache, None)
@@ -699,7 +705,7 @@ class GlobalMenuDaemon(object):
                 self.status = record['status']
                 if self.status == 'Ready':
                     self._show_accessible(record['menus'])
-                    self._read_states(False)
+                    self._read_states(False, pages=record.get('pages'))
         except Exception:
             self.status = 'Refresh required'
 
@@ -712,14 +718,18 @@ class GlobalMenuDaemon(object):
         if any(any(not n.get('label') for n in chain) for chain in actions.values()):
             self.status = 'Load live menu state'
 
-    def _read_states(self, reveal):
+    def _read_states(self, reveal, pages=None):
         if self.access_busy or not self.config['accessibleMenus']:
             return
         record = Cache(self.data_dir, self.app_id).read()
         require(record and record['status'] == 'Ready')
         self.access_busy = True if reveal else 'passive'
+        payload = dict(refresh=record['menus'], reveal=reveal)
+        cached_pages = pages if pages is not None else record.get('pages')
+        if cached_pages:
+            payload['pages'] = cached_pages
         self.pending = self.worker.submit(self._access, self.generation, self.target,
-                                          None, dict(refresh=record['menus'], reveal=reveal))
+                                          None, payload)
 
     def _guard(self, token, target, native_dispatch=False):
         require(token == self.generation, 'generation_changed')
@@ -736,7 +746,15 @@ class GlobalMenuDaemon(object):
             native_identity = bool(name and not name.startswith(
                 ('xwayland-satell', 'xdg-dbus-proxy')))
         require(window.activated or native_identity, 'inactive')
-        live = focus()
+        try:
+            live = focus()
+        except Refused as exc:
+            if str(exc) != 'ipc_unavailable':
+                raise
+            # Single bounded retry on a transient compositor stall; never
+            # relax identity matching.
+            time.sleep(.08)
+            live = focus()
         if target is None:
             require(live is None, 'probe_pending')
         else:
@@ -786,11 +804,42 @@ class GlobalMenuDaemon(object):
         self.trace('access_result', learning=bool(cache), status=status)
         try:
             if cache:
-                cache.write(status, accessible.persistent(menus) if status == 'Ready' else None)
+                if status == 'ipc_unavailable':
+                    # Bound transient compositor-stall retries with backoff, then
+                    # lock permanently so degraded IPC cannot spin in rediscovery.
+                    retries = self._ipc_retries.get(self.app_id, (0, 0.0))[0] + 1
+                    if retries >= 3:
+                        self._ipc_retries.pop(self.app_id, None)
+                        cache.write('ipc_unavailable')
+                    else:
+                        cooldown = 5.0 if retries == 1 else 30.0
+                        self._ipc_retries[self.app_id] = (retries, time.monotonic() + cooldown)
+                        if (existing := cache.read()) and existing.get('status') == 'Interrupted':
+                            cache.path.unlink(missing_ok=True)
+                else:
+                    if status == 'Ready':
+                        self._ipc_retries.pop(self.app_id, None)
+                    saved = accessible.persistent(menus) if status == 'Ready' else None
+                    pages = None
+                    if status == 'Ready':
+                        tab_key = accessible.active_ribbon_tab(menus)
+                        if tab_key:
+                            pages = {tab_key: saved}
+                    cache.write(status, saved, pages=pages)
             if menus and status == 'Ready':
                 if replace_surface:
                     accessible.render(menus, {})
-                    Cache(self.data_dir, self.app_id).write('Ready', accessible.persistent(menus))
+                    saved = accessible.persistent(menus)
+                    c = Cache(self.data_dir, self.app_id)
+                    existing = c.read()
+                    pages = dict(existing.get('pages', {})) if existing and existing.get('status') == 'Ready' else {}
+                    tab_key = accessible.active_ribbon_tab(menus)
+                    if tab_key:
+                        # Replacing an existing dict entry does not move it to
+                        # the end; explicitly update recency for LRU eviction.
+                        pages.pop(tab_key, None)
+                        pages[tab_key] = saved
+                    c.write('Ready', saved, pages=pages or None)
                 self._show_accessible(menus)
             elif not cache and self.source_name == 'atspi' and status == 'Ready':
                 self._read_states(False)

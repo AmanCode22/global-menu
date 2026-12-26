@@ -38,10 +38,24 @@ def focus_provider():
     return active[0] if active else None
 
 
+_WORKER_PROCESS = False
+
+
+def set_worker_process(enabled=True):
+    """Mark a dedicated helper subprocess as allowed the worker IPC budget."""
+    global _WORKER_PROCESS
+    _WORKER_PROCESS = bool(enabled)
+
+
+def _niri_ipc_timeout():
+    if _WORKER_PROCESS or threading.current_thread() is not threading.main_thread():
+        return 3.0
+    return .35
+
+
 def _niri_request(path, request):
     """Bound both total wall time and bytes, even for a stalled partial reply."""
-    deadline = time.monotonic() + (
-        .35 if threading.current_thread() is threading.main_thread() else 1.25)
+    deadline = time.monotonic() + _niri_ipc_timeout()
     limit = 4 * 1024 * 1024
     reply = bytearray()
 
@@ -194,6 +208,14 @@ def matches(app, pid, owner):
 
 
 LIMIT = 256 * 1024
+MAX_PAGES = 12
+
+
+def _valid_pages(pages):
+    if not isinstance(pages, dict) or len(pages) > MAX_PAGES:
+        return False
+    return all(isinstance(k, str) and 0 < len(k) <= 64 and k.isprintable()
+               and isinstance(v, list) for k, v in pages.items())
 
 
 class Cache:
@@ -209,19 +231,39 @@ class Cache:
                 raw = stream.read(LIMIT + 1)
                 require(len(raw) <= LIMIT)
                 data = json.loads(raw)
-            require(data['schema'] == 1 and data['app'] == self.path.stem)
+            require(data['schema'] in (1, 2) and data['app'] == self.path.stem)
             require(data['status'] in REASONS and isinstance(data['menus'], list))
+            pages = data.get('pages', {})
+            require(_valid_pages(pages))
+            if 'pages' not in data:
+                data['pages'] = {}
             return data
         except FileNotFoundError:
             return None
         except Exception:
-            return dict(status='Invalid cache', menus=[])
+            return dict(status='Invalid cache', menus=[], pages={})
 
-    def write(self, status, menus=None):
+    def write(self, status, menus=None, pages=None):
         require(status in REASONS)
-        raw = json.dumps(dict(schema=1, app=self.path.stem, status=status,
-                              menus=menus or [])).encode()
+        saved_pages = {}
+        if pages is not None:
+            require(isinstance(pages, dict))
+            # Retain the most recent MAX_PAGES verified pages only.
+            items = list(pages.items())[-MAX_PAGES:]
+            saved_pages = {k: v for k, v in items}
+            require(_valid_pages(saved_pages))
+        # The current menu is mandatory; optional older pages must not make
+        # an otherwise valid menu fail the byte budget. Evict in LRU order.
+        payload = dict(schema=1, app=self.path.stem, status=status, menus=menus or [])
+        raw = json.dumps(payload).encode()
         require(len(raw) <= LIMIT, 'Menu too large')
+        while saved_pages:
+            candidate = dict(payload, schema=2, pages=saved_pages)
+            encoded = json.dumps(candidate).encode()
+            if len(encoded) <= LIMIT:
+                raw = encoded
+                break
+            del saved_pages[next(iter(saved_pages))]
         fd, path = tempfile.mkstemp(dir=self.path.parent)
         try:
             with os.fdopen(fd, 'wb') as stream:

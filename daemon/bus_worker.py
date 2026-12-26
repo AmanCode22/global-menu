@@ -6,6 +6,7 @@ import time
 import dbus
 
 import accessible
+import compatibility
 from compatibility import Refused, require
 from keyer import Keyer
 from native_probe import inspect_owner, DBUSMENU
@@ -65,10 +66,24 @@ def access(target, learn, entry):
         if learn:
             return session.learn()
         if isinstance(entry, dict) and 'refresh' in entry:
+            cached_pages = entry.get('pages') or {}
             if entry['reveal'] and any(n.get('surface') for n in entry['refresh']):
                 # Explicit live-state load discovers the current ribbon page.
                 guard()
                 return session.learn_surfaces(list(session.walk()))
+            # On passive warm load with multi-page cache, pick the page matching
+            # the live selected ribbon tab if available and valid.
+            if not entry['reveal'] and cached_pages and any(n.get('surface') for n in entry['refresh']):
+                try:
+                    live_tab = session.live_ribbon_tab(entry['refresh'])
+                except (Refused, IndexError, dbus.exceptions.DBusException):
+                    live_tab = None
+                if live_tab and live_tab in cached_pages:
+                    try:
+                        candidate = [dict(n) for n in cached_pages[live_tab]]
+                        return session.refresh(candidate, False)
+                    except (Refused, IndexError, dbus.exceptions.DBusException):
+                        pass
             return session.refresh(entry['refresh'], entry['reveal'])
         if isinstance(entry, dict):
             session.control(entry['accesskit'])
@@ -78,8 +93,23 @@ def access(target, learn, entry):
                 # Only a user-selected command can cause this lazy read. No
                 # automatic tab cycling, and never repeat a dispatched click.
                 try:
-                    guard()
-                    time.sleep(.12)
+                    if entry[0].get('surface') == 'tabs':
+                        # Wait briefly for the newly clicked tab to report SELECTED.
+                        target_label = entry[-1].get('label', '')
+                        def tab_selected():
+                            try:
+                                ref = session.resolve(entry[-1])
+                                return accessible.SELECTED in session.state(ref)
+                            except (Refused, IndexError, dbus.exceptions.DBusException):
+                                return False
+                        for _ in range(8):
+                            guard()
+                            if tab_selected():
+                                break
+                            time.sleep(.08)
+                    else:
+                        guard()
+                        time.sleep(.12)
                     guard()
                     return session.learn_surfaces(list(session.walk()))
                 except (Refused, dbus.exceptions.DBusException, IndexError):
@@ -89,6 +119,7 @@ def access(target, learn, entry):
 
 
 def main():
+    compatibility.set_worker_process(True)
     request = json.loads(sys.stdin.readline())
     if 'native' in request:
         bus = dbus.SessionBus(private=True)
