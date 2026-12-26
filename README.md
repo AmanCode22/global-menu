@@ -30,13 +30,20 @@ under a » button instead of being cut off.
 - Window tracking uses the standard `wlr_foreign_toplevel_management_unstable_v1`
   Wayland protocol, so any compositor that speaks it works identically —
   Hyprland, niri, sway, river, Wayfire, labwc, KWin, MangoWC and others.
-  No compositor-specific IPC (`hyprctl`, `niri msg`, `swaymsg`, ...) is used.
+  On niri the daemon also checks focused-window identity through niri msg.
 - For native menus, the application must either register with the AppMenu
   registrar (most Qt, Electron, Chromium and Firefox apps) or export a
   GTK menubar (GTK 3/4 apps). Qt applications that export a menubar but
   never register it (common on compositors without KDE's appmenu protocol)
   are found on their own D-Bus connection. Applications that do none of
   this fall back to curated shortcut menus or window/session actions.
+
+## Desktop troubleshooting
+
+See [Fedora and niri regression checks](DESKTOP_REGRESSIONS.md) for safe
+updates, debug-on and debug-off IPC, overflow, GTK module inspection and
+optional original menu hiding. Leave the original menu visible until you
+have verified native command activation.
 
 ## Usage
 
@@ -73,6 +80,12 @@ widget to your bar. The widget appears only when a window is focused.
   gesture cannot be implemented in this plugin alone.
 - Menu labels that do not fit the bar's width budget stay reachable under the
   » button, which opens the popup with the overflowed menus listed.
+  Automatic fitting estimates the section from logical output dimensions,
+  bar margins, neighboring widgets and content scales. Noctalia does not
+  report the final clipped slot or text measurements to bar plugins. Dynamic
+  or unusually wide neighbors can still need a smaller explicit width.
+  Without matching placement data the fallback uses one third of the
+  logical width or half the height for a vertical bar.
 - When the focused window changes or disappears, the old popup closes and the
   menu selection resets to the application menu.
 - Open or close the popup from a terminal:
@@ -133,15 +146,15 @@ plugin row); the two widget settings are edited where the widget is added.
 | `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
 | `highlight_color` | `select` | `primary` | Theme color for the open menu's label and the hovered or selected row: `primary`, `secondary` or `tertiary`. |
 | `highlight_style` | `select` | `tint` | `tint` shades the highlight faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. |
-| `max_menus` | `int` (widget) | `0` | Hard cap on top-level menu labels in the bar; `0` shows every menu. |
-| `bar_max_width` | `int` (widget) | `0` | Max width in px for the app name and menu labels before the rest moves under »; `0` fits to half of the screen width. |
+| `max_menus` | `int` (widget) | `0` | Maximum directly visible headings. Remaining menus move under ». Zero uses the size budget alone. |
+| `bar_max_width` | `int` (widget) | `0` | Maximum strip size in logical pixels including the app name and overflow arrow. `0` estimates space from the bar layout. |
 
 Corner radii of the menu labels and rows follow the shell's roundness setting
 (`shell.corner_radius_scale`), so a square shell gets square menus.
 
 ## IPC
 
-The service entry accepts two events (services have no output, so target
+The service entry accepts refresh, reload-shortcuts, debug-on and debug-off events (services have no output, so target
 `all`):
 
 ```sh
@@ -174,10 +187,11 @@ Reloads custom shortcut mappings from
 A service entry spawns the Python daemon and streams its JSON output. Menu
 sources, in order of preference per focused application:
 
-1. `com.canonical.dbusmenu` via the AppMenu registrar
+1. `com.canonical.dbusmenu` via the AppMenu registrar or a matched unregistered export
 2. `org.gtk.Menus`
 3. Curated shortcut mappings (bundled in `daemon/shortcuts/apps.zip`)
-4. Fallback window and session actions
+4. Opt-in accessibility cache or one-time discovery
+5. Fallback window and session actions
 
 The bar widget renders the focused app's name and its top-level menu labels
 and hides itself entirely when there is nothing to show. Because the shell
@@ -214,3 +228,160 @@ this project would not exist without it.
 ## License
 
 GPL-3.0-or-later; see `LICENSE`.
+
+## Wayland discovery and accessibility
+
+The daemon probes registered D-BusMenu, unregistered Qt and GTK module
+exports, then GTK menus. Mappings (including intentional blanks) precede
+learned menus. A configured fallback or mapping can appear during probing.
+Hover the app name for the source or open About. Native readers subscribe
+to layout, property and action changes.
+
+**Accessible menus** is experimental and off by default. Enable it in plugin
+settings on niri only if you want local AT-SPI discovery. This may reveal
+menus and use wtype in the focused application. Leave Show application name
+on for progress, status and controls. The plugin never enables the system
+accessibility setting, installs packages, changes Flatpak permissions or
+hides an application's own menu. See [live checks](LIVE_CHECKS.md).
+
+Unknown apps get one attempt. The plugin writes an interruption record
+before probing AT-SPI. Failures, cancellation, crashes and unreadable records
+block automatic learning. Use app name → Retry / refresh accessible menu.
+Clear accessible menu drops routes and retains a lock. Retry after changing
+language, upgrading an app, fixing permissions or returning to a single
+window. Native or mapped menus still take precedence. To reset everything,
+disable the plugin and remove only the accessible subdirectory of its
+Noctalia plugin data directory. This opts all apps back into discovery on
+next enable. Keep the directory if failure locks must survive.
+
+### Cache and live state
+
+The daemon reads exposed roles, labels and state on focus and after
+dispatch. Named commands in a closed cached popup show **Verify on use**.
+Click directly to open and validate that route. Unknown state is distinct
+from an observed disabled command, which stays disabled. For fingerprint-only
+labels or to inspect current toggles before acting, choose the app name →
+**Load live menu state**. This closes the panel and may reveal original
+menus. Reopen the menu when complete. Loading checks existing routes. Retry replaces the record and runs discovery again. Check and radio
+indicators show the last observed state. Dispatch requires another live
+check. There is no continuous accessibility event subscription.
+
+Only descendants of a menu bar or a validated popup are candidates.
+English standard labels may be saved verbatim. Other commands, including
+translated labels, use salted fingerprints and must match the live label
+before display. A fingerprint supports comparison and does not make
+predictable text secret. Known dynamic groups and path-like labels are
+filtered. Avoid using discovery in apps that mix private data with ordinary
+commands under arbitrary headings. Dynamic menus, ambiguous popups and
+unsupported labels may be omitted.
+
+Schema 1 records include an app ID digest, status, roles, indices, shortcut
+hints and navigation counts. Files are replaced atomically (0700 directory,
+0600 files, 256 KiB limit). Live addresses, PIDs and checked or enabled
+state stay in memory. Earlier draft caches without menu bar evidence need
+a manual refresh. A successful request never proves a visible effect.
+
+When there is no conventional accessible menu bar, the opt-in backend also
+discovers visible named buttons and toggles directly inside an accessible
+toolbar. Generic window-chrome panels can provide a View menu if they expose
+a unique Zoom In / Zoom Out pair. It does not invoke controls during discovery,
+open arbitrary tabs, scan document content as commands or persist unrecognized
+labels in plaintext. Cached activation rechecks the parent route and named
+action. Automatic discovery also recognizes groups nested in true toolbars,
+checkboxes, radio controls, and conventionally named command panels with
+multiple standard controls. A generic panel only exposes recognized standard
+commands; a verified toolbar can expose unknown labels, fingerprinted at rest.
+An accessible page-tab list is treated as a command ribbon only with
+explicit ribbon evidence or standard headings alongside a sibling toolbar.
+Selecting a recognized command tab in the global menu reads the newly visible
+controls and updates the structural cache. Load live menu state explicitly
+rediscovers the current surface. Setup never cycles through tabs or clicks
+arbitrary buttons. Document tabs, dynamic containers and ambiguous groups are
+refused. This remains framework-independent and intentionally incomplete:
+a ribbon that exposes neither sufficient roles nor structural evidence may
+require an explicit mapping. Retry discovery once for previously failed
+applications. Actual Craft coverage must be checked on a live desktop.
+
+For an optional WordCraft mapping in the existing user mapping directory,
+use a JSON file such as wordcraft.json with both shortcut and accessible
+menus enabled. The selector requires an exact application identifier and a
+unique live button or toggle with a named action. Set role 43 (button) or 62
+(toggle), an exact name and optionally action (click, press or activate,
+default click). Optional parent specifies the exact immediate parent role
+and name, for example `"parent":{"role":63,"name":"Toolbar"}`. Select only
+commands you intend to invoke. There is no fallback after a dispatch. Test on an empty document. No mapping ships enabled for it.
+
+```json
+{"identifiers":["ai.storyteller.wordcraft"],"menus":[{"label":"View","items":[
+  {"label":"Zoom In","accesskit":{"role":43,"name":"Zoom In"}}
+]}]}
+```
+
+### Design notes and limits
+
+The companion initializes D-Bus threading before starting other threads.
+Only the main connection attaches to GLib. The registrar starts after setup
+and tracks the current owner using signals and asynchronous GetMenus calls.
+Native and AT-SPI discovery run in disposable Python subprocesses with
+synchronous private connections. A single supervisor passes JSON snapshots,
+checks generation and focus, and reaps cancelled helpers. No live proxy,
+service object or GLib connection crosses that boundary. This adds process
+startup cost. Run `bash tests/stress.sh` for the
+[isolated bus test and desktop checklist](DESKTOP_REGRESSIONS.md). It adapts the PID and timeout
+ideas of [Orbit #36](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2)
+and immediate fallback behavior of [Orbit #35](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e)
+to the Python and Luau bridge. There is no GNOME extension dependency.
+Readers and key dispatch still include synchronous calls in the companion.
+The shell communicates by stream and authenticated loopback requests.
+Stale revisions are dropped. Keyboard input has a residual focus race between
+checking compositor state and wtype dispatch. Avoid switching during actions.
+
+Accessibility requires niri, a unique focused process window and an
+exact PID or a verified Flatpak proxy. For a proxy, the daemon checks
+the app's Flatpak ID and instance, the proxy's listening socket FD and
+the bind-mounted socket inode through both process roots. Inaccessible
+procfs data, ambiguous owners and XWayland satellite PIDs fail closed.
+Native menus can distinguish same-ID windows in separate processes.
+For a shared PID, GTK app actions remain available. A GTK window action
+requires a verified active action group. Ambiguous D-BusMenu exports
+are refused. Other compositors retain wlr tracking.
+
+Generic discovery needs an exposed menubar. Menu roles and popup states
+support lazy opening. Only Notion gets automatic Alt reveal. Unnamed
+actions stay restricted to known applications. Notion navigation checks
+the selected command before Enter. Only its two tested zoom shortcuts
+are used for direct keyboard dispatch. No bulk Cache.GetItems dependency
+or automatic retry after uncertain dispatch.
+
+See the [implementation and evidence matrix](COMPATIBILITY.md).
+
+
+## Wayland compositor compatibility
+
+The window tracker uses the standard wlr foreign-toplevel management
+protocol where advertised. Native D-BusMenu/GTK exports and explicit
+shortcut mappings are independent of compositor-specific PID APIs.
+Accessibility discovery and PID-scoped activation require additional
+window identity proof. Providers now support niri (niri IPC), Hyprland
+(hyprctl), and Sway (swaymsg tree IPC), including floating windows.
+The process start time must be readable and unchanged. Multiple windows
+with the same PID remain ambiguous for window-specific commands.
+
+On other compatible Wayland compositors (for example labwc, Wayfire,
+river, or other wlroots-derived desktops), native exports and mappings
+can work through foreign-toplevel management, but AT-SPI discovery is
+not enabled without a verified PID provider. On compositors lacking that
+protocol, the plugin cannot reliably follow focus. KDE/GNOME support
+requires a suitable compositor-side integration and is not claimed here.
+Keyboard simulation requires compositor permission for the virtual
+keyboard protocol; no privileged uinput fallback is installed.
+
+When nested sessions expose multiple compositor socket variables, set
+GLOBAL_MENU_FOCUS_PROVIDER to niri, hyprland, or sway in the daemon
+environment to select the correct session. The corresponding socket
+variable must be present. Missing IPC tools fall back to the active
+foreign-toplevel handle; failed IPC reads do not switch to another
+compositor. XWayland is not used as native PID proof by the new adapters.
+
+These providers are covered by offline tests, not yet independently
+verified in live Hyprland or Sway sessions on this revision.
