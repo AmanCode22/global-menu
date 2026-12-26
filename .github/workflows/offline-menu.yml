@@ -1,0 +1,50 @@
+name: Offline menu regression
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  daemon:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile and run offline suites
+        working-directory: daemon
+        run: |
+          python -m compileall -q .
+          python test_daemon.py
+          python -m unittest discover -v -p 'test_*.py'
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run widget, panel and HUD callback harness
+        run: |
+          if ! command -v lua5.4 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y lua5.4
+          fi
+          lua5.4 tests/overflow.lua
+  live-bus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fedora 44 system Python and native GLib bindings
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src fedora:44 bash -ec '
+            dnf -y install python3 python3-dbus python3-gobject-base dbus-daemon dbus-tools
+            python3 -c "import sys, dbus, gi; print(sys.version); assert sys.version_info[:2] == (3, 14)"
+            bash tests/stress.sh
+          '
