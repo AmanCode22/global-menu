@@ -164,6 +164,7 @@ def _items_to_children(items, path):
             continue
         accel = str(item.get('shortcut', '') or '').strip()
         action = str(item.get('action', '') or '').strip()
+        selector = item.get('accesskit')
         target = item.get('target')
         if 'target' in item and (isinstance(target, bool)
                                  or not isinstance(target, int)):
@@ -174,13 +175,15 @@ def _items_to_children(items, path):
         node = {
             'label': label,
             'key': key,
-            'enabled': bool(accel or action),
+            'enabled': bool(accel or action or selector),
             'toggleType': '',
             'toggleState': False,
         }
         if accel:
             node['accel'] = accel
-        if action or accel:
+        if selector and isinstance(selector, dict):
+            actions[key] = {'accesskit': selector}
+        elif action or accel:
             actions[key] = {'accel': accel,
                             'action': action,
                             'target': target}
