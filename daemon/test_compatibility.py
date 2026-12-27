@@ -429,3 +429,41 @@ class Protocol(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StateEvents(unittest.TestCase):
+    def test_coalescing_ownership_and_overflow(self):
+        from state_events import Batch
+        batch = Batch(':1.2')
+        self.assertFalse(batch.add(':1.3', '/a', 'StateChanged', 'checked', True))
+        for i in range(500):
+            batch.add(':1.2', '/a', 'StateChanged', 'checked', i % 2)
+        self.assertEqual(batch.drain()['changes'], [['/a', 'checked', True]])
+        for i in range(200):
+            batch.add(':1.2', '/' + str(i), 'ChildrenChanged', 'add', 0)
+        result = batch.drain()
+        self.assertTrue(result['overflow'])
+        self.assertEqual(len(result['changes']), 128)
+
+    def test_delta_without_traversal(self):
+        d = gmd.GlobalMenuDaemon('/unused', '')
+        d.config['accessibleMenus'] = True
+        d.emit_current = Mock()
+        menus = tree()
+        leaf = menus[0]['children'][0]
+        leaf.update(role=45, _state={a.VISIBLE, a.ENABLED}, _ref=[':1.2', '/a'])
+        d._show_accessible(menus)
+        d.target = (1, 'demo', 1, 'start')
+        with patch.object(gmd.state_events, 'Watch') as watcher:
+            d._watch_states(menus)
+        batch = dict(changes=[['/a', 'enabled', False], ['/a', 'checked', True]], overflow=False)
+        d._apply_events(1, watcher.return_value, batch)
+        d._apply_events(0, Mock(), batch)
+        d.emit_current.assert_not_called()
+        with patch.object(a, 'render', side_effect=AssertionError):
+            d._apply_events(0, watcher.return_value, batch)
+        d.emit_current.assert_called_once()
+        row = d.last_tree[0]['children'][0]
+        self.assertTrue(row['toggleState'])
+        self.assertFalse(row['enabled'])
+        self.assertNotIn(':1.2', json.dumps(a.persistent(menus)))
