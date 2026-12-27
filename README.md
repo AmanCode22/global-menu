@@ -244,6 +244,13 @@ on for progress, status and controls. The plugin never enables the system
 accessibility setting, installs packages, changes Flatpak permissions or
 hides an application's own menu. See [live checks](LIVE_CHECKS.md).
 
+Cold discovery requires the Discovery Shield. It covers the target output
+with a translucent accent tint, keeps keyboard focus in the application
+and offers Cancel. Noctalia 5.8.0 exposes no plugin layer blur control.
+If the output cannot be verified or the layer cannot render, learning
+does not start. The number in the description identifies the item under
+inspection. The bar counts completed items. Cached reads do not show it.
+
 Unknown apps get one attempt. The plugin writes an interruption record
 before probing AT-SPI. Failures, cancellation, crashes and unreadable records
 block automatic learning. Use app name → Retry / refresh accessible menu.
@@ -264,7 +271,10 @@ labels or to inspect current toggles before acting, choose the app name →
 **Load live menu state**. This closes the panel and may reveal original
 menus. Reopen the menu when complete. Loading checks existing routes. Retry replaces the record and runs discovery again. Check and radio
 indicators show the last observed state. Dispatch requires another live
-check. There is no continuous accessibility event subscription.
+check. For live objects a separate process subscribes to the verified AT-SPI
+owner and coalesces state changes for 200 ms. Structural changes can
+schedule a passive refresh. A closed or hidden popup may expose no objects
+to subscribe to. Use Load live menu state in that case.
 
 Only descendants of a menu bar or a validated popup are candidates.
 English standard labels may be saved verbatim. Other commands, including
@@ -279,7 +289,12 @@ Schema 1 records include an app ID digest, status, roles, indices, shortcut
 hints and navigation counts. Files are replaced atomically (0700 directory,
 0600 files, 256 KiB limit). Live addresses, PIDs and checked or enabled
 state stay in memory. Earlier draft caches without menu bar evidence need
-a manual refresh. A successful request never proves a visible effect.
+a manual refresh. Schema 2 also stores up to 12 ribbon pages within the
+same byte limit. Ready records can carry a deployment or executable digest.
+A proven change invalidates that ready record. Legacy records and failure
+locks remain readable. Up to eight window variants share a 256 KiB serialized
+budget in memory and expire with the daemon. Dispatch checks the selected
+page again. A successful request never proves a visible effect.
 
 When there is no conventional accessible menu bar, the opt-in backend also
 discovers visible named buttons and toggles directly inside an accessible
@@ -300,7 +315,7 @@ arbitrary buttons. Document tabs, dynamic containers and ambiguous groups are
 refused. This remains framework-independent and intentionally incomplete:
 a ribbon that exposes neither sufficient roles nor structural evidence may
 require an explicit mapping. Retry discovery once for previously failed
-applications. Actual Craft coverage must be checked on a live desktop.
+applications. See [Phase 6 desktop results](PHASE6_FINAL_REPORT.md) for tested coverage.
 
 For an optional WordCraft mapping in the existing user mapping directory,
 use a JSON file such as wordcraft.json with both shortcut and accessible
@@ -320,7 +335,8 @@ commands you intend to invoke. There is no fallback after a dispatch. Test on an
 ### Design notes and limits
 
 The companion initializes D-Bus threading before starting other threads.
-Only the main connection attaches to GLib. The registrar starts after setup
+Within the daemon only the main connection attaches to GLib. The isolated
+AT-SPI event listener owns its own process and GLib loop. The registrar starts after setup
 and tracks the current owner using signals and asynchronous GetMenus calls.
 Native and AT-SPI discovery run in disposable Python subprocesses with
 synchronous private connections. A single supervisor passes JSON snapshots,
@@ -349,8 +365,8 @@ are refused. Other compositors retain wlr tracking.
 Generic discovery needs an exposed menubar. Menu roles and popup states
 support lazy opening. Only Notion gets automatic Alt reveal. Unnamed
 actions stay restricted to known applications. Notion navigation checks
-the selected command before Enter. Only its two tested zoom shortcuts
-are used for direct keyboard dispatch. No bulk Cache.GetItems dependency
+the selected command before Enter. Actual Size uses Ctrl+0 after verification. Zoom In
+and Zoom Out use checked menu navigation. No bulk Cache.GetItems dependency
 or automatic retry after uncertain dispatch.
 
 See the [implementation and evidence matrix](COMPATIBILITY.md).

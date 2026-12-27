@@ -1,5 +1,6 @@
 """One focused AT-SPI owner per subprocess. Only bounded deltas cross stdout."""
 import json
+import os
 import sys
 
 from compatibility import require, _start_time, Refused
@@ -9,13 +10,14 @@ BITS = {'enabled': 8, 'checked': 4, 'selected': 23, 'visible': 30, 'showing': 25
 
 
 class Batch:
-    def __init__(self, owner):
+    def __init__(self, owner, paths):
+        self.paths = frozenset(paths)
         self.owner = owner
         self.pending = {}
         self.overflow = False
 
     def add(self, sender, path, signal, detail, value):
-        if sender != self.owner or not path or len(path) > 256:
+        if sender != self.owner or not path or len(path) > 256 or path not in self.paths:
             return False
         if signal == 'StateChanged' and detail in BITS:
             field = str(detail)
@@ -45,11 +47,12 @@ def listen():
     from accessible import Session
 
     DBusGMainLoop(set_as_default=True)
-    target, owner = json.loads(sys.stdin.readline())
+    with os.fdopen(int(sys.argv[1]), 'rb') as index:
+        target, owner, paths = json.load(index)
     require(_start_time(target[2]) == target[3])
     session = Session(target, lambda: None, None)
     require(session.root[0] == owner)
-    batch = Batch(owner)
+    batch = Batch(owner, paths)
     loop = GLib.MainLoop()
     timer = None
 
@@ -93,19 +96,24 @@ if __name__ == '__main__':
 
 class Watch:
     """Own the helper and its read source on the daemon's main context."""
-    def __init__(self, target, owner, receive):
-        import os
+    def __init__(self, target, owner, paths, receive, lost):
         import subprocess
         from gi.repository import GLib
 
         self.buffer = bytearray()
         self.receive = receive
+        self.lost = lost
         self.source = 0
-        self.child = subprocess.Popen([sys.executable, __file__], stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # A full index can exceed pipe capacity. Hand it off anonymously
+        # without blocking the main loop on a child read. Keep stdin for EOF.
+        with os.fdopen(os.memfd_create('menu-index'), 'wb') as index:
+            index.write(json.dumps([target, owner, sorted(paths)]).encode())
+            index.seek(0)
+            fd = index.fileno()
+            self.child = subprocess.Popen([sys.executable, __file__, str(fd)],
+                                          pass_fds=(fd,), stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
-            self.child.stdin.write(json.dumps([target, owner]).encode() + b'\n')
-            self.child.stdin.flush()
             fd = self.child.stdout.fileno()
             os.set_blocking(fd, False)
             self.source = GLib.io_add_watch(fd, GLib.IO_IN | GLib.IO_HUP, self.read)
@@ -114,7 +122,6 @@ class Watch:
             raise
 
     def read(self, fd, condition):
-        import os
         try:
             data = os.read(fd, 65536)
             require(data)
@@ -124,10 +131,13 @@ class Watch:
                 raw, _, self.buffer = self.buffer.partition(b'\n')
                 self.receive(self, json.loads(raw))
             return True
+        except BlockingIOError:
+            return True
         except (OSError, ValueError, Refused):
             pass
         self.source = 0
         self.close()
+        self.lost(self)
         return False
 
     def close(self):
