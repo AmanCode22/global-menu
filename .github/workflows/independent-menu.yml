@@ -12,6 +12,7 @@ on:
     branches:
       - 'copilot/global-menu-independent-1.7'
       - 'main'
+      - 'phase7/**'
 permissions:
   contents: read
 jobs:
