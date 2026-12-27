@@ -166,6 +166,23 @@ local function closePanelForMenu(menu)
     end
 end
 
+-- Retire all data from the old stream before accepting another hello.
+local function retireMenu()
+    port, token = nil, nil
+    features = {}
+    pendingChunks = nil
+    noctalia.state.set("port", nil)
+    noctalia.state.set("token", nil)
+    noctalia.state.set("features", {})
+    noctalia.state.set("window", nil)
+    noctalia.state.set("desktop", false)
+    noctalia.state.set("desktopState", "unknown")
+    local empty = {app="", title="", source="none", tree={}}
+    closePanelForMenu(empty)
+    publish(empty)
+    noctalia.state.set("hudContext", nil)
+end
+
 -- send a command to the daemon (authenticated with the hello token)
 postCommand = function(body)
     if port == nil then return end
@@ -356,9 +373,8 @@ local function spawnDaemon()
         shq(pluginDir .. "/daemon/shortcuts/apps"),
         shq("amancode22/global-menu"))
     streamId = streamId + 1
-    pendingChunks = nil
-    noctalia.state.set("hudContext", nil)
     clearDiscovery("daemon_restart")
+    retireMenu()
     dismissedThrough = -1
     local current = streamId
     local ok = noctalia.runStream(cmd, function(line)
@@ -366,10 +382,7 @@ local function spawnDaemon()
         if line == "GLOBAL_MENU_STREAM_EXIT" then
             streamId = streamId + 1
             clearDiscovery("stream_exit")
-            publish({app="", title="", source="none", tree={}})
-            port, token = nil, nil
-            noctalia.state.set("port", nil)
-            noctalia.state.set("token", nil)
+            retireMenu()
             -- Leave restart timing and failure accounting to update().
             return
         end
@@ -387,7 +400,7 @@ end
 local function killDaemon()
     killed = true
     streamId = streamId + 1
-    noctalia.state.set("hudContext", nil)
+    retireMenu()
     local raw = noctalia.readFile(dataDir .. "/daemon.pid")
     if raw == nil then return end
     local pid = tonumber(tostring(raw):match("^%s*(%d+)"))
