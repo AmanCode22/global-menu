@@ -148,3 +148,155 @@ for i=1,3 do
 end
 assert(#streams==3 and errors==1 and state.port==nil)
 print("Service debug replay and bounded restart passed")
+
+-- Discovery Shield lifecycle in service.luau and rendering in shield.luau.
+local sState, sWatchers, sCfg, sSent, sNotifs, sErrs = {menu={windowId=1,app="app",appName="App",tree={{label="File"}}}}, {}, {accessible_menus=false, highlight_color="primary"}, {}, {}, {}
+local sStreams, sLayerCalls, sLayerShown, sSubCb = {}, {}, false, nil
+local sNow = 1000
+local function sSet(k,v)
+    sState[k]=v
+    for _,f in ipairs(sWatchers[k] or {}) do f(v) end
+end
+local function sWatch(k,f)
+    sWatchers[k]=sWatchers[k] or {}
+    table.insert(sWatchers[k], f)
+end
+local sApi = {
+    state={get=function(k) return sState[k] end, set=sSet, watch=sWatch},
+    getConfig=function(k) return sCfg[k] end,
+    getSetting=function() return nil end,
+    nowMs=function() return sNow end,
+    pluginDir=function() return "/plugin" end,
+    pluginDataDir=function() return "/data" end,
+    readFile=noop, log=noop,
+    outputs=function() return {{name="winit", width=960, height=720, scale=1.25}} end,
+    appIconPath=function() return "/icon.png" end,
+    setUpdateInterval=noop,
+    notify=function(t,m) table.insert(sNotifs, {t,m}) end,
+    notifyError=function(t,m) table.insert(sErrs, {t,m}) end,
+    json={encode=function(x) return x end, decode=function(x) return x end},
+    runStream=function(_,cb) table.insert(sStreams, cb); return true end,
+    runAsync=noop,
+    http=function(r) table.insert(sSent, r.body); return true end,
+    togglePanel=noop,
+    layer={
+        configure=function(id, props) table.insert(sLayerCalls, {"cfg", id, props}) end,
+        show=function(id) sLayerShown=true; table.insert(sLayerCalls, {"show", id}) end,
+        hide=function(id) sLayerShown=false; table.insert(sLayerCalls, {"hide", id}) end,
+    },
+    compositor={
+        subscribe=function(opts, cb)
+            assert(type(opts)=="table" and type(opts.events)=="table" and #opts.events>0)
+            sSubCb=cb
+            return true
+        end,
+    },
+}
+local shieldTree, shieldInterval = nil, nil
+local sApiShield = setmetatable({
+    setUpdateInterval=function(ms) shieldInterval=ms end,
+}, {__index=sApi})
+local function sEntry(name, extraApi)
+    local env = setmetatable({
+        noctalia=extraApi or sApi,
+        ui=ui,
+        layer={
+            render=function(t) shieldTree=t end,
+            outputName=function() return "winit" end,
+        },
+    }, {__index=_G})
+    local fn = assert(loadfile("entries/"..name..".luau","t",env))
+    return env, fn()
+end
+
+local svc = sEntry("service")
+local shd = sEntry("shield", sApiShield)
+assert(shieldInterval==1000 and not sLayerShown)
+local stream = sStreams[1]
+stream({type="hello", port=42, token="tok"})
+
+-- accessible_menus=false must ignore active discovery events.
+stream({type="discovery", state="active", generation=1, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="starting", detail="Preparing"})
+assert(not sLayerShown and sState.discovery==nil)
+
+-- Enable accessible_menus and emit indeterminate then determinate progress.
+sCfg.accessible_menus = true
+sCfg.highlight_color = "secondary"
+stream({type="discovery", state="active", generation=2, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="starting", detail="Preparing"})
+assert(sLayerShown and sState.discovery.generation==2 and shieldInterval==120)
+assert(shieldTree.width==960 and shieldTree.height==720, "shield root must use full output dimensions")
+
+-- Out-of-order older generation must be ignored.
+stream({type="discovery", state="active", generation=1, app="other", appName="Other", windowId=1, workspaceId=1, output="winit"})
+assert(sState.discovery.generation==2 and sState.discovery.app=="notion")
+
+-- Determinate event drops idle animation polling to 1000ms.
+stream({type="discovery", state="active", generation=2, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="inspecting", detail="Reading menu 3 of 6", current=3, total=6})
+assert(shieldInterval==1000 and sState.discovery.current==3 and sState.discovery.total==6)
+
+-- Find Cancel button on rendered card and verify accent propagation.
+local function findKey(node, key)
+    if type(node)~="table" then return nil end
+    if node.key==key then return node end
+    for _,ch in ipairs(node.children or {}) do
+        local hit = findKey(ch, key)
+        if hit then return hit end
+    end
+end
+local cancelBtn = findKey(shieldTree, "shield-cancel")
+assert(cancelBtn and type(cancelBtn.onClick)=="function", "Cancel button must be clickable")
+-- Click Cancel -> hides shield, marks gen 2 dismissed, posts cancelDiscovery.
+cancelBtn.onClick()
+assert(not sLayerShown and sState.discovery==nil)
+assert(sSent[#sSent].cmd=="cancelDiscovery" and sSent[#sSent].generation==2)
+
+-- Stale/dismissed generation 2 must NOT reopen shield.
+stream({type="discovery", state="active", generation=2, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="inspecting", detail="Late", current=4, total=6})
+assert(not sLayerShown and sState.discovery==nil)
+
+-- Completion toast for active gen 3.
+stream({type="discovery", state="active", generation=3, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
+assert(sLayerShown)
+stream({type="discovery", state="done", generation=3, app="notion", appName="Notion"})
+assert(not sLayerShown and #sNotifs==1 and sNotifs[1][2]:find("Notion", 1, true))
+
+-- Failure toast for active gen 4.
+stream({type="discovery", state="active", generation=4, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
+stream({type="discovery", state="failed", generation=4, app="notion", appName="Notion", reason="Timeout"})
+assert(not sLayerShown and #sErrs==1 and sErrs[1][2]:find("Timeout", 1, true))
+
+-- Workspace change via compositor.subscribe cancels active gen 5.
+assert(sSubCb ~= nil)
+stream({type="discovery", state="active", generation=5, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
+assert(sLayerShown)
+sSubCb({workspaceId=2})
+assert(not sLayerShown and sSent[#sSent].cmd=="cancelDiscovery" and sSent[#sSent].generation==5)
+
+-- Focus change clears active gen 6.
+stream({type="discovery", state="active", generation=6, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
+assert(sLayerShown)
+stream({type="menu", windowId=99, app="other", appName="Other", source="fallback", tree={{label="Window"}}, id=7})
+assert(not sLayerShown and sState.discovery==nil)
+
+-- Disabling accessible_menus clears active gen 7 and cancels daemon.
+stream({type="discovery", state="active", generation=7, app="other", appName="Other", windowId=99, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
+assert(sLayerShown)
+sCfg.accessible_menus = false
+svc.onConfigChanged()
+assert(not sLayerShown and sSent[#sSent-1].cmd=="cancelDiscovery" and sSent[#sSent-1].generation==7)
+
+-- Daemon heartbeat loss clears active gen 8.
+sCfg.accessible_menus = true
+stream({type="discovery", state="active", generation=8, app="other", appName="Other", windowId=99, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
+assert(sLayerShown)
+sNow = sNow + 20000
+svc.update()
+assert(not sLayerShown and sState.discovery==nil)
+
+-- onExit clears active gen 9.
+sStreams[#sStreams]({type="discovery", state="active", generation=9, app="other", appName="Other", windowId=99, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
+assert(sLayerShown)
+svc.onExit(nil, "shutdown")
+assert(not sLayerShown and sState.discovery==nil)
+
+print("Discovery Shield lifecycle and rendering passed")
