@@ -239,6 +239,7 @@ class GlobalMenuDaemon(object):
         self.access_busy = False
         self._variants = {}
         self._events = None
+        self._event_failures = 0
         self._event_refresh = 0
         self._workspace_socket = None
         self._workspaces = {}
@@ -691,6 +692,7 @@ class GlobalMenuDaemon(object):
 
     def resolve(self):
         self._stop_events()
+        self._event_failures = 0
         empty = self._empty_workspace
         if self._discovery is not None:
             self._cancel_discovery('window_changed')
@@ -940,21 +942,54 @@ class GlobalMenuDaemon(object):
                 index(node['children'], row['children'])
 
         index(menus, self.last_tree)
-        if owner and len(self._objects) <= 2048:
+        paths = self._objects.keys() | self._containers
+        if owner and len(paths) <= 4096 and all(len(path) <= 256 for path in paths):
             token = self.generation
             try:
-                self._events = state_events.Watch(self.target, owner,
-                    lambda watch, batch: self._apply_events(token, watch, batch))
+                self._events = state_events.Watch(self.target, owner, paths,
+                    lambda watch, batch: self._apply_events(token, watch, batch),
+                    lambda watch: self._events_lost(token, watch))
             except OSError:
-                self.trace('events_unavailable')
+                self._events_lost(token, None)
+
+    def _events_lost(self, token, watch):
+        if (token != self.generation or self._stopping or watch is not self._events
+                or self.source_name != 'atspi' or not self.config['accessibleMenus']):
+            return
+        self._stop_events()
+        self.trace('events_unavailable')
+        self._event_failures += 1
+        # The last snapshot may have missed a disable or a replacement.
+        # Keep the app menu available for explicit recovery, retire old keys.
+        self.last_tree, self.shortcut_actions = [], {}
+        self.revisions.clear()
+        self.status = 'Refresh required'
+        self.emit_current()
+        if self._event_failures > 2 or self.access_busy:
+            return
+
+        def retry():
+            if token != self.generation or self._stopping or self._events is not None:
+                return False
+            self._event_refresh = 0
+            if self.source_name == 'atspi' and not self.access_busy:
+                try:
+                    # Reprove the owner and re-read known routes before
+                    # attaching another listener. Never replay an action.
+                    self._read_states(False)
+                except (OSError, Refused):
+                    self.trace('events_unavailable')
+            return False
+
+        delay = (500, 2000)[self._event_failures - 1]
+        self._event_refresh = GLib.timeout_add(delay, retry)
 
     def _apply_events(self, token, watch, batch):
         if (watch is not self._events or token != self.generation or
                 self.source_name != 'atspi' or not self.config['accessibleMenus']):
             return
-        structural = batch['overflow'] and any(
-            path in self._objects or path in self._containers
-            for path, _, _ in batch['changes'])
+        # Only indexed objects enter the helper's bounded batch.
+        structural = batch['overflow']
         changed = False
         for path, field, value in batch['changes']:
             if field == 'structure':

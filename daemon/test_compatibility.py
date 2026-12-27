@@ -466,7 +466,7 @@ class Protocol(unittest.TestCase):
 class StateEvents(unittest.TestCase):
     def test_coalescing_ownership_and_overflow(self):
         from state_events import Batch
-        batch = Batch(':1.2')
+        batch = Batch(':1.2', ['/a'] + ['/' + str(i) for i in range(200)])
         self.assertFalse(batch.add(':1.3', '/a', 'StateChanged', 'checked', True))
         for i in range(500):
             batch.add(':1.2', '/a', 'StateChanged', 'checked', i % 2)
@@ -477,7 +477,7 @@ class StateEvents(unittest.TestCase):
         self.assertTrue(result['overflow'])
         self.assertEqual(len(result['changes']), 128)
 
-    def test_delta_without_traversal(self):
+    def live_menu(self):
         d = gmd.GlobalMenuDaemon('/unused', '')
         d.config['accessibleMenus'] = True
         d.emit_current = Mock()
@@ -488,17 +488,57 @@ class StateEvents(unittest.TestCase):
         d.target = (1, 'demo', 1, 'start')
         with patch.object(gmd.state_events, 'Watch') as watcher:
             d._watch_states(menus)
+        return d, watcher.return_value, watcher.call_args.args[2]
+
+    def test_document_burst_before_menu_disable(self):
+        d, watch, paths = self.live_menu()
+        batch = gmd.state_events.Batch(':1.2', paths)
+        for i in range(128):
+            batch.add(':1.2', f'/document/{i}', 'StateChanged', 'checked', True)
+        batch.add(':1.2', '/a', 'StateChanged', 'enabled', False)
+        with patch.object(gmd.GLib, 'timeout_add') as timer:
+            d._apply_events(0, watch, batch.drain())
+            self.assertFalse(d.last_tree[0]['children'][0]['enabled'])
+            for i in range(512):
+                batch.add(':1.2', f'/document/{i}', 'ChildrenChanged', 'add', 0)
+            self.assertEqual(batch.drain(), dict(changes=[], overflow=False))
+            timer.assert_not_called()
+        d.emit_current.assert_called_once()
+
+    def test_listener_exit_retires_rows_and_bounds_recovery(self):
+        d, watch, _ = self.live_menu()
+        d._read_states = Mock()
+        with patch.object(gmd.GLib, 'timeout_add', return_value=42) as timer:
+            d._events_lost(0, Mock())
+            timer.assert_not_called()
+            for _ in range(3):
+                d._events = watch
+                d._events_lost(0, watch)
+                self.assertFalse(d.last_tree or d.shortcut_actions)
+                self.assertEqual(d.status, 'Refresh required')
+                if d._event_refresh:
+                    timer.call_args.args[1]()
+            self.assertEqual(timer.call_count, 2)
+            self.assertEqual(d._read_states.call_count, 2)
+            # A queued callback from the previous focus must be inert.
+            d.generation += 1
+            d._read_states.reset_mock()
+            timer.call_args.args[1]()
+            d._read_states.assert_not_called()
+
+    def test_delta_without_traversal(self):
+        d, watch, _ = self.live_menu()
         batch = dict(changes=[['/a', 'enabled', False], ['/a', 'checked', True]], overflow=False)
-        d._apply_events(1, watcher.return_value, batch)
+        d._apply_events(1, watch, batch)
         d._apply_events(0, Mock(), batch)
         d.emit_current.assert_not_called()
         with patch.object(a, 'render', side_effect=AssertionError):
-            d._apply_events(0, watcher.return_value, batch)
+            d._apply_events(0, watch, batch)
         d.emit_current.assert_called_once()
         row = d.last_tree[0]['children'][0]
         self.assertTrue(row['toggleState'])
         self.assertFalse(row['enabled'])
-        self.assertNotIn(':1.2', json.dumps(a.persistent(menus)))
+        self.assertNotIn(':1.2', json.dumps(a.persistent([d.shortcut_actions[row['key']][0]])))
 
 
 if __name__ == '__main__':

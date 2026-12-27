@@ -155,6 +155,41 @@ class Node(dbus.service.Object):
         return index == 0
 
 
+class EventRegistry(dbus.service.Object):
+    registrations = 0
+
+    @dbus.service.method('org.a11y.atspi.Registry', in_signature='sass')
+    def RegisterEvent(self, event, properties, owner):
+        assert owner == self.connection.get_unique_name()
+        self.registrations += 1
+
+
+def listener(conn):
+    from compatibility import _start_time
+    from state_events import Watch
+    registry = EventRegistry(conn, '/org/a11y/atspi/registry')
+    target = [1, 'Test', os.getpid(), _start_time(os.getpid())]
+    received, lost = [], []
+    watch = Watch(target, conn.get_unique_name(), {'/button'},
+                  lambda _, batch: received.append(batch), lost.append)
+    try:
+        until(lambda: registry.registrations == 4)
+        for path in [f'/document/{i}' for i in range(128)] + ['/button']:
+            signal = dbus.lowlevel.SignalMessage(path, 'org.a11y.atspi.Event.Object',
+                                                'StateChanged')
+            signal.append('enabled', 0, 0, signature='sii')
+            conn.send_message(signal)
+        until(lambda: received)
+        assert received == [dict(changes=[['/button', 'enabled', False]], overflow=False)]
+        watch.child.kill()
+        until(lambda: lost)
+        assert lost == [watch] and watch.child.poll() is not None
+    finally:
+        watch.close()
+        registry.remove_from_connection()
+    print('Isolated listener filtered 128 document events, delivered disable and detected exit')
+
+
 def accessibility():
     from concurrent.futures import ThreadPoolExecutor
     from compatibility import Refused, require
@@ -178,6 +213,7 @@ def accessibility():
             else:
                 assert result.result()['menus'] is None
             assert objects[-1].calls == 1 + i // 2
+    listener(conn)
     for obj in objects:
         obj.remove_from_connection()
     conn.close()
