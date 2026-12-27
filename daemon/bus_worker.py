@@ -89,17 +89,19 @@ def access(target, learn, entry):
                     return menus
             # On passive warm load with multi-page cache, pick the page matching
             # the live selected ribbon tab if available and valid.
-            if not entry['reveal'] and cached_pages and any(n.get('surface') for n in entry['refresh']):
+            if not entry['reveal'] and any(n.get('surface') == 'tabs' for n in entry['refresh']):
                 try:
                     live_tab = session.live_ribbon_tab(entry['refresh'])
                 except (Refused, IndexError, dbus.exceptions.DBusException):
                     live_tab = None
                 if live_tab and live_tab in cached_pages:
-                    try:
-                        candidate = [dict(n) for n in cached_pages[live_tab]]
-                        return session.refresh(candidate, False)
-                    except (Refused, IndexError, dbus.exceptions.DBusException):
-                        pass
+                    candidate = session.refresh(cached_pages[live_tab], False)
+                    require(accessible.active_ribbon_tab(candidate) == live_tab)
+                    return candidate
+                # No matching page proof. Read only visible chrome, never
+                # substitute the last persisted page or cycle through tabs.
+                guard()
+                return session.learn_surfaces(list(session.walk()))
             return session.refresh(entry['refresh'], entry['reveal'])
         if isinstance(entry, dict):
             session.control(entry['accesskit'])

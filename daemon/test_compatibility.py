@@ -38,6 +38,23 @@ class Backend(unittest.TestCase):
         d.target = None
         d.config['accessibleMenus'] = True
 
+    def test_version_and_window_isolation(self):
+        one = Cache(self.d.data_dir, 'example', 'a' * 64)
+        two = Cache(self.d.data_dir, 'example', 'b' * 64)
+        one.write('Ready', tree())
+        self.assertIsNone(two.read())
+        self.assertEqual(one.read()['status'], 'Ready')
+        self.d.target = (1, 'example', 42, 'start')
+        self.d._remember(one)
+        one.write('Ready', [row('Edit')])
+        self.assertEqual(self.d._record(one)['menus'], tree())
+        self.d.target = (2, 'example', 42, 'start')
+        self.assertEqual(self.d._record(one)['menus'][0]['label'], 'Edit')
+        one.write('Cancelled')
+        self.d.target = (1, 'example', 42, 'start')
+        self.assertEqual(self.d._record(one)['status'], 'Cancelled')
+        self.assertEqual(two.read()['status'], 'Cancelled')
+
     def test_private_atomic(self):
         self.cache.write('Ready', tree())
         path = self.cache.path
