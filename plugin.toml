@@ -45,6 +45,13 @@ description_key = "settings.fallback_menus.description"
 default  = true
 
 [[setting]]
+key      = "available_menus_only"
+type     = "bool"
+label_key = "settings.available_menus_only.label"
+description_key = "settings.available_menus_only.description"
+default  = false
+
+[[setting]]
 key      = "highlight_color"
 type     = "select"
 label_key = "settings.highlight_color.label"
@@ -72,6 +79,31 @@ id    = "menubar"
 entry = "entries/widget.luau"
 
   [[widget.setting]]
+  key      = "logo_icon"
+  type     = "glyph"
+  label_key = "settings.logo_icon.label"
+  description_key = "settings.logo_icon.description"
+  default  = "brand-apple-filled"
+
+  [[widget.setting]]
+  key      = "logo_image"
+  type     = "file"
+  label_key = "settings.logo_image.label"
+  description_key = "settings.logo_image.description"
+  default  = ""
+  extensions = [".png", ".jpg", ".jpeg", ".webp", ".svg"]
+
+  [[widget.setting]]
+  key      = "icon_scale"
+  type     = "double"
+  label_key = "settings.icon_scale.label"
+  description_key = "settings.icon_scale.description"
+  default  = 1.0
+  min      = 0.1
+  max      = 2.0
+  step     = 0.1
+
+  [[widget.setting]]
   key      = "max_menus"
   type     = "int"
   label_key = "settings.max_menus.label"
@@ -88,6 +120,15 @@ entry = "entries/widget.luau"
   default  = 0
   min      = 0
   max      = 4000
+
+  [[widget.setting]]
+  key      = "menu_spacing"
+  type     = "int"
+  label_key = "settings.menu_spacing.label"
+  description_key = "settings.menu_spacing.description"
+  default  = 8
+  min      = 0
+  max      = 40
 
 [[panel]]
 id          = "menu"

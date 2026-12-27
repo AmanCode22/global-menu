@@ -1,5 +1,8 @@
 -- Load the real widget, panel and HUD in isolated environments.
 local state, watchers, config, bar, popup, request = {port=123,token="test"}, {}, {}, nil,nil,nil
+config.logo_icon = ""
+state.features = {toplevels=true, fullscreen=true}
+state.window = {}
 local vertical, width, height = false, 1000, 252
 local function set(k,v)
     state[k]=v
@@ -24,9 +27,15 @@ local api={
     togglePanel=function() panelEnv.onOpen() end,
     http=function(req) request=req.body return true end
 }
+local modules = {}
+local function localRequire(name)
+    local path = name:gsub("^%./", "")
+    if modules[path] == nil then modules[path] = assert(loadfile(path))() end
+    return modules[path]
+end
 local function entry(name)
-    local env=setmetatable({noctalia=api,ui=ui,
-        panel={render=function(x)popup=x end,close=function()
+    local env=setmetatable({noctalia=api,ui=ui,require=localRequire,
+        panel={render=function(x)popup=x end,setNeedsFrameTick=noop,close=function()
             assert(request, "panel closed before submitting command")
             panelEnv.onClose()
         end},
@@ -42,7 +51,7 @@ local function menu(id)
     for i,label in ipairs({"File","Edit","View","Tools","Window","Help"}) do
         t[i]={label=label,key=label,enabled=true,children={{label="Sub",children={{label="Cmd",key="key"..i,enabled=true}}}}}
     end
-    set("menu",{app="app",appName="Test",source="shortcut",tree=t,id=id})
+    set("menu",{app="app",appName="Test",source="shortcut",tree=t,id=id,windowId=7,epoch=1})
 end
 local function arrow()
     for _,v in ipairs(bar.children) do if v.key=="menu-more" then return v end end
@@ -97,7 +106,7 @@ local headings={}
 for i,label in ipairs(labels) do
     headings[i]={label=label,children={{label="Child",children={{label="Action",key="chrome"..i,enabled=true}}}}}
 end
-set("menu",{app="google-chrome",appName="Google Chrome",source="shortcut",tree=headings,id=3})
+set("menu",{app="google-chrome",appName="Google Chrome",source="shortcut",tree=headings,id=3,windowId=7,epoch=1})
 assert(arrow() and state.overflow.count==6 and state.overflow.total==3)
 assert(state.layoutDebug.used+36<=state.layoutDebug.budget and state.layoutDebug.budget<=576)
 arrow().onClick()

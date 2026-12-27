@@ -762,6 +762,10 @@ class GlobalMenuDaemon(object):
                                     if type(request.get(k)) in (int,float,bool)})
             return True
         if cmd == 'activate':
+            if self.source_name == 'fallback' and request.get('key') in (
+                    'Session  »  Suspend', 'Session  »  Restart', 'Session  »  Shut Down'):
+                if request.get('confirmed') is not True:
+                    return False
             if request.get('hud') is True:
                 wid = request.get('windowId')
                 if (type(wid) is not int or self.wayland is None or
@@ -840,13 +844,42 @@ class GlobalMenuDaemon(object):
             self.resolve()
             return True
         elif cmd == 'window':
-            if self.wayland and self.window is self.wayland.focused_window():
-                return bool(self.wayland.window_action(
-                        request.get('action', '')))
-            return False
+            if self.wayland is None or not self.wayland.has_toplevels():
+                return False
+            action = request.get('action', '')
+            if action == 'unminimize_all':
+                return bool(self.wayland.window_action(action))
+            window = self.window
+            if (window is None or window is not self.wayland.focused_window()
+                    or request.get('windowId') != window.wid):
+                return False
+            token = self.generation
+            target = self.target
+
+            def restored(remaining):
+                if token != self.generation or window is not self.window:
+                    return False
+                try:
+                    self._guard(token, target)
+                    if action in ('minimize', 'maximize'):
+                        require(self.wayland.window_action(action, expected=window), 'window_changed')
+                    else:
+                        require(self.wayland.window_action(action), 'window_action_failed')
+                except (Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
+                    if remaining and str(exc) in ('inactive', 'No focused application', 'probe_pending', 'ipc_unavailable'):
+                        GLib.timeout_add(50, restored, remaining - 1)
+                    elif request.get('requestId') is not None:
+                        self.out.line({'type': 'command-result', 'id': str(request['requestId']),
+                                       'label': request.get('label', 'Window action'), 'ok': False})
+                return False
+
+            GLib.timeout_add(80, restored, 20)
+            return True
         elif cmd == 'session':
-            return bool(self.fallback and self.fallback.execute(
-                    'session', request.get('action', '')))
+            action = request.get('action', '')
+            if action != 'lock' and request.get('confirmed') is not True:
+                return False
+            return bool(self.fallback and self.fallback.execute('session', action))
         elif cmd == 'ping':
             self.out.line({'type': 'pong'})
             return True
@@ -1253,7 +1286,7 @@ class GlobalMenuDaemon(object):
     def _guard(self, token, target, native_dispatch=False):
         require(token == self.generation, 'generation_changed')
         window = self.window
-        require(window and window is self.wayland.focused_window(), 'window_changed')
+        require(window and window is self.wayland.focused_window() and not self._empty_workspace, 'window_changed')
         # A popup can leave the foreign-toplevel activation bit stale.
         # Only an explicitly requested native D-Bus dispatch can use
         # independent compositor identity instead. Discovery and all
