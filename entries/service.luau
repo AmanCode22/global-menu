@@ -326,6 +326,13 @@ local function onLine(line)
         -- live state of the focused window (maximized/minimized/fullscreen);
         -- nil when no window is focused
         noctalia.state.set("window", msg.state)
+        local reliability = tostring(msg.desktopState or "unknown")
+        if reliability ~= "known" and reliability ~= "unknown" and
+                reliability ~= "stale" and reliability ~= "unsupported" then
+            reliability = "unknown"
+        end
+        noctalia.state.set("desktopState", reliability)
+        noctalia.state.set("desktop", features.toplevels == true and msg.desktop == true)
     elseif kind == "diagnostic" then
         log("diagnostic failure " .. tostring(msg.error) .. " errno " .. tostring(msg.errno))
     elseif kind == "fatal" then

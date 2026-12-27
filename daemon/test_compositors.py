@@ -142,6 +142,31 @@ class HandleGuard(unittest.TestCase):
         self.assertFalse(send())
 
 
+class WorkspaceCapabilities(unittest.TestCase):
+    def test_registry_records_capabilities_without_binding_unsupported_protocols(self):
+        from waybridge import WaylandBridge, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE
+        bridge = WaylandBridge()
+        try:
+            bridge._send = Mock(return_value=True)
+            for i, protocol in enumerate((EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE), 1):
+                bridge._on_global(bridge._pack_uint(i) + bridge._pack_string(protocol) + bridge._pack_uint(1))
+            self.assertTrue(bridge.capabilities()['extWorkspace'])
+            self.assertTrue(bridge.capabilities()['extToplevelList'])
+            bridge._send.assert_not_called()
+            bridge._enqueue('lost', None)
+            bridge.drain()
+            self.assertFalse(bridge.capabilities()['extWorkspace'])
+        finally:
+            bridge.stop()
+
+    def test_occupancy_adapter_retains_separate_target_evidence(self):
+        from waybridge import niri_desktop
+        windows = [dict(app_id='demo', title='Demo', workspace_id=1),
+                   dict(app_id='other', title='Other', workspace_id=2)]
+        target = ('demo', 'Demo')
+        self.assertEqual(niri_desktop(windows, [dict(id=1,is_focused=True)], target), (False, True))
+        self.assertEqual(niri_desktop(windows, [dict(id=2,is_focused=True)], target), (False, False))
+
 class NativeIPC(unittest.TestCase):
     def test_socket_reply_and_errors(self):
         with patch.dict(c.os.environ, {'NIRI_SOCKET': '/test'}), patch.object(

@@ -68,7 +68,7 @@ from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
 from resolver import Registrar, GtkProbe          # noqa: E402
 from shortcuts import ShortcutStore               # noqa: E402
-from waybridge import WaylandBridge               # noqa: E402
+from waybridge import WaylandBridge, query_workspace_desktop  # noqa: E402
 
 PROTOCOL = 1
 HEARTBEAT_MS = 4000
@@ -244,6 +244,11 @@ class GlobalMenuDaemon(object):
         self.last_tree = []
         self._app_names = {}
         self._last_window_state = None
+        self._last_desktop_state = None
+        self._workspace_sample = None
+        self._workspace_sample_rev = 0
+        self._workspace_sample_running = False
+        self._workspace_sample_timer = 0
 
         self.generation = 0
         self.status = ''
@@ -330,6 +335,7 @@ class GlobalMenuDaemon(object):
 
         self.wayland = WaylandBridge(on_focus=self._on_focus_changed,
                                      on_update=self._on_windows_changed,
+                                     on_disconnect=self._on_wayland_disconnected,
                                      log=self.log)
         if not self.wayland.start():
             self.wayland.stop()
@@ -354,6 +360,7 @@ class GlobalMenuDaemon(object):
         self._emit_hello()
         # publish the focused window's state (maximized/minimized/...)
         self._emit_window_state()
+        self._refresh_workspace_sample()
         # first resolve once things settle
         self._initial_id = GLib.timeout_add(600, self._initial_resolve)
         return True
@@ -382,6 +389,7 @@ class GlobalMenuDaemon(object):
 
     def _emit_hello(self):
         """The one-time handshake: port + private token for the HTTP API."""
+        caps = self.wayland.capabilities() if self.wayland is not None else {}
         self.out.line({
             'type': 'hello', 'protocol': PROTOCOL, 'debug': self.debug,
             'port': self._http_port,
@@ -391,6 +399,9 @@ class GlobalMenuDaemon(object):
                 'fullscreen': (self.wayland is not None and
                                self.wayland.has_toplevels() and
                                self.wayland.manager_version >= 2),
+                'extWorkspace': bool(caps.get('extWorkspace')),
+                'extToplevelList': bool(caps.get('extToplevelList')),
+                'workspaceAdapter': caps.get('workspaceAdapter'),
                 'wtype': self.keyer.available(),
                 'registrar': self.registrar.owned,
                 'shortcuts': len(self.store.mappings),
@@ -458,6 +469,10 @@ class GlobalMenuDaemon(object):
             self._workspace_socket = None
         self._workspaces.clear()
         self._focused_space = None
+        self._workspace_sample = None
+        self._workspace_sample_rev += 1
+        self._emit_window_state()
+        self._refresh_workspace_sample()
         if self._discovery is not None:
             self._cancel_discovery('workspace_tracking_lost')
             self.status = 'Interrupted'
@@ -523,6 +538,9 @@ class GlobalMenuDaemon(object):
         if ws is None:
             require(self._discovery is None)
             return
+        self._workspace_sample = None
+        self._workspace_sample_rev += 1
+        self._cancel_workspace_sample_timer()
         empty = ws['active_window_id'] is None
         moved = self._discovery and (
             ws['id'] != self._discovery['workspaceId'] or
@@ -533,6 +551,7 @@ class GlobalMenuDaemon(object):
             self.resolve()
         elif self.status == 'Shield placement unavailable' and self._tracked_placement(self.target):
             self._schedule_resolve()
+        self._emit_window_state()
 
     def _tracked_placement(self, target):
         ws = self._workspaces.get(self._focused_space)
@@ -548,21 +567,125 @@ class GlobalMenuDaemon(object):
 
     def _on_focus_changed(self, app_id, title):
         if self._ready:
+            self._workspace_sample_rev += 1
+            self._workspace_sample = None
             self._empty_workspace = False
             self.resolve()
+            self._refresh_workspace_sample()
+
+    def _on_wayland_disconnected(self):
+        # Resolve clears the Phase 6 generation, cancels discovery and retires
+        # readers. Never keep a detached handle as an action target.
+        self._workspace_sample_rev += 1
+        self._workspace_sample = None
+        self._cancel_workspace_sample_timer()
+        self._empty_workspace = True
+        if self._ready:
+            self.resolve()
+            self._emit_window_state()
 
     def _on_windows_changed(self):
+        self._workspace_sample_rev += 1
+        self._workspace_sample = None
         GLib.idle_add(self._emit_window_state)
+        self._refresh_workspace_sample()
+
+    def _workspace_event_snapshot(self):
+        if not getattr(self, '_workspace_watch', 0):
+            return None
+        return self._workspaces.get(self._focused_space)
+
+    def _cancel_workspace_sample_timer(self):
+        timer = getattr(self, '_workspace_sample_timer', 0)
+        if timer:
+            GLib.source_remove(timer)
+            self._workspace_sample_timer = 0
+
+    def _sample_provider(self):
+        bridge = self.wayland
+        if (not bridge or not bridge.has_toplevels() or self._workspace_event_snapshot() is not None):
+            return None
+        return getattr(bridge, 'workspace_provider', None)
+
+    def _refresh_workspace_sample(self):
+        # Phase 6's ordered workspace event stream wins when available.
+        # Optional occupancy queries supplement other compositors without
+        # replacing process/focus proof or touching the accessibility worker.
+        if getattr(self, '_stopping', False) or not getattr(self, '_ready', False):
+            return
+        provider = self._sample_provider()
+        if not provider:
+            self._cancel_workspace_sample_timer()
+            return
+        win = self.wayland.focused_window()
+        if win is not None and not win.activated:
+            if not self._workspace_sample_timer:
+                self._workspace_sample_timer = GLib.timeout_add(750, self._workspace_sample_tick)
+        else:
+            self._cancel_workspace_sample_timer()
+        if self._workspace_sample_running:
+            return
+        self._workspace_sample_running = True
+        rev = self._workspace_sample_rev
+        bridge = self.wayland
+
+        def work():
+            try:
+                result = query_workspace_desktop(provider)
+            except Exception:
+                result = None
+            GLib.idle_add(self._workspace_sample_answered, bridge, provider, rev, result)
+
+        threading.Thread(target=work, name='workspace-occupancy', daemon=True).start()
+
+    def _workspace_sample_tick(self):
+        win = self.wayland.focused_window() if self.wayland else None
+        if not self._sample_provider() or win is None or win.activated:
+            self._workspace_sample_timer = 0
+            return False
+        self._refresh_workspace_sample()
+        return True
+
+    def _workspace_sample_answered(self, bridge, provider, rev, result):
+        self._workspace_sample_running = False
+        if not self._ready or self._stopping or self.wayland is not bridge:
+            return False
+        if provider != self._sample_provider():
+            return False
+        if rev != self._workspace_sample_rev:
+            self._refresh_workspace_sample()
+            return False
+        self._workspace_sample = (provider, rev, result, time.monotonic())
+        if type(result) is bool and result != self._empty_workspace:
+            self._empty_workspace = result
+            self.resolve()
+        self._emit_window_state()
+        return False
 
     def _emit_window_state(self):
-        """Push focused-window state so the panel can reflect it live."""
+        """Publish explicit occupancy reliability separately from window state."""
         if self.wayland is None:
             return False
         state = self.wayland.window_state()
-        if state != self._last_window_state:
+        event = self._workspace_event_snapshot()
+        sample = getattr(self, '_workspace_sample', None)
+        if not self.wayland.has_toplevels():
+            state, desktop, reliability = None, False, 'unsupported'
+        elif event is not None:
+            desktop, reliability = event['active_window_id'] is None, 'known'
+        elif (sample is not None and sample[:2] == (self._sample_provider(), self._workspace_sample_rev)
+              and type(sample[2]) is bool and time.monotonic() - sample[3] <= 10):
+            desktop, reliability = sample[2], 'known'
+        else:
+            windows = tuple(self.wayland.toplevels.copy().values())
+            desktop = not any(not w.minimized or w.activated for w in windows)
+            reliability = 'stale' if sample else ('unknown' if self._sample_provider() else 'unsupported')
+        occupancy = (desktop, reliability)
+        if state != self._last_window_state or occupancy != getattr(self, '_last_desktop_state', None):
             self._last_window_state = dict(state) if state else None
-            self.out.line({'type': 'window', 'state':
-                           self._last_window_state})
+            self._last_desktop_state = occupancy
+            self.out.line({'type': 'window', 'state': self._last_window_state,
+                           'desktop': desktop, 'desktopState': reliability})
         return False
 
     def _heartbeat(self):
@@ -1578,6 +1701,7 @@ class GlobalMenuDaemon(object):
         if self._stopping:
             return
         self._stopping = True
+        self._cancel_workspace_sample_timer()
         self._stop_events()
         self._ready = False
         if self._discovery is not None:

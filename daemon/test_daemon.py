@@ -451,6 +451,8 @@ recording_dbus = types.SimpleNamespace(
     Interface=RecInterface,
     exceptions=types.SimpleNamespace(DBusException=DBusException))
 original_dbus = fallback.dbus
+original_which = fallback.shutil.which
+fallback.shutil.which = lambda name: None
 
 # suspend: system bus + the mandatory boolean argument
 calls = []
@@ -489,6 +491,7 @@ finally:
     fallback.dbus = original_dbus
 assert [c[1] for c in calls if c[0] == 'manager'] == ['Reboot', 'PowerOff'], calls
 assert [c[1] for c in calls if c[0] == 'bus'] == ['system', 'system'], calls
+fallback.shutil.which = original_which
 print('login1 session actions OK: system bus, correct methods/signatures')
 
 # --- GTK probe: app ids that are not valid object paths as they stand --------
