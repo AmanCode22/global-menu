@@ -196,6 +196,8 @@ local function onLine(line)
         -- live state of the focused window (maximized/minimized/fullscreen);
         -- nil when no window is focused
         noctalia.state.set("window", msg.state)
+        -- no toplevel activated: empty workspace or our popup has focus
+        noctalia.state.set("desktop", msg.desktop == true)
     elseif kind == "fatal" then
         noctalia.notifyError("Global Menu", tostring(msg.error or "daemon failed"))
         log("fatal: " .. tostring(msg.error))
@@ -294,6 +296,8 @@ function update()
 end
 
 function onConfigChanged()
+    -- the bar widget has no config hook of its own; this re-renders it
+    noctalia.state.set("configRev", noctalia.nowMs())
     if port == nil then return end
     postCommand(noctalia.json.encode({
         cmd = "config",

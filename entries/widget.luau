@@ -7,6 +7,11 @@
 -- a label opens (or switches, or closes) the shared popup panel, which
 -- reads the selection from the plugin state channel.
 
+-- entry chunks resolve require from the plugin root, not this folder
+local AppMenu = require("./entries/appmenu.luau")
+local Finder = require("./entries/finder.luau")
+local MenuTree = require("./entries/menutree.luau")
+
 local PANEL_ID = "amancode22/global-menu:menu"
 
 -- Corner radii follow the shell's roundness setting (shell.corner_radius_scale,
@@ -26,8 +31,8 @@ local function getRadius(baseRadius)
     return baseRadius
 end
 
--- Highlight appearance comes from two plugin settings; the defaults ("primary",
--- "tint") reproduce the original faint primary tint.
+-- The app name takes the highlight_color setting's role; the bar's pills
+-- tint on hover only, so the highlight_style setting applies to the popup.
 local ACCENT_ROLES = { primary = true, secondary = true, tertiary = true }
 
 local function accentRole()
@@ -36,33 +41,32 @@ local function accentRole()
     return "primary"
 end
 
-local function isSolid()
-    return noctalia.getConfig("highlight_style") == "solid"
-end
-
--- Fill of a lit element: a faint tint (alpha is the tint strength) or the solid role.
-local function litFill(alpha)
-    local role = accentRole()
-    if isSolid() then return role end
-    return role .. "/" .. alpha
-end
-
--- Text or glyph colour on a lit element.
-local function litForeground()
-    local role = accentRole()
-    if isSolid() then return "on_" .. role end
-    return role
-end
-
 -- reserved openMenu labels the popup panel understands
 local APP_MENU = "__app__"
 local OVERFLOW_MENU = "__overflow__"
+local FINDER_MENU = "__finder__"
+local LOGO_MENU = "__logo__"
+
+-- bar pill under the pointer (its ui key) and its tint
+local hoverKey = nil
+local HOVER_FILL = "on_surface/0.12"
 
 local data = nil        -- last published menu snapshot
 local openMenu = nil    -- what the panel shows: a menu label or a reserved one
 
--- a close+reopen round in flight (re-anchoring the popup under a newly
--- clicked label); if the reopen gets lost, update() tries once more
+-- "Finder" mode: no window is activated (an empty workspace). Our own popup
+-- also deactivates the app, but only while panelOpen is already set, so a
+-- desktop edge with the popup closed is trusted at once. After the popup
+-- closes the display is kept until the app's reactivation (or a fresh edge)
+-- decides; PANEL_CLOSE_GRACE_MS is only a backstop for when none arrives,
+-- e.g. Minimize from the popup with no other window to focus
+local PANEL_CLOSE_GRACE_MS = 1000
+local desktop = false
+local panelClosedAt = 0
+local finderShown = false
+
+-- a close+reopen round in flight (switching the popup to a newly clicked
+-- menu); if the reopen gets lost, update() tries once more
 local pendingReopenSince = nil
 local REOPEN_GRACE_MS = 800
 local TICK_MS = 250
@@ -73,7 +77,11 @@ local wheelSequence = tonumber(noctalia.state.get("menuScrollSequence")) or 0
 -- with conservative per-character estimates. Labels that would overflow
 -- move under a » button instead of being cut off by the bar edge.
 local PILL_PAD_H = 7        -- matches the pill padding below
-local PILL_GAP = 8          -- matches the row gap below
+-- space between pills; the menu_spacing widget setting, default 8
+local function pillGap()
+    local gap = tonumber(noctalia.getConfig("menu_spacing")) or 8
+    return math.clamp(gap, 0, 40)
+end
 local CHAR_NARROW = 7.4     -- average px per Latin character
 local CHAR_WIDE = 13.0      -- CJK / fullwidth codepoints
 local lastOverflowKey = nil
@@ -81,11 +89,28 @@ local lastOverflowKey = nil
 -- ---------------------------------------------------------------- helpers
 
 local function visibleMenus()
-    if data == nil or data.tree == nil then return {} end
+    -- the decorative Finder menus stay even with "Available menus only" on
+    local tree = finderShown and Finder.menus
+            or MenuTree.visible(data ~= nil and data.tree or nil,
+                                noctalia.getConfig("available_menus_only") == true)
+    if tree == nil then return {} end
+    if finderShown then
+        local labels = {}
+        for _, node in ipairs(tree) do labels[#labels + 1] = node.label end
+        return labels
+    end
+    if data ~= nil and (data.app or "") ~= "" then
+        -- every focused app gets a Window menu, like on macOS
+        tree = MenuTree.withWindow(tree, {})
+    end
     local labels = {}
-    for _, node in ipairs(data.tree) do
+    -- the app's own menu lives under the app-name pill; it stays a bar
+    -- label only when that pill is hidden
+    local mergeAppMenu = noctalia.getConfig("show_app_name") ~= false
+    for _, node in ipairs(tree) do
         if type(node) == "table" and node.separator ~= true and
-                node.label ~= nil and node.label ~= "" then
+                node.label ~= nil and node.label ~= "" and
+                not (mergeAppMenu and AppMenu.isAppMenu(node, data)) then
             table.insert(labels, node.label)
         end
     end
@@ -102,6 +127,7 @@ local function visibleMenus()
 end
 
 local function appName()
+    if finderShown then return "Finder" end
     if data == nil then return nil end
     if data.appName ~= nil and data.appName ~= "" then return data.appName end
     if data.app ~= nil and data.app ~= "" then return data.app end
@@ -118,6 +144,30 @@ local function focusedWindowKey(menu)
     local title = tostring(menu.title or "")
     if app == "" and title == "" then return nil end
     return app .. "\0" .. title
+end
+
+-- icon_scale widget setting: the logo glyph or image relative to the default
+-- glyph size, like the taskbar's Icon Scale. The bar's content scale is
+-- applied by the shell on top of the logical px returned here
+local LOGO_BASE_SIZE = 16   -- Noctalia's Style::baseGlyphSize
+local function logoSize()
+    local scale = math.clamp(tonumber(noctalia.getConfig("icon_scale")) or 1, 0.1, 2)
+    return math.max(1, math.round(LOGO_BASE_SIZE * scale))
+end
+
+-- the logo_icon widget setting; an empty value hides the logo
+local function logoIcon()
+    local name = noctalia.getConfig("logo_icon")
+    if name == nil then return "brand-apple-filled" end
+    name = tostring(name)
+    return name ~= "" and name or nil
+end
+
+-- the logo_image widget setting: a picture that replaces the glyph
+local function logoImage()
+    local path = noctalia.getConfig("logo_image")
+    if path == nil or tostring(path) == "" then return nil end
+    return tostring(path)
 end
 
 local function showAppName()
@@ -183,14 +233,17 @@ local function layoutLabels()
     if budget == nil then return menus, {} end
 
     local used = 0
+    if logoIcon() ~= nil or logoImage() ~= nil then
+        used = PILL_PAD_H * 2 + logoSize() + pillGap()
+    end
     if showAppName() and appName() ~= nil then
-        used = pillWidth(appName(), true) + PILL_GAP
+        used = used + pillWidth(appName(), true) + pillGap()
     end
 
     local visible = {}
     local overflow = {}
     for index, label in ipairs(menus) do
-        local w = pillWidth(label, false) + PILL_GAP
+        local w = pillWidth(label, false) + pillGap()
         if #visible > 0 and used + w > budget then
             for tail = index, #menus do
                 table.insert(overflow, menus[tail])
@@ -203,26 +256,50 @@ local function layoutLabels()
     return visible, overflow
 end
 
--- point the popup at a menu and make sure it is open. When it is already
--- open we close it and reopen right away, so the shell re-anchors it under
--- the freshly clicked label instead of leaving it where it was standing
-local function showMenu(label)
-    if pendingReopenSince ~= nil then
-        -- a reopen is still in flight; it will land showing this menu
-        openMenu = label
-        noctalia.state.set("openMenu", label)
-        return
-    end
-    local panelOpen = noctalia.state.get("panelOpen") == true
-    openMenu = label
-    noctalia.state.set("openMenu", label)
-    if not panelOpen then
-        noctalia.togglePanel(PANEL_ID)
+-- The popup's height fits its rows, and the shell sizes it from the tree the
+-- panel script rendered last. Opened straight away it would show the previous
+-- menu's height and then animate to the new one, so the panel renders the
+-- requested menu first (prepareMenu) and acknowledges (panelPrepared); only
+-- then is the popup opened. Before the panel script has ever run there is no
+-- one to answer, so the very first open goes ahead at once.
+local PREPARE_TIMEOUT_MS = 200
+local prepareSeq = 0
+local pendingOpen = nil   -- { seq, since } while waiting for panelPrepared
+
+local function toggleMenuPanel()
+    noctalia.togglePanel(PANEL_ID)
+end
+
+local function openPrepared()
+    if pendingOpen == nil then return end
+    pendingOpen = nil
+    if noctalia.state.get("panelOpen") ~= true then
+        toggleMenuPanel()
         return
     end
     pendingReopenSince = noctalia.nowMs()
     noctalia.togglePanel(PANEL_ID)     -- close it where it stands...
-    noctalia.togglePanel(PANEL_ID)     -- ...and reopen anchored at this click
+    toggleMenuPanel()                   -- ...and reopen for the newly selected menu
+end
+
+-- point the popup at a menu and make sure it is open. When it is already
+-- open, close and reopen it so the panel refreshes its content.
+local function showMenu(label)
+    openMenu = label
+    noctalia.state.set("openMenu", label)
+    if pendingReopenSince ~= nil then
+        -- a reopen is still in flight; it will land showing this menu
+        return
+    end
+    pendingOpen = { since = noctalia.nowMs() }
+    if noctalia.state.get("panelReady") ~= true then
+        openPrepared()
+        return
+    end
+    -- unique across widget instances (one per bar) and widget rebuilds
+    prepareSeq = prepareSeq + 1
+    pendingOpen.token = tostring(noctalia.nowMs()) .. "-" .. tostring(prepareSeq)
+    noctalia.state.set("prepareMenu", pendingOpen.token)
 end
 
 -- clicking a label: open the panel, switch its menu, or close it again
@@ -252,12 +329,32 @@ end
 -- own menu (About, Minimize, Maximize, Resize, Quit), or closes the popup
 -- when that menu is already showing
 local function openOrToggle()
+    local target = finderShown and FINDER_MENU or APP_MENU
     local panelOpen = noctalia.state.get("panelOpen") == true
-    if panelOpen and openMenu == APP_MENU then
+    if panelOpen and openMenu == target then
         noctalia.togglePanel(PANEL_ID)          -- closes the popup
         return
     end
-    showMenu(APP_MENU)
+    showMenu(target)
+end
+
+-- returns true when the Finder state flipped; fresh = desktop just turned on
+local function updateFinder(fresh)
+    local was = finderShown
+    if not desktop then
+        finderShown = false
+    elseif data ~= nil and (data.app == nil or data.app == "") then
+        -- no focused window at all (its last window closed): no ambiguity
+        finderShown = true
+    elseif noctalia.state.get("panelOpen") ~= true and (fresh or
+            noctalia.nowMs() - panelClosedAt >= PANEL_CLOSE_GRACE_MS) then
+        finderShown = true
+    end
+    if was ~= finderShown then
+        -- the popup reads this to show the Finder menus, not the stale app's
+        noctalia.state.set("finder", finderShown)
+    end
+    return was ~= finderShown
 end
 
 function onClick()
@@ -288,7 +385,9 @@ end
 local function render()
     refreshRadiusScale()
     local name = appName()
-    if data == nil or (name == nil and #visibleMenus() == 0) then
+    local logo = logoIcon()
+    local logoImg = logoImage()
+    if logo == nil and logoImg == nil and name == nil and #visibleMenus() == 0 then
         barWidget.setVisible(false)
         pendingReopenSince = nil
         if openMenu ~= APP_MENU then
@@ -299,77 +398,75 @@ local function render()
     end
 
     local container = barWidget.isVertical() and ui.column or ui.row
-    local panelOpen = noctalia.state.get("panelOpen") == true
     local visible, overflow = layoutLabels()
     local children = {}
 
-    if showAppName() then
-        local tooltip = data.title
-        if tooltip == nil or tooltip == "" then tooltip = name end
-        -- The app name lights up while its own menu (or the About view) is open.
-        local appActive = panelOpen and
-                (openMenu == APP_MENU or openMenu == "__about__")
-        table.insert(children, ui.row({
-            key = "app-name",
+    -- a bar pill: hover tints its background like macOS; opening a menu
+    -- changes nothing, so text keeps its normal color
+    local function pill(key, onClick, tooltip, child, active, hoverMenu)
+        return ui.row({
+            key = key,
             gap = 0,
             align = "center",
             paddingH = PILL_PAD_H,
             radius = getRadius(6),
-            fill = appActive and litFill("0.16") or nil,
-            onClick = function() openOrToggle() end,
+            fill = active and litFill("0.16")
+                    or (hoverKey == key and HOVER_FILL or nil),
+            onClick = onClick,
             onHover = function(state)
-                if state == "true" then onMenuHover(APP_MENU) end
+                if state == "true" then
+                    hoverKey = key
+                    if hoverMenu ~= nil then onMenuHover(hoverMenu) end
+                elseif hoverKey == key then
+                    hoverKey = nil
+                else
+                    return
+                end
+                render()
             end,
             tooltip = tooltip,
-        }, {
-            ui.label({
-                text = name,
-                fontWeight = "bold",
-                color = appActive and litForeground() or accentRole(),
-            }),
-        }))
+        }, { child })
+    end
+
+    local panelOpen = noctalia.state.get("panelOpen") == true
+
+    if logo ~= nil or logoImg ~= nil then
+        -- the system menu (About This PC), like the Apple menu on macOS;
+        -- a custom image wins over the glyph
+        local mark = logoImg ~= nil
+                and ui.image({ path = logoImg, width = logoSize(), height = logoSize(),
+                               fit = "contain" })
+                or ui.glyph({ name = logo, size = logoSize(), color = "on_surface" })
+        table.insert(children, pill("logo", function() onMenuClick(LOGO_MENU) end,
+                "About This PC", mark))
+    end
+
+    if showAppName() then
+        local tooltip = not finderShown and data ~= nil and data.title or nil
+        if tooltip == nil or tooltip == "" then tooltip = name end
+        local appActive = panelOpen and
+                (openMenu == APP_MENU or openMenu == FINDER_MENU or
+                 openMenu == "__about__")
+        table.insert(children, pill("app-name", function() openOrToggle() end, tooltip,
+                ui.label({ text = name, fontWeight = "bold",
+                           color = appActive and litForeground() or accentRole() }),
+                appActive, APP_MENU))
     end
 
     for index, label in ipairs(visible) do
-        -- the menu whose popup is open gets its own lit pill, so the bar
-        -- always shows which dropdown belongs to which label
         local active = panelOpen and openMenu == label
-        table.insert(children, ui.row({
-            key = "menu-" .. tostring(index) .. "-" .. label,
-            gap = 0,
-            align = "center",
-            paddingH = PILL_PAD_H,
-            radius = getRadius(6),
-            fill = active and litFill("0.16") or nil,
-            onClick = function() onMenuClick(label) end,
-            onHover = function(state)
-                if state == "true" then onMenuHover(label) end
-            end,
-            tooltip = label,
-        }, {
-            ui.label({ text = label,
-                       color = active and litForeground() or nil }),
-        }))
+        local key = "menu-" .. tostring(index) .. "-" .. label
+        table.insert(children, pill(key, function() onMenuClick(label) end, label,
+                ui.label({ text = label,
+                           color = active and litForeground() or "on_surface" }),
+                active, label))
     end
 
     if #overflow > 0 then
         -- everything that did not fit stays reachable under »
-        local moreActive = panelOpen and openMenu == OVERFLOW_MENU
-        table.insert(children, ui.row({
-            key = "menu-more",
-            gap = 0,
-            align = "center",
-            paddingH = PILL_PAD_H,
-            radius = getRadius(6),
-            fill = moreActive and litFill("0.16") or nil,
-            onClick = function() onMenuClick(OVERFLOW_MENU) end,
-            tooltip = "More menus",
-        }, {
-            ui.glyph({
-                name = "chevrons-right", size = 14,
-                color = moreActive and litForeground() or "on_surface/0.6",
-            }),
-        }))
+        table.insert(children, pill("menu-more", function() onMenuClick(OVERFLOW_MENU) end,
+                "More menus",
+                ui.glyph({ name = "chevrons-right", size = 14, color = "on_surface/0.6" })))
     end
 
     -- publish the overflowed labels for the panel's » surface
@@ -380,7 +477,7 @@ local function render()
     end
 
     barWidget.setVisible(true)
-    barWidget.render(container({ gap = PILL_GAP, align = "center" }, children))
+    barWidget.render(container({ gap = pillGap(), align = "center" }, children))
 end
 
 -- ------------------------------------------------------------- wiring
@@ -389,7 +486,6 @@ noctalia.state.watch("menu", function(value)
     local previousWindow = focusedWindowKey(data)
     local nextWindow = focusedWindowKey(value)
     data = value
-
     if previousWindow ~= nextWindow then
         -- A selection belongs to the window that created it. Do not carry it
         -- into another window, even if both applications have a menu named File.
@@ -398,10 +494,11 @@ noctalia.state.watch("menu", function(value)
             openMenu = APP_MENU
             noctalia.state.set("openMenu", APP_MENU)
         end
-    elseif data ~= nil then
+    end
+    updateFinder()   -- an emptied focus (last window closed) means Finder
+    if data ~= nil then
         -- A refreshed tree for the same window may remove its selected menu.
-        if openMenu ~= APP_MENU and openMenu ~= OVERFLOW_MENU and
-                openMenu ~= "__about__" then
+        if openMenu == nil or openMenu:sub(1, 2) ~= "__" then
             local known = false
             for _, label in ipairs(visibleMenus()) do
                 if label == openMenu then
@@ -429,13 +526,39 @@ end)
 noctalia.state.watch("panelOpen", function(value)
     if value == true then
         pendingReopenSince = nil
+    else
+        panelClosedAt = noctalia.nowMs()
     end
     render()
+end)
+
+-- a plugin setting changed (the service bumps this): re-render with it
+noctalia.state.watch("configRev", function(_value)
+    render()
+end)
+
+noctalia.state.watch("desktop", function(value)
+    local now = value == true
+    local fresh = now and not desktop
+    desktop = now
+    if updateFinder(fresh) then render() end
+end)
+
+-- the panel rendered the requested menu: open it now at its final height
+noctalia.state.watch("panelPrepared", function(value)
+    if pendingOpen ~= nil and pendingOpen.token ~= nil and value == pendingOpen.token then
+        openPrepared()
+    end
 end)
 
 -- self-healing for the close+reopen round: if the reopen request was lost
 -- the popup would stay closed, so try exactly once more after a grace period
 function update()
+    if desktop ~= finderShown and updateFinder() then render() end
+    -- backstop for a lost panelPrepared: open anyway rather than never
+    if pendingOpen ~= nil and noctalia.nowMs() - pendingOpen.since > PREPARE_TIMEOUT_MS then
+        openPrepared()
+    end
     if pendingReopenSince == nil then return end
     if data == nil or (appName() == nil and #visibleMenus() == 0) then
         pendingReopenSince = nil
@@ -447,10 +570,18 @@ function update()
     end
     if noctalia.nowMs() - pendingReopenSince > REOPEN_GRACE_MS then
         pendingReopenSince = nil
-        noctalia.togglePanel(PANEL_ID)
+        toggleMenuPanel()
     end
 end
 
 noctalia.setUpdateInterval(TICK_MS)
 
+-- state.watch only reports later changes, and the shell rebuilds this
+-- widget on every settings change; start from what the service already
+-- published so the bar does not go blank until the next focus change
+data = noctalia.state.get("menu")
+openMenu = noctalia.state.get("openMenu")
+desktop = noctalia.state.get("desktop") == true
+updateFinder(desktop)
+noctalia.state.set("finder", finderShown)
 render()
