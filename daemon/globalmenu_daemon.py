@@ -462,8 +462,10 @@ class GlobalMenuDaemon(object):
         if ws is None:
             return
         empty = ws['active_window_id'] is None
-        moved = self._discovery and (ws['id'], ws['output']) != (
-            self._discovery['workspaceId'], self._discovery['output'])
+        moved = self._discovery and (
+            ws['id'] != self._discovery['workspaceId'] or
+            ws['output'] != self._discovery['output'] or
+            ws['active_window_id'] != self._discovery.get('niriWindowId', ws['active_window_id']))
         if empty != self._empty_workspace or moved:
             self._empty_workspace = empty
             self.resolve()
@@ -1051,8 +1053,17 @@ class GlobalMenuDaemon(object):
         def guard():
             self._guard(token, target)
             if expected_ws is not None:
-                require(window_placement(target) == (expected_ws, discovery_meta['output']),
-                        'workspace_changed')
+                # _guard already proves live focus, PID and process start.
+                # Use the ordered workspace stream when available. Requery
+                # explicitly if no initial snapshot has arrived.
+                ws = self._workspaces.get(self._focused_space)
+                if ws is None:
+                    placement = window_placement(target)
+                else:
+                    require(ws['active_window_id'] == target[0], 'workspace_changed')
+                    placement = ws['id'], ws['output']
+                require(placement == (expected_ws, discovery_meta['output'])
+                        and self._discovery is discovery_meta, 'workspace_changed')
 
         def on_progress(info):
             if token != self.generation or not discovery_meta:
@@ -1091,10 +1102,16 @@ class GlobalMenuDaemon(object):
         except Exception as exc:
             self.trace('access_error', error=type(exc).__name__)
             status = 'Discovery failed' if cache else 'Refresh required'
-        replace_surface = bool(not cache and menus and (
-            (isinstance(entry, list) and entry and entry[0].get('surface') in ('tabs', 'strip')) or
-            (isinstance(entry, dict) and (entry.get('reveal') or entry.get('structural')) and
-             any(n.get('surface') for n in entry.get('refresh', [])))))
+        replace_surface = False
+        if not cache and menus and entry:
+            if isinstance(entry, (list, tuple)):
+                # render() retains tuples until the worker's JSON boundary.
+                replace_surface = entry[0].get('surface') in ('tabs', 'strip')
+            elif isinstance(entry, dict) and entry.get('refresh'):
+                page = accessible.active_ribbon_tab(menus)
+                replace_surface = bool(entry.get('structural') or
+                    (entry.get('reveal') and any(n.get('surface') for n in menus)) or
+                    (page and page not in entry.get('pages', {})))
         GLib.idle_add(self._access_done, token, cache, status, menus, replace_surface)
 
     def _access_done(self, token, cache, status, menus, replace_surface=False):
@@ -1146,8 +1163,10 @@ class GlobalMenuDaemon(object):
                         pages.pop(tab_key, None)
                         pages[tab_key] = saved
                     c.write('Ready', saved, pages=pages or None)
-                if cache or replace_surface:
-                    self._remember(cache or c)
+                if cache:
+                    self._remember(cache)
+                elif replace_surface:
+                    self._remember(c)
                 self._show_accessible(menus)
                 self._watch_states(menus)
             elif not cache and self.source_name == 'atspi' and status == 'Ready':
@@ -1330,7 +1349,10 @@ class GlobalMenuDaemon(object):
                 report_failure(type(exc).__name__)
             return False
 
-        GLib.timeout_add(250 if self.source_name == 'shortcut' else 80, restored, 14)
+        # Nested Niri can take a full second to return activation after
+        # the popup closes. Wait for proof, never retry a dispatched command.
+        GLib.timeout_add(250 if self.source_name == 'shortcut' else 80, restored,
+                         36 if self.source_name in ('shortcut', 'atspi') else 14)
         return True
 
     def _dispatch(self, key):

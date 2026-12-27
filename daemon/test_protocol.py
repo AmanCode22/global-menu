@@ -484,6 +484,27 @@ class Wire(unittest.TestCase):
         self.assertEqual(menus[1]['children'][0]['label'], 'Resource Usage')
         self.assertNotIn('Private', str(menus))
 
+    def test_localized_nested_dropdown(self):
+        b = self.b
+        b.objects['frame']['children'] = ['tabs', 'page']
+        b.add('tabs', 38, 'Ruban', ['first','second'])
+        b.add('first', 37, 'Accueil', state=ACTIVE | {23})
+        b.add('second', 37, 'Insérer')
+        b.add('page', 39, '', ['outer'])
+        b.add('outer', 39, 'Format', ['inner'])
+        b.add('inner', 39, 'Police', ['combo'])
+        b.add('combo', 11, 'Taille', action='expand')
+        menus = self.s.learn()
+        actions = {}
+        a.render(menus, actions)
+        chain = next(c for c in actions.values() if c[-1]['label'] == 'Taille')
+        self.s.activate(chain)
+        self.assertEqual(b.events, ['combo'])
+        b.objects['combo']['state'].add(10)
+        self.assertRaises(Refused, self.s.activate, chain)
+        self.assertEqual(b.events, ['combo'])
+        self.assertNotIn('Taille', json.dumps(a.persistent(menus)))
+
     def test_structural_ribbon_groups_and_disabled_controls(self):
         b = self.b
         b.objects['root']['children'] = ['frame']
