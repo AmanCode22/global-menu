@@ -29,7 +29,12 @@ local function postCommand(body)
 end
 
 local function trim(text)
-    return (tostring(text or ""):match("^%s*(.-)%s*$"))
+    local s = tostring(text or "")
+    local len = #s
+    if len == 0 then return s end
+    local first, last = s:byte(1), s:byte(len)
+    if first > 32 and last > 32 then return s end
+    return (s:match("^%s*(.-)%s*$"))
 end
 
 function M.label(node)
@@ -52,7 +57,8 @@ function M.hasChildren(node)
     return type(node.children) == "table" and #node.children > 0
 end
 
--- every enabled leaf below nodes, in menu order (avoids per-node table.clone)
+-- every enabled leaf below nodes, in menu order (avoids per-node table.clone
+-- and precomputes lowercase search strings once outside per-keystroke scoring)
 local function flatten(nodes, path, out, source)
     for _, node in ipairs(nodes or {}) do
         if M.usable(node, source) then
@@ -63,9 +69,13 @@ local function flatten(nodes, path, out, source)
                 flatten(node.children, path, out, source)
                 if label ~= "" then path[depth + 1] = nil end
             elseif label ~= "" then
+                local p = #path > 0 and table.concat(path, M.SEP) or ""
+                local labelLower = label:lower()
                 table.insert(out, {
                     label = label,
-                    path = table.concat(path, M.SEP),
+                    labelLower = labelLower,
+                    path = p,
+                    hay = p ~= "" and (labelLower .. " " .. p:lower()) or labelLower,
                     key = tostring(node.key or node.label or ""),
                     accel = node.accelLabel,
                     checked = node.toggleState == true and
@@ -80,8 +90,8 @@ end
 -- every word of the query must appear in the label or the path; matches
 -- in the label rank above matches only in the path
 local function score(item, words, query)
-    local label = item.label:lower()
-    local hay = label .. " " .. item.path:lower()
+    local label = item.labelLower or item.label:lower()
+    local hay = item.hay or (label .. " " .. item.path:lower())
     for _, word in ipairs(words) do
         if hay:find(word, 1, true) == nil then return nil end
     end
@@ -123,13 +133,47 @@ function M.message(query, title, subtitle)
     } })
 end
 
+-- Cache the last published menu snapshot via state.watch so onQuery never
+-- has to deep-clone menu.tree from host state on every keystroke. Activation
+-- always re-reads live host state so cached rows cannot dispatch stale actions.
+local flatCacheKey, flatCacheItems, flatCacheTree = nil, nil, nil
+local watchedMenu, watchedFinder = nil, nil
+local watchReady = false
+
+local function invalidateFlatCache()
+    flatCacheKey, flatCacheItems, flatCacheTree = nil, nil, nil
+end
+
+local function ensureWatches()
+    if watchReady then return end
+    watchReady = true
+    if noctalia ~= nil and noctalia.state ~= nil and noctalia.state.watch ~= nil then
+        pcall(noctalia.state.watch, "menu", function(value)
+            watchedMenu = value
+            invalidateFlatCache()
+        end)
+        pcall(noctalia.state.watch, "finder", function(value)
+            watchedFinder = value == true
+        end)
+        watchedMenu = noctalia.state.get("menu")
+        watchedFinder = noctalia.state.get("finder") == true
+    end
+end
+
 -- the focused app's menu snapshot, or nil after showing why there is none
 function M.currentMenu(query)
-    local menu = noctalia.state.get("menu")
+    ensureWatches()
+    local menu = watchReady and watchedMenu or noctalia.state.get("menu")
+    local finder = watchReady and watchedFinder or (noctalia.state.get("finder") == true)
+    if menu == nil and noctalia.state ~= nil and noctalia.state.get ~= nil then
+        -- Fallback when a host or test never fired state.watch.
+        menu = noctalia.state.get("menu")
+        watchedMenu = menu
+    end
     local app = type(menu) == "table" and (menu.appName or menu.app) or nil
     -- on an empty desktop the bar widget shows Finder ("finder" state) while
     -- the snapshot still holds the last app's menu: never activate into it
-    if noctalia.state.get("finder") == true or type(menu) ~= "table" or
+    if finder == true or type(menu) ~= "table" or
             type(menu.tree) ~= "table" or menu.source == nil or
             menu.source == "none" then
         M.message(query, "No menu for this window", app)
@@ -138,7 +182,12 @@ function M.currentMenu(query)
     return menu
 end
 
-local flatCacheKey, flatCacheItems = nil, nil
+-- Public helper for tests/maintenance when a menu snapshot is replaced.
+function M.invalidateCache()
+    invalidateFlatCache()
+    watchedMenu = nil
+    watchedFinder = nil
+end
 
 local function getFlattened(menu, nodes, basePath, source)
     local isRoot = nodes == menu.tree and (basePath == nil or #basePath == 0)
@@ -146,11 +195,12 @@ local function getFlattened(menu, nodes, basePath, source)
         local cacheKey = tostring(menu.epoch or "") .. ":" ..
                 tostring(menu.windowId or "") .. ":" ..
                 tostring(menu.id or "") .. ":" .. source
-        if cacheKey == flatCacheKey and flatCacheItems ~= nil then
+        -- Invalidate if either metadata or table identity changed.
+        if cacheKey == flatCacheKey and flatCacheTree == nodes and flatCacheItems ~= nil then
             return flatCacheItems
         end
         local items = flatten(nodes, {}, {}, source)
-        flatCacheKey, flatCacheItems = cacheKey, items
+        flatCacheKey, flatCacheItems, flatCacheTree = cacheKey, items, nodes
         return items
     end
     local path = basePath and table.clone(basePath) or {}
@@ -161,29 +211,43 @@ end
 -- best match first; shows a message when nothing matches
 function M.search(query, menu, nodes, basePath, text)
     text = trim(text):lower()
+    local source = menu.source or ""
+    local items = getFlattened(menu, nodes, basePath, source)
+
+    if text == "" then
+        local rows = {}
+        local limit = math.min(#items, MAX_RESULTS)
+        for i = 1, limit do
+            rows[i] = M.leafRow(menu, items[i], true)
+        end
+        if #rows == 0 then
+            M.message(query, "No matching menu item", menu.appName or menu.app)
+            return
+        end
+        launcher.setResults(query, rows)
+        return
+    end
+
     local words = {}
     for word in text:gmatch("%S+") do table.insert(words, word) end
 
-    local source = menu.source or ""
     local matches = {}
-    for index, item in ipairs(getFlattened(menu, nodes, basePath, source)) do
+    for index, item in ipairs(items) do
         local s = score(item, words, text)
         if s ~= nil then
             table.insert(matches, { item = item, score = s, order = index })
         end
     end
-    -- stable: best score first, then menu order; empty query is already ordered
-    if text ~= "" then
-        table.sort(matches, function(a, b)
-            if a.score ~= b.score then return a.score > b.score end
-            return a.order < b.order
-        end)
-    end
+    -- stable: best score first, then menu order
+    table.sort(matches, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.order < b.order
+    end)
 
     local rows = {}
-    for i, match in ipairs(matches) do
-        if i > MAX_RESULTS then break end
-        table.insert(rows, M.leafRow(menu, match.item, true))
+    local limit = math.min(#matches, MAX_RESULTS)
+    for i = 1, limit do
+        rows[i] = M.leafRow(menu, matches[i].item, true)
     end
     if #rows == 0 then
         M.message(query, "No matching menu item", menu.appName or menu.app)

@@ -230,24 +230,81 @@ assert(#posted==3 and posted[3].menuId==12 and posted[3].windowId==23)
 set("finder",true)
 hud.activate(hud.leafRow(store.menu,item,true).id)
 assert(#posted==3,"Finder must never dispatch to the previous app")
--- Regression: hud.search() must not clone state.menu once per node (CPU budget crash on Chrome).
+-- Regression: hud.search() must stay fast up to 1000 nodes, never clone state.menu
+-- per node, invalidate on any menu/state change, and refuse stale activations.
 set("finder",false)
-local bigChildren={}
-for i=1,120 do bigChildren[i]=leaf("Action "..i,"act-"..i) end
-local bigTree={{label="Big",children=bigChildren}}
+local function makeLargeMenu(count, id, wid, epoch, toggleState, accel, enabled)
+    local tree = {}
+    for m = 1, 10 do
+        local ch = {}
+        local per = math.floor(count / 10)
+        for i = 1, per do
+            local idx = (m - 1) * per + i
+            ch[i] = {
+                label = "Action " .. idx,
+                key = "act-" .. idx,
+                enabled = (enabled ~= false) and (idx ~= 9),
+                accelLabel = accel or ((idx == 42) and "Ctrl+K" or ""),
+                toggleType = (idx == 42) and "check" or "",
+                toggleState = (idx == 42) and (toggleState == true) or false,
+            }
+        end
+        tree[m] = { label = "Group " .. m, children = ch }
+    end
+    return { app = "bench", appName = "Bench", source = "dbusmenu",
+             epoch = epoch or 1, windowId = wid or 23, id = id, tree = tree }
+end
 local hudRows = nil
 launcher = { setResults = function(_, rows) hudRows = rows end }
-local menuReads=0
-local origGet=noctalia.state.get
-noctalia.state.get=function(k)
-    if k=="menu" then menuReads=menuReads+1 end
+local menuReads = 0
+local origGet = noctalia.state.get
+noctalia.state.get = function(k)
+    if k == "menu" then menuReads = menuReads + 1 end
     return origGet(k)
 end
-set("menu",snapshot(13,"shortcut",bigTree))
-menuReads=0
-hud.search("action 42",store.menu,bigTree,{},"action 42")
-noctalia.state.get=origGet
-assert(menuReads<=1,"hud.search must not read state.menu per node (got "..menuReads..")")
-assert(type(hudRows)=="table" and #hudRows==1 and hudRows[1].title:find("Action 42",1,true))
+for _, size in ipairs({100, 250, 500, 1000}) do
+    local snap = makeLargeMenu(size, 20 + size, 23, 1, false, "Ctrl+K", true)
+    set("menu", snap)
+    local m = hud.currentMenu("action 42")
+    assert(m ~= nil)
+    menuReads = 0
+    local t0 = os.clock()
+    hud.search("action 42", m, m.tree, {}, "action 42")
+    local coldMs = (os.clock() - t0) * 1000
+    t0 = os.clock()
+    hud.search("action 42", m, m.tree, {}, "action 42")
+    local warmMs = (os.clock() - t0) * 1000
+    assert(menuReads == 0, "hud.search must not call state.get('menu') (got " .. menuReads .. ")")
+    assert(type(hudRows) == "table" and #hudRows >= 1 and hudRows[1].title:find("Action 42", 1, true))
+    assert(coldMs < 50 and warmMs < 20, string.format("HUD slow at %d nodes: cold=%.2fms warm=%.2fms", size, coldMs, warmMs))
+end
+-- Cache invalidation across checked, accel, enabled, windowId, revision, epoch.
+local base = makeLargeMenu(100, 2001, 23, 1, false, "Ctrl+K", true)
+set("menu", base)
+hud.search("action 42", hud.currentMenu("q"), base.tree, {}, "action 42")
+assert(not hudRows[1].title:find("✓", 1, true))
+local checkedSnap = makeLargeMenu(100, 2001, 23, 1, true, "Ctrl+Alt+K", true)
+set("menu", checkedSnap)
+hud.search("action 42", hud.currentMenu("q"), checkedSnap.tree, {}, "action 42")
+assert(hudRows[1].title:find("✓", 1, true) and hudRows[1].title:find("Ctrl+Alt+K", 1, true),
+    "watch invalidation must refresh checked state and accelerator")
+local disabledSnap = makeLargeMenu(100, 2001, 23, 1, true, "Ctrl+Alt+K", false)
+set("menu", disabledSnap)
+hud.search("action 42", hud.currentMenu("q"), disabledSnap.tree, {}, "action 42")
+assert(hudRows[1].title == "No matching menu item", "disabled items must vanish on invalidation")
+-- Stale row IDs must never activate across revision/window/epoch changes.
+local sentBefore = #posted
+set("menu", makeLargeMenu(100, 3001, 23, 1, false))
+local staleRev = hud.leafRow(store.menu, { label = "Action 1", key = "act-1", path = "Group 1" }, true).id
+set("menu", makeLargeMenu(100, 3002, 23, 1, false))
+hud.activate(staleRev)
+assert(#posted == sentBefore, "stale revision row must be rejected")
+set("menu", makeLargeMenu(100, 3002, 99, 1, false))
+hud.activate(staleRev)
+assert(#posted == sentBefore, "stale windowId row must be rejected")
+set("menu", makeLargeMenu(100, 3002, 99, 2, false))
+hud.activate(staleRev)
+assert(#posted == sentBefore, "stale epoch row must be rejected")
+noctalia.state.get = origGet
 assert(#errors==0,table.concat(errors,"; "))
 print("widget overflow, panel actions, session confirmation, stale rows and HUD guards OK")
