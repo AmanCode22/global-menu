@@ -76,9 +76,12 @@ height=800
 w.update()
 assert(not arrow() and state.overflow.total==0)
 local _,hud=entry("hudlib")
-local result=hud.leafRow(state.menu,{label="Example",key="Menu:sub",path=""},true)
-hud.activate(result.id)
-assert(request.id==2 and request.key=="Menu:sub")
+set("hudContext",{epoch=1,id=2,windowId=7,source="shortcut"})
+hud.activate("\1action:1:7:2:Menu:sub")
+assert(request.id==2 and request.windowId==7 and request.key=="Menu:sub" and request.hud==true)
+local previous=request
+hud.activate("\1action:0:7:2:Menu:sub")
+assert(request==previous, "stale HUD epoch must be refused")
 print("Widget, overflow, panel and HUD callbacks passed")
 
 -- Fedora 44, niri, 1920x1080 at 125%. The screenshot has three icons

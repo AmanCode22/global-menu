@@ -375,6 +375,26 @@ status = raw_request('GET', '/health',
                      [('Host', '127.0.0.1:%d' % port),
                       ('X-GlobalMenu-Token', daemon.token)])
 assert ' 200 ' in status, status
+from hudsearch import HudIndex
+index = HudIndex('demo', 'atspi', 7, 42, [
+    {'label': 'File', 'children': [
+        {'label': 'Deferred', 'key': 'deferred', 'enabled': False, 'deferred': True},
+        {'label': 'Disabled', 'key': 'disabled', 'enabled': False}]}])
+req = {'epoch': 2, 'windowId': 7, 'menuId': 42, 'mode': 'search', 'query': 'deferred'}
+rows = index.response(req)['rows']
+assert len(rows) == 1 and rows[0]['title'].endswith('(Verify on use)')
+assert rows[0]['id'] == '\x01action:2:7:42:deferred'
+assert not index.response(dict(req, menuId=41))['ok']
+assert index.response(dict(req, query='disabled'))['rows'] == []
+daemon.out.hud_index = index
+daemon._ready = True
+search_body = json.dumps(req).encode()
+assert ' 403 ' in raw_request('POST', '/hud-search',
+    [('Host', '127.0.0.1:%d' % port), ('Content-Type', 'application/json')], search_body)
+assert ' 200 ' in raw_request('POST', '/hud-search',
+    [('Host', '127.0.0.1:%d' % port), ('Content-Type', 'application/json'),
+     ('X-GlobalMenu-Token', daemon.token)], search_body)
+assert len(received) == 1
 daemon._http.shutdown()
 daemon._http.server_close()
 print('loopback HTTP auth OK: unauthenticated repro rejected, '

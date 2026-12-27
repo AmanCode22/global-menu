@@ -101,7 +101,12 @@ end
 
 -- publish a plain-data snapshot for the other entries
 local function publish(menu)
+    menu.epoch = streamId
     noctalia.state.set("menu", menu)
+    noctalia.state.set("hudContext", {
+        epoch = streamId, id = menu.id, windowId = menu.windowId,
+        app = menu.app, appName = menu.appName, source = menu.source,
+    })
 end
 
 local function focusIdentity(menu)
@@ -345,6 +350,7 @@ local function spawnDaemon()
         shq("amancode22/global-menu"))
     streamId = streamId + 1
     pendingChunks = nil
+    noctalia.state.set("hudContext", nil)
     clearDiscovery("daemon_restart")
     dismissedThrough = -1
     local current = streamId
@@ -374,6 +380,7 @@ end
 local function killDaemon()
     killed = true
     streamId = streamId + 1
+    noctalia.state.set("hudContext", nil)
     local raw = noctalia.readFile(dataDir .. "/daemon.pid")
     if raw == nil then return end
     local pid = tonumber(tostring(raw):match("^%s*(%d+)"))

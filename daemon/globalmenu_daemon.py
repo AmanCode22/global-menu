@@ -62,6 +62,7 @@ import compatibility
 from concurrent.futures import ThreadPoolExecutor
 import accessible
 from compatibility import REASONS as accessible_reasons, Cache, Refused, require, focus, comm, unique_process_window, matches
+from hudsearch import HudIndex                       # noqa: E402
 from fallback import FallbackMenu                 # noqa: E402
 from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
@@ -81,6 +82,7 @@ class StdoutBridge(object):
     def __init__(self):
         self._lock = threading.Lock()
         self.tree_seq = 0
+        self.hud_index = None
 
     def line(self, payload):
         try:
@@ -98,6 +100,7 @@ class StdoutBridge(object):
                   'appName': app_name or '', 'source': source,
                   'windowId': window_id, 'id': self.tree_seq,
                   'status': status}
+        self.hud_index = HudIndex(app_id or '', source, window_id, self.tree_seq, tree)
         body = json.dumps(tree)
         if len(body) <= CHUNK_SIZE:
             header['tree'] = tree
@@ -177,15 +180,26 @@ class CommandServer(BaseHTTPRequestHandler):
             self._deny()
             return
         ctype = self.headers.get('Content-Type', '').split(';', 1)[0]
-        if self.path != '/cmd' or ctype.strip().lower() != 'application/json':
+        if self.path not in ('/cmd', '/hud-search') or ctype.strip().lower() != 'application/json':
             self._reply({'ok': False})
             return
         try:
             length = int(self.headers.get('Content-Length', 0))
+            if length < 0 or length > 65536:
+                self._reply({'ok': False})
+                return
             body = self.rfile.read(length) if length else b'{}'
             request = json.loads(body.decode('utf-8'))
         except (ValueError, OSError):
             self._reply({'ok': False})
+            return
+        if not isinstance(request, dict):
+            self._reply({'ok': False})
+            return
+        if self.path == '/hud-search':
+            index = getattr(self.daemon_ref.out, 'hud_index', None)
+            self._reply(index.response(request) if index and getattr(self.daemon_ref, '_ready', True)
+                        else {'ok': False})
             return
         self.daemon_ref.queue_command(request)
         self._reply({'ok': True})
@@ -625,6 +639,15 @@ class GlobalMenuDaemon(object):
                                     if type(request.get(k)) in (int,float,bool)})
             return True
         if cmd == 'activate':
+            if request.get('hud') is True:
+                wid = request.get('windowId')
+                if (type(wid) is not int or self.wayland is None or
+                        self.wayland.focused_wid != wid or
+                        self.window is not self.wayland.focused_window()):
+                    return False
+                if self.source_name == 'fallback' and request.get('key') in (
+                        'Session  »  Suspend', 'Session  »  Restart', 'Session  »  Shut Down'):
+                    return False
             revision = request.get('id')
             if not self.revisions:
                 self.trace('no_published_menu')
@@ -1522,7 +1545,8 @@ class GlobalMenuDaemon(object):
         title = self.app_title or ''
         source = self.source_name if self.last_tree else 'none'
         _add_accel_labels(self.last_tree)
-        snapshot = (app, title, source, self.status, self.last_tree)
+        window_id = getattr(self.wayland, 'focused_wid', None)
+        snapshot = (app, title, source, self.status, window_id, json.dumps(self.last_tree))
         if snapshot == self.last_snapshot:
             return
         self.last_snapshot = snapshot
@@ -1531,7 +1555,6 @@ class GlobalMenuDaemon(object):
             del self.revisions[next(iter(self.revisions))]
         self.trace('publish', status=self.status, headings=len(self.last_tree),
                    published=self.out.tree_seq+1)
-        window_id = getattr(self.wayland, 'focused_wid', None)
         self.out.emit_menu(app, title, source, self.last_tree,
                            self.app_name or '', self.status, window_id)
 
