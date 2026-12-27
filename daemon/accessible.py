@@ -226,6 +226,14 @@ def valid(node):
 
 
 def render(nodes, actions, parents=()):
+    if not parents:
+        tabs = [n for n in nodes if n.get('surface') == 'tabs']
+        if tabs:
+            page = active_ribbon_tab(nodes) if len(tabs) == 1 else None
+            for node in nodes:
+                if node.get('surface') and node['surface'] != 'tabs':
+                    node['_tabs'] = tabs[0]
+                    node['_page'] = page
     tree = []
     for node in nodes:
         if node.get('separator'):
@@ -465,7 +473,7 @@ class Session:
         self.guard()
         require(self.keyer.send(value))
 
-    def action(self, ref, heading=False, requested=None):
+    def action(self, ref, heading=False, requested=None, verify=None):
         try:
             actions = self.call(ref, 'GetActions', iface=ACTION)
         except dbus.exceptions.DBusException:
@@ -479,6 +487,8 @@ class Session:
             return False
         require({ENABLED, SHOWING, VISIBLE} <= self.state(ref))
         self.guard()
+        if verify:
+            verify()
         if not heading:
             # A timeout can mean a dialog already owns focus. Do not
             # send cleanup input after dispatching a leaf.
@@ -1246,6 +1256,14 @@ class Session:
             require(len(chain) == 2 and leaf['route'][:-1] == head['route']
                     and 'control_action' in leaf and not leaf.get('control_disabled'))
             parent = self.surface_ref(head)
+            if head['surface'] == 'ribbon_group' or '_tabs' in head:
+                require(head.get('_page') and head.get('_tabs'))
+                require(self.live_ribbon_tab([head['_tabs']]) == head['_page'])
+                # A page switch can reuse the exact same group and row paths.
+                # Check every recorded sibling, including labels and roles.
+                for sibling in head['children']:
+                    require(sibling['route'][:-1] == head['route'])
+                    self.resolve(sibling)
             explicit = False
             if head['surface'] == 'tabs':
                 _, explicit = self._ribbon_tabs_explicit(parent, head['route'])
@@ -1256,7 +1274,11 @@ class Session:
             if head['surface'] == 'tabs' and SELECTED in self.state(ref):
                 # An already-selected tab is not a second command dispatch.
                 return
-            require(self.action(ref, requested=leaf['control_action']))
+            def verify():
+                require(self.resolve(leaf) == ref and {ENABLED, SHOWING, VISIBLE} <= self.state(ref))
+                if '_tabs' in head:
+                    require(self.live_ribbon_tab([head['_tabs']]) == head['_page'])
+            require(self.action(ref, requested=leaf['control_action'], verify=verify))
             return
         require('control_action' not in leaf)
         wrapped = bool(head.get('bar') and len(head['route']) == len(head['bar']) + 4)

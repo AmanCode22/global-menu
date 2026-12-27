@@ -240,6 +240,7 @@ class GlobalMenuDaemon(object):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self.access_busy = False
+        self._variants = {}
         self._events = None
         self._event_refresh = 0
         self._workspace_socket = None
@@ -598,7 +599,8 @@ class GlobalMenuDaemon(object):
         if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu') and request.get('id') != self.out.tree_seq:
             return False
         if cmd in ('retryMenu', 'clearMenu') and self.app_id:
-            cache = Cache(self.data_dir, self.app_id)
+            cache = self._cache()
+            self._variants.clear()
             if cmd == 'retryMenu':
                 self._ipc_retries.pop(self.app_id, None)
                 cache.path.unlink(missing_ok=True)
@@ -822,10 +824,33 @@ class GlobalMenuDaemon(object):
         self.emit_current()
         return False
 
+    def _cache(self):
+        return Cache(self.data_dir, self.app_id, compatibility.application_build(self.target))
+
+    def _record(self, cache):
+        # Disk locks always take precedence over a live window variant.
+        record = cache.read()
+        if record and record['status'] == 'Ready' and self.target:
+            return self._variants.get((tuple(self.target), cache.build), record)
+        return record
+
+    def _remember(self, cache):
+        if not self.target or not self.target[3]:
+            return
+        record = cache.read()
+        if not record or record['status'] != 'Ready':
+            return
+        key = (tuple(self.target), cache.build)
+        self._variants.pop(key, None)
+        self._variants[key] = record
+        while len(self._variants) > 8 or sum(len(json.dumps(v)) for v in
+                self._variants.values()) > compatibility.LIMIT:
+            self._variants.pop(next(iter(self._variants)))
+
     def _accessible_menu(self):
         try:
-            cache = Cache(self.data_dir, self.app_id)
-            record = cache.read()
+            cache = self._cache()
+            record = self._record(cache)
             self.trace('cache_lookup', hit=record is not None)
             if record is None:
                 retries, retry_at = self._ipc_retries.get(self.app_id, (0, 0.0))
@@ -971,7 +996,7 @@ class GlobalMenuDaemon(object):
     def _read_states(self, reveal, pages=None, structural=False):
         if self.access_busy or not self.config['accessibleMenus']:
             return
-        record = Cache(self.data_dir, self.app_id).read()
+        record = self._record(self._cache())
         require(record and record['status'] == 'Ready')
         self.access_busy = True if reveal else 'passive'
         payload = dict(refresh=record['menus'], reveal=reveal)
@@ -1111,8 +1136,8 @@ class GlobalMenuDaemon(object):
                 if replace_surface:
                     accessible.render(menus, {})
                     saved = accessible.persistent(menus)
-                    c = Cache(self.data_dir, self.app_id)
-                    existing = c.read()
+                    c = self._cache()
+                    existing = self._record(c)
                     pages = dict(existing.get('pages', {})) if existing and existing.get('status') == 'Ready' else {}
                     tab_key = accessible.active_ribbon_tab(menus)
                     if tab_key:
@@ -1121,6 +1146,8 @@ class GlobalMenuDaemon(object):
                         pages.pop(tab_key, None)
                         pages[tab_key] = saved
                     c.write('Ready', saved, pages=pages or None)
+                if cache or replace_surface:
+                    self._remember(cache or c)
                 self._show_accessible(menus)
                 self._watch_states(menus)
             elif not cache and self.source_name == 'atspi' and status == 'Ready':
@@ -1210,7 +1237,7 @@ class GlobalMenuDaemon(object):
         if self.source_name == 'fallback':
             return dict(self.fallback.actions)
         if self.source_name == 'atspi':
-            return {key: tuple((n.get('role'), n.get('label'), n.get('digest'))
+            return {key: tuple((n.get('role'), n.get('label'), n.get('digest'), n.get('_page'), n.get('control_action'))
                                for n in chain)
                     for key, chain in self.shortcut_actions.items()}
         return dict(self.shortcut_actions)

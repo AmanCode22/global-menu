@@ -251,8 +251,34 @@ def _valid_pages(pages):
                and isinstance(v, list) for k, v in pages.items())
 
 
+def application_build(target):
+    """Best-effort immutable deployment or executable identity. Never store paths."""
+    if not target or not target[3] or _start_time(target[2]) != target[3]:
+        return None
+    pid = target[2]
+    try:
+        info = configparser.ConfigParser(interpolation=None)
+        if info.read(f'/proc/{pid}/root/.flatpak-info'):
+            commit = info.get('Instance', 'app-commit', fallback='')
+            if not re.fullmatch('[a-f0-9]{64}', commit):
+                return None
+            value = 'flatpak:' + commit
+        else:
+            exe = Path(f'/proc/{pid}/exe')
+            if re.match(r'^(python|bash|sh$|java$|node$|electron)', exe.readlink().name):
+                return None
+            stat = exe.stat()
+            value = f'exe:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}'
+        if _start_time(pid) == target[3]:
+            return hashlib.sha256(value.encode()).hexdigest()
+    except (OSError, ValueError, configparser.Error):
+        pass
+    return None
+
+
 class Cache:
-    def __init__(self, directory, app):
+    def __init__(self, directory, app, build=None):
+        self.build = build
         folder = Path(directory) / 'accessible'
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         folder.chmod(0o700)
@@ -268,6 +294,10 @@ class Cache:
             require(data['status'] in REASONS and isinstance(data['menus'], list))
             pages = data.get('pages', {})
             require(_valid_pages(pages))
+            if 'build' in data:
+                require(isinstance(data['build'], str) and re.fullmatch('[a-f0-9]{64}', data['build']))
+                if self.build and data['status'] == 'Ready' and self.build != data['build']:
+                    return None
             if 'pages' not in data:
                 data['pages'] = {}
             return data
@@ -288,6 +318,8 @@ class Cache:
         # The current menu is mandatory; optional older pages must not make
         # an otherwise valid menu fail the byte budget. Evict in LRU order.
         payload = dict(schema=1, app=self.path.stem, status=status, menus=menus or [])
+        if self.build and status == 'Ready':
+            payload['build'] = self.build
         raw = json.dumps(payload).encode()
         require(len(raw) <= LIMIT, 'Menu too large')
         while saved_pages:

@@ -519,6 +519,9 @@ class Wire(unittest.TestCase):
         # Non-standard tab key must be hashed for privacy
         b.objects['t_home']['state'].discard(23)
         b.objects['t_fr']['state'].add(23)
+        # Identical controls still present on a different page must not fire.
+        self.assertRaises(Refused, self.s.activate, actions[r_g1['children'][0]['key']])
+        self.assertNotIn('paste', b.events)
         menus2 = self.s.learn()
         key2 = a.active_ribbon_tab(menus2)
         self.assertTrue(key2.startswith('tab-'))
