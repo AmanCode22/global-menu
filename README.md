@@ -2,7 +2,7 @@
 
 A macOS-style menu bar for Noctalia Shell. The focused application's menus
 move into the top bar: the app name plus one label per top-level menu, with a
-popup that renders the full menu tree — checkmarks, icons, submenus and
+popup that renders the full menu tree — checkmarks, icons, accelerators, submenus and
 keyboard navigation — and activates items in the real application. Clicking
 the app name opens a macOS-style application menu (About, Minimize, Maximize,
 Fullscreen, Resize and Quit), and menu labels that do not fit the bar move
@@ -50,8 +50,7 @@ widget to your bar. With no focused window it shows a Finder-style menu.
   The popup sizes itself to its rows before it shows, and its contents pop in.
 - Click the **logo** (default `brand-apple-filled`) for *About This PC*,
   *System Settings...*, *Sleep*, *Restart...*, *Shut Down...*, *Lock Screen* and
-  *Log Out*. Session actions run through `noctalia msg session` without a
-  confirmation step. *About This PC* shows `user@hostname`, OS, kernel, CPU,
+  *Log Out*. Sleep, restart, shutdown and logout require a second explicit confirmation. Lock runs directly. Session requests use `noctalia msg session`. *About This PC* shows `user@hostname`, OS, kernel, CPU,
   memory and uptime, plus the GPU when `lspci` is available.
 - Click the **application name** to open the app menu: *About \<app\>* (opens
   an info view with the app id, menu source and window state) and
@@ -60,16 +59,10 @@ widget to your bar. With no focused window it shows a Finder-style menu.
   closes every window of the app. A menu the app names after itself (or a GTK
   app menu) is not repeated in the bar; its items appear in this menu under
   *About*.
-- Every focused app gets a **Window** menu, like on macOS: *Minimize*,
-  *Maximize* and *Fullscreen* (live checkmarks; choose a checked one again to
-  restore the window) go on top of the app's own Window menu, or a new one is
-  added before *Help*. The app's own copies in other menus are removed.
+- Every focused app gets a **Window** menu. Shell window controls appear in a separate *Window Controls* subgroup when an application already supplies its own Window menu, otherwise in a new Window menu before *Help*. Native actions are preserved; only known duplicate built-in fallback controls are replaced.
 - On a workspace with no visible window, the name reads **Finder**. Its menu
-  holds *New Finder Window*, *Preferences...* and *Empty Trash...*; decorative
+  holds *New Finder Window*, *Preferences...* and *Open Trash*; decorative
   *File*, *Edit*, *View*, *Window* and *Help* menus follow it.
-- Click the **logo** (default `brand-apple-filled`) for the system menu:
-  *About This PC*, *System Settings...*, *Sleep*, *Restart...*, *Shut Down...*,
-  *Lock Screen* and *Log Out*.
 - Popup rows get an icon matched from their label's words (*New Tab*, *Save*,
   *Quit*, ...); a checkmark takes its place when the item is toggled on.
 - Inside the popup: `Up`/`Down` move the selection and keep it visible,
@@ -152,11 +145,11 @@ plugin row); the two widget settings are edited where the widget is added.
 | `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
 | `available_menus_only` | `bool` | `false` | Hide items that are disabled right now, and menus left with none (e.g. a Help menu whose items are all unavailable). The empty-desktop Finder menus always show. |
 | `highlight_color` | `select` | `primary` | Theme color for the app name in the bar and the popup's hovered or selected row: `primary`, `secondary` or `tertiary`. |
-| `highlight_style` | `select` | `tint` | `tint` shades the popup's highlighted row faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. Bar pills tint on hover only. |
+| `highlight_style` | `select` | `tint` | `tint` shades the popup's highlighted row faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. Active and hovered bar pills reflect the selected highlight style. |
 | `logo_icon` | `glyph` (widget) | `brand-apple-filled` | *Glyph*: icon before the app name that opens *About This PC*; empty (with no custom image) hides it. |
 | `logo_image` | `file` (widget) | `""` | *Custom Image*: picture used instead of the glyph; empty uses the glyph. |
 | `icon_scale` | `double` (widget) | `1.0` | *Icon Scale*: logo glyph or custom image size relative to the default glyph size (0.1 to 2.0, step 0.1). |
-| `max_menus` | `int` (widget) | `0` | Hard cap on top-level menu labels in the bar; `0` shows every menu. |
+| `max_menus` | `int` (widget) | `0` | Maximum number of visible top-level labels; extra labels remain accessible under ». `0` uses the width budget alone. |
 | `bar_max_width` | `int` (widget) | `0` | Max width in px for the app name and menu labels before the rest moves under »; `0` fits to half of the screen width. |
 | `menu_spacing` | `int` (widget) | `8` | Space in px between the app name and each menu label. |
 
@@ -239,3 +232,13 @@ this project would not exist without it.
 ## License
 
 GPL-3.0-or-later; see `LICENSE`.
+
+### Independent-feature validation
+
+Run `cd daemon && python3 test_daemon.py` and, from the repository root,
+`lua5.4 tests/independent.lua`. The offline frontend harness exercises the
+actual panel and widget callbacks using mocked Noctalia APIs. It does not
+verify the host's rendering, compositor behavior, or real session commands.
+Umbriel IPC and empty-desktop behavior on real workspaces still need live
+validation. The default width budget remains an estimate, not a measured
+Noctalia slot width.

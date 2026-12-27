@@ -13,6 +13,7 @@ local pluginDir = noctalia.pluginDir()
 local PANEL_ID = "amancode22/global-menu:menu"
 
 local daemonHandle = nil
+local streamGeneration = 0
 local lastPingMs = 0
 local lastSpawnMs = 0
 local pendingChunks = nil      -- { id, part, chunks, body }
@@ -231,7 +232,11 @@ local function spawnDaemon()
         shq(script), shq(dataDir),
         shq(pluginDir .. "/daemon/shortcuts/apps"),
         shq("amancode22/global-menu"))
-    local ok = noctalia.runStream(cmd, onLine)
+    streamGeneration = streamGeneration + 1
+    local generation = streamGeneration
+    local ok = noctalia.runStream(cmd, function(line)
+        if not killed and generation == streamGeneration then onLine(line) end
+    end)
     if not ok then
         log("could not start the daemon; is python3-dbus installed?")
         noctalia.notifyError("Global Menu",
@@ -243,6 +248,7 @@ end
 
 local function killDaemon()
     killed = true
+    streamGeneration = streamGeneration + 1
     local raw = noctalia.readFile(dataDir .. "/daemon.pid")
     if raw == nil then return end
     local pid = tonumber(tostring(raw):match("^%s*(%d+)"))
@@ -268,6 +274,10 @@ end
 
 -- ---------------------------------------------------------------- lifecycle
 
+noctalia.state.set("port", nil)
+noctalia.state.set("token", nil)
+noctalia.state.set("features", {})
+retireMenu()
 spawnDaemon()
 
 noctalia.setUpdateInterval(6000)

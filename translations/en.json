@@ -46,7 +46,7 @@
       "description": "Scale of the logo glyph or custom image relative to its default size"
     },
     "max_menus": {
-      "description": "Maximum top-level menu labels shown before truncation; 0 shows every menu.",
+      "description": "Maximum visible top-level labels; remaining menus stay under the overflow arrow. 0 uses the size budget alone.",
       "label": "Menu labels in the bar"
     },
     "shortcut_menus": {

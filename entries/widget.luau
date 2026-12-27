@@ -110,7 +110,7 @@ local function visibleMenus()
         for _, node in ipairs(tree) do labels[#labels + 1] = node.label end
         return labels
     end
-     local labels = {}
+    local labels = {}
     -- the app's own menu lives under the app-name pill; it stays a bar
     -- label only when that pill is hidden
     local mergeAppMenu = noctalia.getConfig("show_app_name") ~= false
@@ -121,7 +121,7 @@ local function visibleMenus()
             if label ~= "" then table.insert(labels, label) end
         end
     end
-     return labels
+    return labels
 end
 
 local function appName()
@@ -296,7 +296,8 @@ local function showMenu(label)
     end
     -- unique across widget instances (one per bar) and widget rebuilds
     prepareSeq = prepareSeq + 1
-    pendingOpen.token = tostring(barWidget.outputName()) .. "-" ..
+    local ok, output = pcall(function() return barWidget.outputName() end)
+    pendingOpen.token = tostring(ok and output or "") .. "-" ..
         tostring(noctalia.nowMs()) .. "-" .. tostring(prepareSeq)
     noctalia.state.set("prepareMenu", pendingOpen.token)
 end
