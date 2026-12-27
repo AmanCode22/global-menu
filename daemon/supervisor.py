@@ -20,7 +20,7 @@ def unpack(node):
     return node
 
 
-def run(request, current, guard=None):
+def run(request, current, guard=None, on_progress=None):
     payload = json.dumps(request, default=list).encode() + b'\n'
     deadline = time.monotonic() + (16 if guard else 6)
     script = os.path.join(os.path.dirname(__file__), 'bus_worker.py')
@@ -51,23 +51,28 @@ def run(request, current, guard=None):
                 if not chunk:
                     raise ChildProcessError(child.wait(timeout=1))
                 buffer.extend(chunk)
-                if not buffer.endswith(b'\n'):
-                    continue
-                if buffer == b'guard\n' and guard:
-                    buffer.clear()
-                    guard()
-                    child.stdin.write(b'ok\n')
-                    child.stdin.flush()
-                    continue
-                result = json.loads(buffer, object_hook=unpack)
-                code = child.wait(timeout=1)
-                if code:
-                    raise ChildProcessError(code)
-                if 'refused' in result:
-                    raise Refused(result['refused'])
-                if 'error' in result:
-                    raise WorkerError(result)
-                return result
+                while b'\n' in buffer:
+                    raw_line, rest = buffer.split(b'\n', 1)
+                    buffer = bytearray(rest)
+                    line = raw_line + b'\n'
+                    if line == b'guard\n' and guard:
+                        guard()
+                        child.stdin.write(b'ok\n')
+                        child.stdin.flush()
+                        continue
+                    result = json.loads(line, object_hook=unpack)
+                    if isinstance(result, dict) and set(result.keys()) == {'progress'}:
+                        if on_progress and isinstance(result['progress'], dict):
+                            on_progress(result['progress'])
+                        continue
+                    code = child.wait(timeout=1)
+                    if code:
+                        raise ChildProcessError(code)
+                    if 'refused' in result:
+                        raise Refused(result['refused'])
+                    if 'error' in result:
+                        raise WorkerError(result)
+                    return result
         finally:
             if child.poll() is None:
                 child.kill()

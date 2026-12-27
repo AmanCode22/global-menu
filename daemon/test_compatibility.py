@@ -74,8 +74,38 @@ class Backend(unittest.TestCase):
             self.assertEqual(self.d.status,'Invalid cache')
         self.d.worker.submit.assert_not_called()
 
-    def test_once(self):
+    def test_workspace_focus(self):
+        d = self.d
+        d.resolve = Mock()
+        d._discovery = dict(workspaceId=1, output='A')
+        d._workspace_event(dict(WorkspacesChanged=dict(workspaces=[
+            dict(id=1, output='A', is_focused=True, active_window_id=4),
+            dict(id=2, output='B', is_focused=False, active_window_id=None)])))
+        d._workspace_event(dict(WorkspaceActivated=dict(id=2, focused=False)))
+        d.resolve.assert_not_called()
+        d._workspace_event(dict(WorkspaceActivated=dict(id=2, focused=True)))
+        self.assertTrue(d._empty_workspace)
+        d.resolve.assert_called_once()
+
+    def test_unknown_output(self):
         self.d.resolve_fallthrough()
+        self.d.worker.submit.assert_not_called()
+        self.assertIsNone(self.cache.read())
+
+    def test_failed_commit(self):
+        d = self.d
+        d.out = Mock()
+        d._discovery = dict(generation=0, app='example', appName='Example')
+        with patch.object(self.cache, 'write', side_effect=OSError):
+            d._access_done(0, self.cache, 'Ready', tree())
+        self.assertEqual(d.out.line.call_args.args[0]['state'], 'failed')
+
+    def test_once(self):
+        with patch.object(gmd, 'window_placement', return_value=(1, 'winit')):
+            self.d.resolve_fallthrough()
+        self.d.worker.submit.assert_not_called()
+        for output in ('wrong', 'winit', 'winit'):
+            self.d.handle_command(dict(cmd='shieldReady', generation=0, output=output))
         self.assertEqual(self.d.status,'Setting up')
         self.d.resolve_fallthrough()
         self.d.worker.submit.assert_called_once()

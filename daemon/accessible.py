@@ -284,13 +284,15 @@ def poll(read, timeout=.35):
 
 
 class Session:
-    def __init__(self, target, guard, keyer, cancelled=lambda: False):
+    def __init__(self, target, guard, keyer, cancelled=lambda: False, on_progress=None):
         self.cancelled = cancelled
+        self.on_progress = on_progress
         self.app, pid = target[1:3]
         self.work = self.app.lower().replace(' ', '') == WORK
         self.guard, self.keyer = guard, keyer
         self.end = time.monotonic() + 12
         self.opened = False
+        self._progress('connecting', 'Connecting to accessibility bus')
         session = dbus.SessionBus(private=True)
         session.set_exit_on_disconnect(False)
         try:
@@ -307,6 +309,19 @@ class Session:
         except Exception:
             self.bus.close()
             raise
+
+    def _progress(self, stage, detail, current=None, total=None):
+        cb = getattr(self, 'on_progress', None)
+        if cb is None:
+            return
+        payload = {'stage': stage, 'detail': detail}
+        if type(current) is int and type(total) is int and total > 0:
+            payload['current'] = max(0, min(current, total))
+            payload['total'] = total
+        try:
+            cb(payload)
+        except Exception:
+            pass
 
     def _select_root(self, pid):
         registry = ('org.a11y.atspi.Registry', '/org/a11y/atspi/accessible/root')
@@ -973,10 +988,14 @@ class Session:
         result = []
         counts = {}
         self._memo = {}
+        surface_nodes = [(ref, route, role) for ref, route, role in snapshot
+                         if route and role in SURFACE_ROLES]
+        total_surfaces = len(surface_nodes)
         try:
-            for ref, route, role in snapshot:
-                if not route or role not in SURFACE_ROLES:
-                    continue
+            for idx, (ref, route, role) in enumerate(surface_nodes, 1):
+                if total_surfaces:
+                    self._progress('surfaces', f'Inspecting control group {idx} of {total_surfaces}',
+                                   idx - 1, total_surfaces)
                 name = self.name(ref)
                 if role == 63:
                     candidates = [('toolbar', 'Tools')]
@@ -1086,6 +1105,7 @@ class Session:
         require(node['route'][:-1] == parent)
 
     def learn(self):
+        self._progress('scanning', 'Scanning application window')
         snapshot = list(self.walk())
         bars = [(r,p) for r,p,k in snapshot if k == 34]
         require(not any(k in (33,41) and SHOWING in self.state(r)
@@ -1096,6 +1116,7 @@ class Session:
         hidden = self.app == NOTION and (not bars or
             (len(bars) == 1 and SHOWING not in self.state(bars[0][0])))
         if hidden:
+            self._progress('revealing', 'Revealing application menu bar')
             self.reveal()
             def revealed():
                 found = [(r,p) for r,p,k in self.walk() if k == 34]
@@ -1107,9 +1128,10 @@ class Session:
             return self.learn_surfaces(snapshot)
         require(len(bars) == 1, 'No menubar')
         result = []
-        for node in self.rows(*self.bar_rows(*bars[0])):
-            if node.get('separator'):
-                continue
+        headings = [n for n in self.rows(*self.bar_rows(*bars[0])) if not n.get('separator')]
+        total = len(headings)
+        for idx, node in enumerate(headings, 1):
+            self._progress('inspecting', f'Reading menu {idx} of {total}', idx - 1, total)
             node.update(hidden=hidden, bar=bars[0][1])
             if 10 in node['_state']:
                 raise Refused('Cancelled')
@@ -1129,6 +1151,7 @@ class Session:
             if any(not c.get('separator') for c in node['children']):
                 result.append(node)
         require(result, 'No menubar')
+        self._progress('validating', 'Validating discovered menu')
         return result
 
     def refresh(self, menus, reveal=False):

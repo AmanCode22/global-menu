@@ -37,6 +37,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sys
 import threading
 import time
@@ -56,9 +57,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fcntl
 from pathlib import Path
 import supervisor
+import compatibility
 from concurrent.futures import ThreadPoolExecutor
 import accessible
-from compatibility import REASONS as accessible_reasons, Cache, Refused, require, focus, comm, unique_process_window, matches
+from compatibility import REASONS as accessible_reasons, Cache, Refused, require, focus, comm, unique_process_window, matches, window_placement
 from fallback import FallbackMenu                 # noqa: E402
 from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
@@ -237,6 +239,12 @@ class GlobalMenuDaemon(object):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self.access_busy = False
+        self._workspace_socket = None
+        self._workspaces = {}
+        self._focused_space = None
+        self._workspace_watch = 0
+        self._empty_workspace = False
+        self._discovery = None  # active cold-discovery metadata for the shield
         self._ipc_retries = {}
         self.config = {'accessibleMenus': False, 'shortcutMenus': True, 'fallbackMenus': True}
         self._http = None
@@ -314,6 +322,7 @@ class GlobalMenuDaemon(object):
 
         self._start_http()
         self._watch_bus_deaths()
+        self._watch_workspaces()
 
         if self.wayland is not None:
             self._watch_id = GLib.io_add_watch(self.wayland.get_watch_fd(), GLib.IO_IN,
@@ -342,6 +351,7 @@ class GlobalMenuDaemon(object):
     def _deferred_resolve(self):
         self._resolve_id = 0
         if self._ready:
+            self._empty_workspace = False
             self.resolve()
         return False
 
@@ -393,6 +403,67 @@ class GlobalMenuDaemon(object):
                                         getattr(self.reader, 'bus_name', None)):
                 self._schedule_resolve()
 
+    def _watch_workspaces(self):
+        try:
+            if compatibility.focus_provider() != 'niri':
+                return
+            sock = self._workspace_socket = socket.socket(socket.AF_UNIX)
+            sock.settimeout(.35)
+            sock.connect(os.environ['NIRI_SOCKET'])
+            sock.sendall(b'"EventStream"\n')
+            sock.setblocking(False)
+            self._workspace_buffer = bytearray()
+            self._workspace_watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN,
+                                                       self._workspace_events)
+        except (OSError, Refused):
+            if self._workspace_socket:
+                self._workspace_socket.close()
+
+    def _workspace_events(self, _fd, _condition):
+        try:
+            data = self._workspace_socket.recv(65536)
+            require(data)
+            self._workspace_buffer.extend(data)
+            require(len(self._workspace_buffer) <= 4 * 1024 * 1024)
+            while b'\n' in self._workspace_buffer:
+                raw, _, self._workspace_buffer = self._workspace_buffer.partition(b'\n')
+                event = json.loads(raw)
+                self._workspace_event(event)
+            return True
+        except (OSError, ValueError, Refused, KeyError):
+            self._workspace_socket.close()
+            self._workspace_watch = 0
+            self._workspaces.clear()
+            return False
+
+    def _workspace_event(self, event):
+        # Consume the atomic initial snapshot and ordered Niri deltas. Do
+        # not block the UI loop on another compositor round trip per event.
+        if 'WorkspacesChanged' in event:
+            rows = event['WorkspacesChanged']['workspaces']
+            self._workspaces = {w['id']: w for w in rows}
+            self._focused_space = next((w['id'] for w in rows if w['is_focused']), None)
+        elif 'WorkspaceActiveWindowChanged' in event:
+            change = event['WorkspaceActiveWindowChanged']
+            ws = self._workspaces.get(change['workspace_id'])
+            if ws:
+                ws['active_window_id'] = change['active_window_id']
+            if change['workspace_id'] != self._focused_space:
+                return
+        elif event.get('WorkspaceActivated', {}).get('focused') is True:
+            self._focused_space = event['WorkspaceActivated']['id']
+        else:
+            return
+        ws = self._workspaces.get(self._focused_space)
+        if ws is None:
+            return
+        empty = ws['active_window_id'] is None
+        moved = self._discovery and (ws['id'], ws['output']) != (
+            self._discovery['workspaceId'], self._discovery['output'])
+        if empty != self._empty_workspace or moved:
+            self._empty_workspace = empty
+            self.resolve()
+
     def _on_wayland_watch(self, _fd, _condition):
         if self.wayland:
             self.wayland.drain()
@@ -400,6 +471,7 @@ class GlobalMenuDaemon(object):
 
     def _on_focus_changed(self, app_id, title):
         if self._ready:
+            self._empty_workspace = False
             self.resolve()
 
     def _on_windows_changed(self):
@@ -504,6 +576,22 @@ class GlobalMenuDaemon(object):
             if reason:
                 self.trace(reason)
                 return False
+        if cmd in ('cancelDiscovery', 'shieldReady'):
+            requested_gen = request.get('generation')
+            active = self._discovery
+            if active is None:
+                return False
+            if type(requested_gen) is not int or requested_gen != active['generation']:
+                return False
+            if cmd == 'shieldReady':
+                if active.get('started') or request.get('output') != active['output']:
+                    return False
+                active['started'] = True
+                self.pending = self.worker.submit(self._access, requested_gen, self.target,
+                                                  active['cache'], None)
+                return True
+            self._cancel_discovery('Cancelled')
+            return True
         if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu') and request.get('id') != self.out.tree_seq:
             return False
         if cmd in ('retryMenu', 'clearMenu') and self.app_id:
@@ -554,7 +642,49 @@ class GlobalMenuDaemon(object):
 
     # -------------------------------------------------------------- resolve
 
+    def _emit_discovery(self, state, meta, stage='', detail='', current=None, total=None, reason=''):
+        payload = {
+            'type': 'discovery',
+            'state': state,
+            'generation': meta['generation'],
+            'app': meta['app'],
+            'appName': meta['appName'],
+            'windowId': meta.get('windowId'),
+            'workspaceId': meta.get('workspaceId'),
+            'output': meta.get('output', ''),
+            'stage': stage,
+            'detail': detail,
+            'reason': reason,
+        }
+        if type(current) is int and type(total) is int and total > 0:
+            payload['current'] = current
+            payload['total'] = total
+        self.out.line(payload)
+
+    def _cancel_discovery(self, reason='Cancelled'):
+        active = self._discovery
+        if active is None:
+            return
+        self._discovery = None
+        self.generation += 1
+        if self.pending is not None:
+            self.pending.cancel()
+        self.access_busy = False
+        if active.get('app') and reason == 'Cancelled':
+            try:
+                Cache(self.data_dir, active['app']).write('Cancelled')
+            except Exception:
+                pass
+        self._emit_discovery('cancelled', active, stage='cancelled',
+                             detail='Discovery cancelled', reason=reason)
+        if reason == 'Cancelled':
+            self.status = 'Cancelled'
+            self.emit_current()
+
     def resolve(self):
+        empty = self._empty_workspace
+        if self._discovery is not None:
+            self._cancel_discovery('window_changed')
         self.generation += 1
         self.trace('resolve', registrations=len(self.registrar.registrations))
         self.revisions.clear()
@@ -569,8 +699,8 @@ class GlobalMenuDaemon(object):
         self.target = None
         self.status = ''
         self.app_id, self.app_title = (self.wayland.focused_summary()
-                                       if self.wayland else (None, None))
-        self.window = self.wayland.focused_window() if self.wayland else None
+                                       if self.wayland and not empty else (None, None))
+        self.window = self.wayland.focused_window() if self.wayland and not empty else None
         self.app_name = self._display_app_name(self.app_id)
         self.mapping = (self.store.match(self._shortcut_identifiers())
                         if self.app_id and self.config['shortcutMenus'] else None)
@@ -698,9 +828,37 @@ class GlobalMenuDaemon(object):
                 if retries and time.monotonic() < retry_at:
                     self.status = 'ipc_unavailable'
                     return
+                space = self._workspaces.get(self._focused_space)
+                if space and self.target and space['active_window_id'] == self.target[0]:
+                    ws_id, output = space['id'], space['output']
+                else:
+                    ws_id, output = window_placement(self.target)
+                if type(ws_id) is not int or not output:
+                    self.status = 'Shield placement unavailable'
+                    return
                 cache.write('Interrupted')
                 self.status = 'Setting up'
-                self.pending = self.worker.submit(self._access, self.generation, self.target, cache, None)
+                self.access_busy = 'learning'
+                meta = {
+                    'cache': cache,
+                    'generation': self.generation,
+                    'app': self.app_id or '',
+                    'appName': self.app_name or self.app_id or 'Application',
+                    # Match emit_menu()'s WaylandBridge windowId space so the
+                    # frontend does not self-dismiss on its own "Setting up" update.
+                    'windowId': getattr(self.wayland, 'focused_wid', None),
+                    'niriWindowId': self.target[0] if self.target else None,
+                    'workspaceId': ws_id,
+                    'output': output,
+                }
+                self._discovery = meta
+                self._emit_discovery('active', meta, stage='starting',
+                                     detail='Preparing menu discovery')
+                def expire():
+                    if self._discovery is meta and not meta.get('started'):
+                        self._access_done(meta['generation'], cache, 'Discovery failed', None)
+                    return False
+                GLib.timeout_add(3000, expire)
             else:
                 self.status = record['status']
                 if self.status == 'Ready':
@@ -768,7 +926,30 @@ class GlobalMenuDaemon(object):
                 'focus_changed')
 
     def _access(self, token, target, cache, entry):
-        guard = lambda: self._guard(token, target)
+        discovery_meta = self._discovery if (cache and self._discovery and self._discovery['generation'] == token) else None
+        expected_ws = discovery_meta.get('workspaceId') if discovery_meta else None
+
+        def guard():
+            self._guard(token, target)
+            if expected_ws is not None:
+                require(window_placement(target) == (expected_ws, discovery_meta['output']),
+                        'workspace_changed')
+
+        def on_progress(info):
+            if token != self.generation or not discovery_meta:
+                return
+            def push():
+                if token == self.generation and self._discovery is discovery_meta:
+                    self._emit_discovery(
+                        'active', discovery_meta,
+                        stage=str(info.get('stage') or 'scanning'),
+                        detail=str(info.get('detail') or ''),
+                        current=info.get('current'),
+                        total=info.get('total'),
+                    )
+                return False
+            GLib.idle_add(push)
+
         status, menus = 'Discovery failed', None
         try:
             for _ in range(10):
@@ -778,7 +959,8 @@ class GlobalMenuDaemon(object):
             guard()
             require(target and unique_process_window(target), 'Ambiguous window')
             request = dict(access=dict(target=target, learn=bool(cache), entry=entry))
-            menus = supervisor.run(request, lambda: token == self.generation, guard)['menus']
+            menus = supervisor.run(request, lambda: token == self.generation, guard,
+                                   on_progress=on_progress if discovery_meta else None)['menus']
             if cache:
                 accessible.render(menus, {})
             if menus is not None:
@@ -799,11 +981,16 @@ class GlobalMenuDaemon(object):
     def _access_done(self, token, cache, status, menus, replace_surface=False):
         if token != self.generation:
             return False
+        discovery_meta = self._discovery if (self._discovery and self._discovery['generation'] == token) else None
+        if discovery_meta is not None:
+            self._discovery = None
         self.access_busy = False
         self.status = status
         self.trace('access_result', learning=bool(cache), status=status)
         try:
             if cache:
+                if status == 'Ready':
+                    require(menus and accessible.render(menus, {}))
                 if status == 'ipc_unavailable':
                     # Bound transient compositor-stall retries with backoff, then
                     # lock permanently so degraded IPC cannot spin in rediscovery.
@@ -845,7 +1032,15 @@ class GlobalMenuDaemon(object):
                 self._read_states(False)
         except Exception:
             self.status = 'Refresh required'
-        self.emit_current()
+        try:
+            self.emit_current()
+        except Exception:
+            self.status = 'Refresh required'
+            self.last_snapshot = None
+        if discovery_meta is not None:
+            state = {'Ready': 'done', 'Cancelled': 'cancelled'}.get(self.status, 'failed')
+            self._emit_discovery(state, discovery_meta, stage=state,
+                                 detail=self.status, reason='' if state == 'done' else self.status)
         return False
 
     def _shortcut_identifiers(self):
@@ -1130,10 +1325,16 @@ class GlobalMenuDaemon(object):
             return
         self._stopping = True
         self._ready = False
+        if self._discovery is not None:
+            self._emit_discovery('cancelled', self._discovery, stage='cancelled',
+                                 detail='Menu service stopped', reason='shutdown')
+            self._discovery = None
         self.trace('shutdown')
         self.generation += 1
         self.worker.shutdown(wait=True, cancel_futures=True)
-        for source in (self._heartbeat_id, self._initial_id, self._watch_id, self._resolve_id):
+        if self._workspace_socket:
+            self._workspace_socket.close()
+        for source in (self._workspace_watch, self._heartbeat_id, self._initial_id, self._watch_id, self._resolve_id):
             if source:
                 GLib.source_remove(source)
         if self._death_watch is not None and self.session.get_is_connected():

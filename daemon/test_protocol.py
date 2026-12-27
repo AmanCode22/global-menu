@@ -942,7 +942,10 @@ class Platform(unittest.TestCase):
             d.emit_current = Mock()
             d.target = None
             d.worker = Mock()
-            d._accessible_menu()
+            with patch.object(gmd, 'window_placement', return_value=(1, 'winit')):
+                d._accessible_menu()
+            d.worker.submit.assert_not_called()
+            d.handle_command(dict(cmd='shieldReady', generation=0, output='winit'))
             d.generation += 1
             cache = gmd.Cache(tmp,d.app_id)
             d._access_done(0,cache,'Ready',[])
@@ -959,6 +962,118 @@ class Platform(unittest.TestCase):
         d.resolve()
         old.cancel.assert_called_once()
         self.assertEqual(d.generation,1)
+
+    def test_discovery_progress_clamping(self):
+        events = []
+        s = object.__new__(a.Session)
+        s.on_progress = events.append
+        s._progress('scanning', 'Scanning window')
+        s._progress('inspecting', 'Reading menu 9 of 6', current=9, total=6)
+        s._progress('inspecting', 'Bad total', current=1, total=0)
+        self.assertEqual(events, [
+            {'stage': 'scanning', 'detail': 'Scanning window'},
+            {'stage': 'inspecting', 'detail': 'Reading menu 9 of 6', 'current': 6, 'total': 6},
+            {'stage': 'inspecting', 'detail': 'Bad total'},
+        ])
+
+    def test_supervisor_coalesced_progress_lines(self):
+        import supervisor
+        lines = (
+            b'{"progress":{"stage":"scanning","detail":"Scan"}}\n'
+            b'guard\n'
+            b'{"progress":{"stage":"inspecting","detail":"1/2","current":1,"total":2}}\n'
+            b'{"menus":[]}\n'
+        )
+        chunks = [lines, b'']
+        fake_stdout = Mock()
+        fake_stdout.fileno.return_value = 99
+        fake_stdin = Mock()
+        fake_proc = Mock(stdout=fake_stdout, stdin=fake_stdin)
+        fake_proc.wait.return_value = 0
+        fake_proc.__enter__ = Mock(return_value=fake_proc)
+        fake_proc.__exit__ = Mock(return_value=False)
+        seen = []
+        guards = []
+        with patch('supervisor.subprocess.Popen', return_value=fake_proc), \
+                patch('supervisor.os.set_blocking'), \
+                patch('supervisor.os.write', side_effect=lambda fd, buf: len(buf)), \
+                patch('supervisor.select.select', side_effect=lambda r, w, x, t: (r, w, [])), \
+                patch('supervisor.os.read', side_effect=chunks):
+            out = supervisor.run({'access': {}}, lambda: True,
+                                 guard=lambda: guards.append(True),
+                                 on_progress=seen.append)
+        self.assertEqual(out, {'menus': []})
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1]['current'], 1)
+
+    def test_window_placement_niri(self):
+        import compatibility as c
+        def fake_req(path, req):
+            if req == 'Windows':
+                return [{'id': 7, 'app_id': 'demo', 'pid': 42, 'is_focused': True, 'workspace_id': 3}]
+            if req == 'Workspaces':
+                return [{'id': 3, 'is_focused': True, 'output': 'eDP-1'}]
+            return []
+        with patch.object(c, 'focus_provider', return_value='niri'), \
+                patch.dict('os.environ', {'NIRI_SOCKET': '/tmp/fake.sock'}), \
+                patch.object(c, '_niri_request_raw', side_effect=fake_req):
+            self.assertEqual(c.window_placement((7, 'demo', 42, 't')), (3, 'eDP-1'))
+            self.assertEqual(c.window_placement((99, 'demo', 42, 't')), (None, ''))
+        with patch.object(c, 'focus_provider', return_value='niri'), \
+                patch.dict('os.environ', {'NIRI_SOCKET': '/tmp/fake.sock'}), \
+                patch.object(c, '_niri_request_raw', side_effect=OSError('down')):
+            self.assertEqual(c.window_placement((7, 'demo', 42, 't')), (None, ''))
+
+    def test_cancel_discovery_and_stale_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = gmd.GlobalMenuDaemon(tmp, '')
+            d.app_id = 'example'
+            d.pending = old = Mock()
+            d.emit_current = Mock()
+            d.out = Mock(tree_seq=1)
+            meta = {'generation': 4, 'app': 'example', 'appName': 'Example',
+                    'windowId': 1, 'workspaceId': 1, 'output': 'winit'}
+            d.generation = 4
+            d._discovery = meta
+            d.access_busy = 'learning'
+            self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery'}))
+            for bad in (None, False, 4.0):
+                self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': bad}))
+            self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': 3}))
+            self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': True}))
+            self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': '4'}))
+            self.assertIs(d._discovery, meta)
+            # Matching generation cancels and persists Cancelled lock.
+            self.assertTrue(d.handle_command({'cmd': 'cancelDiscovery', 'generation': 4}))
+            self.assertIsNone(d._discovery)
+            self.assertEqual(d.generation, 5)
+            self.assertEqual(d.status, 'Cancelled')
+            self.assertEqual(gmd.Cache(tmp, 'example').read()['status'], 'Cancelled')
+            old.cancel.assert_called_once()
+            d.out.line.assert_called_once()
+            ev = d.out.line.call_args.args[0]
+            self.assertEqual((ev['type'], ev['state'], ev['generation']), ('discovery', 'cancelled', 4))
+
+    def test_resolve_cancels_discovery_preserving_interrupted_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = gmd.GlobalMenuDaemon(tmp, '')
+            d.app_id = 'example'
+            cache = gmd.Cache(tmp, 'example')
+            cache.write('Interrupted')
+            d.resolve_fallthrough = Mock()
+            d.registrar = Mock(registrations={})
+            d.worker = Mock()
+            d.pending = Mock()
+            d.out = Mock(tree_seq=1)
+            d.generation = 2
+            d._discovery = {'generation': 2, 'app': 'example', 'appName': 'Example',
+                            'windowId': 1, 'workspaceId': 1, 'output': 'winit'}
+            d.resolve()
+            self.assertIsNone(d._discovery)
+            self.assertEqual(cache.read()['status'], 'Interrupted')
+            ev = d.out.line.call_args.args[0]
+            self.assertEqual((ev['type'], ev['state'], ev['reason']), ('discovery', 'cancelled', 'window_changed'))
 
 
 if __name__ == '__main__':

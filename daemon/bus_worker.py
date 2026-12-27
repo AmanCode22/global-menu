@@ -60,8 +60,13 @@ def guard():
     require(sys.stdin.readline() == 'ok\n', 'Cancelled')
 
 
+def emit_progress(info):
+    print(json.dumps({'progress': info}), flush=True)
+
+
 def access(target, learn, entry):
-    session = accessible.Session(target, guard, Keyer())
+    on_progress = emit_progress if learn else None
+    session = accessible.Session(target, guard, Keyer(), on_progress=on_progress)
     try:
         if learn:
             return session.learn()
