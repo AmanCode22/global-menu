@@ -344,6 +344,11 @@ hudEnv.onQuery("first")
 hudEnv.onQuery("second")
 assert(menuReads == 0 and #requests == 2)
 assert(requests[2].url:find("/hud-search", 1, true) and requests[2].body.query == "second")
+-- Noctalia's noctalia.http requires headers as an array of "Name: Value" strings.
+assert(type(requests[2].headers) == "table" and #requests[2].headers == 2
+    and requests[2].headers[1] == "Content-Type: application/json"
+    and requests[2].headers[2]:match("^X%-GlobalMenu%-Token: "),
+    "noctalia.http headers must be an array of strings")
 callbacks[1]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="old",title="Old"}}}})
 assert(hudRows[1].title ~= "Old")
 callbacks[2]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="new",title="New"}}}})

@@ -287,7 +287,10 @@ function M.remoteQuery(query, mode)
     local accepted = noctalia.http({
         url = "http://127.0.0.1:" .. tostring(port) .. "/hud-search",
         method = "POST",
-        headers = { ["Content-Type"] = "application/json", ["X-GlobalMenu-Token"] = tostring(token) },
+        headers = {
+            "Content-Type: application/json",
+            "X-GlobalMenu-Token: " .. tostring(token),
+        },
         body = noctalia.json.encode({
             query = query, mode = mode, epoch = ctx.epoch, menuId = ctx.id, windowId = ctx.windowId,
         }),
