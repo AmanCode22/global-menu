@@ -265,12 +265,12 @@ stream({type="discovery", state="active", generation=4, app="notion", appName="N
 stream({type="discovery", state="failed", generation=4, app="notion", appName="Notion", reason="Timeout"})
 assert(not sLayerShown and #sErrs==1 and sErrs[1][2]:find("Timeout", 1, true))
 
--- Workspace change via compositor.subscribe cancels active gen 5.
-assert(sSubCb ~= nil)
+-- Unrelated workspace notifications require daemon-side focus proof.
+
 stream({type="discovery", state="active", generation=5, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
 assert(sLayerShown)
-sSubCb({workspaceId=2})
-assert(not sLayerShown and sSent[#sSent].cmd=="cancelDiscovery" and sSent[#sSent].generation==5)
+assert(sSubCb == nil)
+stream({type="discovery", state="cancelled", generation=5})
 
 -- Focus change clears active gen 6.
 stream({type="discovery", state="active", generation=6, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
@@ -293,6 +293,27 @@ sNow = sNow + 20000
 svc.update()
 assert(not sLayerShown and sState.discovery==nil)
 
+-- A restarted stream can reuse gen 2. Old progress and clicks are inert.
+local fresh = sStreams[#sStreams]
+fresh({type="hello",port=43,token="new"})
+local reused = {type="discovery",state="active",generation=2,workspaceId=1,output="winit"}
+fresh(reused)
+assert(sLayerShown and sSent[#sSent].cmd=="shieldReady")
+stream({type="discovery",state="done",generation=2})
+cancelBtn.onClick()
+assert(sLayerShown)
+local hide = sApi.layer.hide
+sApi.layer.hide = function() return false end
+fresh({type="discovery",state="done",generation=2})
+assert(sLayerShown)
+sApi.layer.hide = hide
+svc.update()
+assert(not sLayerShown)
+local show = sApi.layer.show
+sApi.layer.show = function() error("unavailable") end
+fresh({type="discovery",state="active",generation=3,workspaceId=1,output="winit"})
+assert(not sLayerShown and sSent[#sSent].cmd=="cancelDiscovery")
+sApi.layer.show = show
 -- onExit clears active gen 9.
 sStreams[#sStreams]({type="discovery", state="active", generation=9, app="other", appName="Other", windowId=99, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
 assert(sLayerShown)

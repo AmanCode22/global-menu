@@ -97,7 +97,8 @@ def window_placement(target):
             if not isinstance(wins, list):
                 return None, ''
             win = next((w for w in wins if isinstance(w, dict) and w.get('id') == target[0]), None)
-            if not win:
+            if not win or win.get('is_focused') is not True or (
+                    win.get('app_id'), win.get('pid')) != tuple(target[1:3]):
                 return None, ''
             ws_id = win.get('workspace_id')
             output = ''
@@ -105,7 +106,7 @@ def window_placement(target):
                 workspaces = _niri_request_raw(path, 'Workspaces')
                 if isinstance(workspaces, list):
                     ws = next((w for w in workspaces if isinstance(w, dict) and w.get('id') == ws_id), None)
-                    if ws and isinstance(ws.get('output'), str):
+                    if ws and ws.get('is_focused') is True and isinstance(ws.get('output'), str):
                         output = ws['output']
             return (ws_id if type(ws_id) is int else None), output
     except (Refused, OSError, ValueError, TypeError):

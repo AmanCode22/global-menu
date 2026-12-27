@@ -7,11 +7,8 @@
 -- click_through = false absorbs accidental pointer clicks on the target app
 -- while keeping the Cancel button clickable.
 
-local LAYER_ID = "shield"
-
 local active = nil         -- latest discovery table from state channel
-local isShown = false
-local lastOutput = nil
+local acknowledged = nil
 local animPhase = 0
 local radiusScale = nil
 
@@ -24,14 +21,6 @@ local function getRadius(base)
     return base
 end
 
-local function configureLayer(props)
-    if noctalia.layer == nil or noctalia.layer.configure == nil then
-        return false
-    end
-    local ok = pcall(noctalia.layer.configure, LAYER_ID, props)
-    return ok
-end
-
 local function isDeterminate(d)
     return type(d) == "table" and type(d.current) == "number"
             and type(d.total) == "number" and d.total > 0
@@ -39,41 +28,13 @@ end
 
 local function updateAnimTimer()
     if noctalia.setUpdateInterval == nil then return end
-    if active ~= nil and isShown and not isDeterminate(active) then
+    if active ~= nil and not isDeterminate(active) then
         -- Smooth indeterminate sweep without stalling low-end CPUs.
         noctalia.setUpdateInterval(120)
     else
         -- Determinate updates repaint immediately on real progress events.
         noctalia.setUpdateInterval(1000)
     end
-end
-
-local function hideLayer()
-    if isShown then
-        if noctalia.layer ~= nil and noctalia.layer.hide ~= nil then
-            pcall(noctalia.layer.hide, LAYER_ID)
-        end
-        isShown = false
-        lastOutput = nil
-    end
-    updateAnimTimer()
-end
-
-local function showLayer(output)
-    local target = (type(output) == "string" and output ~= "") and output or "focused"
-    if not isShown or lastOutput ~= target then
-        configureLayer({
-            output = target,
-            layer = "overlay",
-            keyboard = "none",
-        })
-        if noctalia.layer ~= nil and noctalia.layer.show ~= nil then
-            pcall(noctalia.layer.show, LAYER_ID)
-        end
-        isShown = true
-        lastOutput = target
-    end
-    updateAnimTimer()
 end
 
 local function resolveAccent()
@@ -85,41 +46,11 @@ local function resolveAccent()
 end
 
 local function resolveOutputSize()
-    local target = nil
-    if type(layer) == "table" and type(layer.outputName) == "function" then
-        local okName, name = pcall(layer.outputName)
-        if okName and type(name) == "string" and name ~= "" then
-            target = name
-        end
+    local target = layer.outputName()
+    if target ~= active.output then return nil end
+    for _, out in ipairs(noctalia.outputs()) do
+        if out.name == target then return out.width, out.height end
     end
-    if target == nil and type(active) == "table" and
-            type(active.output) == "string" and active.output ~= "" then
-        target = active.output
-    end
-    if noctalia.outputs ~= nil then
-        local ok, outputs = pcall(noctalia.outputs)
-        if ok and type(outputs) == "table" then
-            local fallbackW, fallbackH = nil, nil
-            for _, out in ipairs(outputs) do
-                if type(out) == "table" then
-                    local w = tonumber(out.width)
-                    local h = tonumber(out.height)
-                    if w and h and w > 0 and h > 0 then
-                        if fallbackW == nil then
-                            fallbackW, fallbackH = w, h
-                        end
-                        if target == nil or out.name == target then
-                            return w, h
-                        end
-                    end
-                end
-            end
-            if fallbackW and fallbackH then
-                return fallbackW, fallbackH
-            end
-        end
-    end
-    return nil, nil
 end
 
 local function stageTitle(stage)
@@ -132,25 +63,24 @@ local function stageTitle(stage)
     return "Preparing discovery"
 end
 
-local function requestCancel()
-    if active == nil then
-        hideLayer()
-        return
-    end
-    local gen = active.generation
-    active = nil
-    hideLayer()
+local function requestCancel(snapshot)
+    if snapshot ~= active then return end
     noctalia.state.set("discoveryCancel", {
-        generation = gen,
-        t = noctalia.nowMs(),
+        epoch = snapshot.epoch, generation = snapshot.generation, t = noctalia.nowMs(),
     })
 end
 
 local function buildTree()
-    if active == nil or not isShown then
+    if active == nil then return ui.box({ width = 1, height = 1 }) end
+    local snapshot = active
+    local outW, outH = resolveOutputSize()
+    if not outW or outW < 160 or outH < 180 then
+        requestCancel(snapshot)
         return ui.box({ width = 1, height = 1 })
     end
-
+    local compact = outW < 390 or outH < 300
+    local width = math.min(380, outW - 16)
+    local pad = compact and 10 or 24
     local accent = resolveAccent()
     local hasDeterminate = type(active.current) == "number"
             and type(active.total) == "number" and active.total > 0
@@ -205,7 +135,7 @@ local function buildTree()
         })
     end
 
-    local barWidth = 332
+    local barWidth = width - pad * 2
     local barWidget
     if hasDeterminate then
         barWidget = ui.progress({
@@ -217,7 +147,7 @@ local function buildTree()
             height = 7,
         })
     else
-        local seg = 112
+        local seg = math.floor(barWidth / 3)
         local lead = math.floor(fraction * (barWidth - seg))
         local trail = math.max(0, barWidth - seg - lead)
         barWidget = ui.row({
@@ -242,7 +172,7 @@ local function buildTree()
         border = "outline/0.30",
         borderWidth = 1,
         align = "center",
-        onClick = requestCancel,
+        onClick = function() requestCancel(snapshot) end,
     }, {
         ui.label({
             text = "Cancel",
@@ -255,16 +185,16 @@ local function buildTree()
 
     local card = ui.column({
         key = "shield-card",
-        width = 380,
+        width = width,
         radius = getRadius(18),
-        padding = 24,
-        gap = 18,
+        padding = pad,
+        gap = compact and 8 or 18,
         fill = "surface",
         border = "outline/0.35",
         borderWidth = 1,
     }, {
         ui.row({ gap = 14, align = "center" }, {
-            iconWidget,
+            compact and ui.box({ width = 0 }) or iconWidget,
             ui.column({ gap = 3, flexGrow = 1 }, {
                 ui.label({
                     text = appLabel,
@@ -310,7 +240,7 @@ local function buildTree()
         }),
         ui.row({ gap = 10, align = "center" }, {
             ui.label({
-                text = "Keyboard stays with the app",
+                text = compact and "" or "Keyboard stays with the app",
                 fontSize = 11,
                 color = "on_surface_variant",
                 flexGrow = 1,
@@ -320,11 +250,10 @@ local function buildTree()
         }),
     })
 
-    local outW, outH = resolveOutputSize()
     local rootProps = {
         width = outW or "fill",
         height = outH or "fill",
-        fill = "surface/0.72",
+        fill = accent .. "/0.24",
         align = "center",
     }
     return ui.column(rootProps, {
@@ -336,8 +265,14 @@ end
 
 local function paint()
     local tree = buildTree()
-    if type(layer) == "table" and type(layer.render) == "function" then
-        layer.render(tree)
+    local ok, result = pcall(layer.render, tree)
+    if active and (not ok or result == false) then
+        requestCancel(active)
+    elseif active and acknowledged ~= active.generation then
+        acknowledged = active.generation
+        noctalia.state.set("shieldReady", {
+            epoch = active.epoch, generation = active.generation, output = active.output,
+        })
     end
     return tree
 end
@@ -345,13 +280,11 @@ end
 local function applyState(value)
     if type(value) ~= "table" or value.state ~= "active" or
             noctalia.getConfig("accessible_menus") ~= true then
-        active = nil
-        hideLayer()
-        paint()
-        return
+        active, acknowledged = nil, nil
+    else
+        active = value
     end
-    active = value
-    showLayer(value.output)
+    updateAnimTimer()
     paint()
 end
 
@@ -361,7 +294,7 @@ function render()
 end
 
 function update()
-    if active == nil or not isShown or isDeterminate(active) then return end
+    if active == nil or isDeterminate(active) then return end
     animPhase = (animPhase + 1) % 20
     paint()
 end
@@ -372,7 +305,7 @@ end)
 
 function onExit()
     active = nil
-    hideLayer()
+    updateAnimTimer()
 end
 
 applyState(noctalia.state.get("discovery"))

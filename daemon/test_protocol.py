@@ -942,7 +942,10 @@ class Platform(unittest.TestCase):
             d.emit_current = Mock()
             d.target = None
             d.worker = Mock()
-            d._accessible_menu()
+            with patch.object(gmd, 'window_placement', return_value=(1, 'winit')):
+                d._accessible_menu()
+            d.worker.submit.assert_not_called()
+            d.handle_command(dict(cmd='shieldReady', generation=0, output='winit'))
             d.generation += 1
             cache = gmd.Cache(tmp,d.app_id)
             d._access_done(0,cache,'Ready',[])
@@ -1008,9 +1011,9 @@ class Platform(unittest.TestCase):
         import compatibility as c
         def fake_req(path, req):
             if req == 'Windows':
-                return [{'id': 7, 'app_id': 'demo', 'pid': 42, 'workspace_id': 3}]
+                return [{'id': 7, 'app_id': 'demo', 'pid': 42, 'is_focused': True, 'workspace_id': 3}]
             if req == 'Workspaces':
-                return [{'id': 3, 'output': 'eDP-1'}]
+                return [{'id': 3, 'is_focused': True, 'output': 'eDP-1'}]
             return []
         with patch.object(c, 'focus_provider', return_value='niri'), \
                 patch.dict('os.environ', {'NIRI_SOCKET': '/tmp/fake.sock'}), \
@@ -1034,7 +1037,9 @@ class Platform(unittest.TestCase):
             d.generation = 4
             d._discovery = meta
             d.access_busy = 'learning'
-            # Stale and non-int generations must be rejected.
+            self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery'}))
+            for bad in (None, False, 4.0):
+                self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': bad}))
             self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': 3}))
             self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': True}))
             self.assertFalse(d.handle_command({'cmd': 'cancelDiscovery', 'generation': '4'}))

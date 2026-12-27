@@ -995,7 +995,7 @@ class Session:
             for idx, (ref, route, role) in enumerate(surface_nodes, 1):
                 if total_surfaces:
                     self._progress('surfaces', f'Inspecting control group {idx} of {total_surfaces}',
-                                   idx, total_surfaces)
+                                   idx - 1, total_surfaces)
                 name = self.name(ref)
                 if role == 63:
                     candidates = [('toolbar', 'Tools')]
@@ -1131,7 +1131,7 @@ class Session:
         headings = [n for n in self.rows(*self.bar_rows(*bars[0])) if not n.get('separator')]
         total = len(headings)
         for idx, node in enumerate(headings, 1):
-            self._progress('inspecting', f'Reading menu {idx} of {total}', idx, total)
+            self._progress('inspecting', f'Reading menu {idx} of {total}', idx - 1, total)
             node.update(hidden=hidden, bar=bars[0][1])
             if 10 in node['_state']:
                 raise Refused('Cancelled')
@@ -1151,7 +1151,7 @@ class Session:
             if any(not c.get('separator') for c in node['children']):
                 result.append(node)
         require(result, 'No menubar')
-        self._progress('validating', 'Validating discovered menu', total, total)
+        self._progress('validating', 'Validating discovered menu')
         return result
 
     def refresh(self, menus, reveal=False):

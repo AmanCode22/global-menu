@@ -248,7 +248,7 @@ local function buildAppMenu()
         if status == "Setting up" then
             local active = noctalia.state.get("discovery")
             local cancelAction = (type(active) == "table" and active.generation ~= nil)
-                    and { cmd = "cancelDiscovery", generation = active.generation }
+                    and { cmd = "cancelDiscovery", generation = active.generation, epoch = active.epoch }
                     or { cmd = "clearMenu" }
             items[#items + 1] = { label = "Cancel discovery", action = cancelAction }
         else
@@ -406,7 +406,11 @@ local function activate(item, index, revision)
     end
     if item.action ~= nil then
         -- synthetic command: window control or app-menu action
-        postCommand(item.action, revision, item.label)
+        if item.action.cmd == "cancelDiscovery" then
+            noctalia.state.set("discoveryCancel", item.action)
+        else
+            postCommand(item.action, revision, item.label)
+        end
         panel.close()
         return
     end
