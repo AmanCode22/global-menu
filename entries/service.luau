@@ -13,6 +13,7 @@ local pluginDir = noctalia.pluginDir()
 local PANEL_ID = "amancode22/global-menu:menu"
 
 local daemonHandle = nil
+local streamGeneration = 0
 local lastPingMs = 0
 local lastSpawnMs = 0
 local pendingChunks = nil      -- { id, part, chunks, body }
@@ -42,6 +43,11 @@ end
 -- publish a plain-data snapshot for the other entries
 local function publish(menu)
     noctalia.state.set("menu", menu)
+    -- A compact revision guard; HUD queries never copy menu.tree.
+    noctalia.state.set("hudContext", {
+        epoch = menu.epoch, id = menu.id, windowId = menu.windowId,
+        app = menu.app, appName = menu.appName, source = menu.source,
+    })
 end
 
 local function focusIdentity(menu)
@@ -71,6 +77,7 @@ local function hasVisibleBarContent(menu)
 end
 
 local previousMenu = noctalia.state.get("menu")
+local menuEpoch = tonumber(noctalia.state.get("menuEpoch")) or 0
 local lastFocusIdentity = focusIdentity(previousMenu)
 local hasPreviousMenu = type(previousMenu) == "table"
 
@@ -88,6 +95,23 @@ local function closePanelForMenu(menu)
         noctalia.log("[global-menu] closing popup after focused window/menu changed")
         noctalia.togglePanel(PANEL_ID)
     end
+end
+
+local VALID_DESKTOP_STATES = {
+    known = true,
+    unknown = true,
+    stale = true,
+    unsupported = true,
+}
+
+local function retireMenu()
+    pendingChunks = nil
+    local empty = { app = "", title = "", source = "none", tree = {}, epoch = menuEpoch }
+    closePanelForMenu(empty)
+    publish(empty)
+    noctalia.state.set("window", nil)
+    noctalia.state.set("desktop", false)
+    noctalia.state.set("desktopState", "unknown")
 end
 
 -- send a command to the daemon (authenticated with the hello token)
@@ -117,6 +141,9 @@ local function onLine(line)
 
     local kind = msg.type
     if kind == "hello" then
+        menuEpoch = menuEpoch + 1
+        noctalia.state.set("menuEpoch", menuEpoch)
+        retireMenu()
         failedStarts = 0
         lastErrorLine = nil
         port = tonumber(msg.port)
@@ -154,7 +181,7 @@ local function onLine(line)
                 local menu = {
                     app = msg.app, title = msg.title,
                     appName = msg.appName, windowId = msg.windowId,
-                    source = msg.source, id = msg.id,
+                    source = msg.source, id = msg.id, epoch = menuEpoch,
                 }
                 pendingChunks.menu = menu
                 local raw = table.concat(pendingChunks.body, "")
@@ -173,7 +200,7 @@ local function onLine(line)
             local menu = {
                 app = msg.app, title = msg.title,
                 appName = msg.appName, windowId = msg.windowId,
-                source = msg.source, tree = msg.tree or {}, id = msg.id,
+                source = msg.source, tree = msg.tree or {}, id = msg.id, epoch = menuEpoch,
             }
             closePanelForMenu(menu)
             publish(menu)
@@ -196,6 +223,14 @@ local function onLine(line)
         -- live state of the focused window (maximized/minimized/fullscreen);
         -- nil when no window is focused
         noctalia.state.set("window", msg.state)
+        local dstate = VALID_DESKTOP_STATES[msg.desktopState] and msg.desktopState or "unknown"
+        noctalia.state.set("desktopState", dstate)
+        if dstate == "unsupported" and msg.state == nil and msg.desktop ~= true then
+            -- compositor lost or protocol unavailable: clear unsafe target state
+            noctalia.state.set("desktop", false)
+        else
+            noctalia.state.set("desktop", features.toplevels == true and msg.desktop == true)
+        end
     elseif kind == "fatal" then
         noctalia.notifyError("Global Menu", tostring(msg.error or "daemon failed"))
         log("fatal: " .. tostring(msg.error))
@@ -216,7 +251,11 @@ local function spawnDaemon()
         shq(script), shq(dataDir),
         shq(pluginDir .. "/daemon/shortcuts/apps"),
         shq("amancode22/global-menu"))
-    local ok = noctalia.runStream(cmd, onLine)
+    streamGeneration = streamGeneration + 1
+    local generation = streamGeneration
+    local ok = noctalia.runStream(cmd, function(line)
+        if not killed and generation == streamGeneration then onLine(line) end
+    end)
     if not ok then
         log("could not start the daemon; is python3-dbus installed?")
         noctalia.notifyError("Global Menu",
@@ -228,6 +267,7 @@ end
 
 local function killDaemon()
     killed = true
+    streamGeneration = streamGeneration + 1
     local raw = noctalia.readFile(dataDir .. "/daemon.pid")
     if raw == nil then return end
     local pid = tonumber(tostring(raw):match("^%s*(%d+)"))
@@ -253,6 +293,10 @@ end
 
 -- ---------------------------------------------------------------- lifecycle
 
+noctalia.state.set("port", nil)
+noctalia.state.set("token", nil)
+noctalia.state.set("features", {})
+retireMenu()
 spawnDaemon()
 
 noctalia.setUpdateInterval(6000)
@@ -287,6 +331,8 @@ function update()
         token = nil
         noctalia.state.set("port", nil)
         noctalia.state.set("token", nil)
+        noctalia.state.set("features", {})
+        retireMenu()
         -- a moment for the old process to die before starting a new one
         lastSpawnMs = 0
         spawnDaemon()
@@ -294,6 +340,8 @@ function update()
 end
 
 function onConfigChanged()
+    -- the bar widget has no config hook of its own; this re-renders it
+    noctalia.state.set("configRev", noctalia.nowMs())
     if port == nil then return end
     postCommand(noctalia.json.encode({
         cmd = "config",

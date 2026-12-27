@@ -2,7 +2,7 @@
 
 A macOS-style menu bar for Noctalia Shell. The focused application's menus
 move into the top bar: the app name plus one label per top-level menu, with a
-popup that renders the full menu tree — checkmarks, accelerators, submenus and
+popup that renders the full menu tree — checkmarks, icons, accelerators, submenus and
 keyboard navigation — and activates items in the real application. Clicking
 the app name opens a macOS-style application menu (About, Minimize, Maximize,
 Fullscreen, Resize and Quit), and menu labels that do not fit the bar move
@@ -27,10 +27,16 @@ under a » button instead of being cut off.
 - `wtype` on `PATH` if you want **shortcut menus**: item clicks either
   activate a GTK action on the application's own action bus (GIMP-style
   mappings) or synthesize real keystrokes into the focused window.
-- Window tracking uses the standard `wlr_foreign_toplevel_management_unstable_v1`
-  Wayland protocol, so any compositor that speaks it works identically —
-  Hyprland, niri, sway, river, Wayfire, labwc, KWin, MangoWC and others.
-  No compositor-specific IPC (`hyprctl`, `niri msg`, `swaymsg`, ...) is used.
+- Window tracking is **protocol-first and WM-independent**: the daemon
+  discovers advertised Wayland protocols dynamically from the registry
+  (`zwlr_foreign_toplevel_manager_v1`, `ext_workspace_manager_v1`,
+  `ext_foreign_toplevel_list_v1`) and reports explicit capability and workspace
+  states (`known`, `unknown`, `stale`, `unsupported`). Optional direct-socket
+  workspace-occupancy adapters exist for Niri, Sway/i3, Hyprland and Umbriel
+  (plus Umbriel IPC for maximize/fullscreen, which its foreign-toplevel handles
+  omit). No adapter is required: unknown compositors never treat overlay/launcher
+  deactivation alone as an empty desktop, and conflicting live sockets fall back
+  safely unless `GLOBAL_MENU_FOCUS_PROVIDER` is explicitly set.
 - For native menus, the application must either register with the AppMenu
   registrar (most Qt, Electron, Chromium and Firefox apps) or export a
   GTK menubar (GTK 3/4 apps). Qt applications that export a menubar but
@@ -41,18 +47,29 @@ under a » button instead of being cut off.
 ## Usage
 
 Once enabled, open Noctalia's settings and add the **Global Menu** (`menubar`)
-widget to your bar. The widget appears only when a window is focused.
+widget to your bar. With no focused window it shows a Finder-style menu.
 
 - Click a menu label in the bar to open the popup on that menu; click the
   same label again (or re-click the app name) to close it. Switching labels
-  while the popup is open closes and reopens it, so it re-anchors under the
-  freshly clicked label like on macOS.
+  while the popup is open closes and reopens it for the newly selected menu.
+  The popup sizes itself to its rows before it shows, and its contents pop in.
+- Click the **logo** (default `brand-apple-filled`) for *About This PC*,
+  *System Settings...*, *Sleep*, *Restart...*, *Shut Down...*, *Lock Screen* and
+  *Log Out*. Sleep, restart, shutdown and logout require a second explicit confirmation. Lock runs directly. Session requests use `noctalia msg session`. *About This PC* shows `user@hostname`, OS, kernel, CPU,
+  memory and uptime, plus the GPU when `lspci` is available.
 - Click the **application name** to open the app menu: *About \<app\>* (opens
-  an info view with the app id, menu source and window state), *Minimize*,
-  *Maximize*, *Fullscreen* (with live checkmarks), a *Resize* group
-  (*Restore Size*, *Maximize*, *Fullscreen*) and *Quit \<app\>* — which
-  activates the application's own Quit item when it exports one, and
-  otherwise closes every window of the app.
+  an info view with the app id, menu source and window state) and
+  *Quit \<app\>* — which
+  activates the application's own Quit item when it exports one, and otherwise
+  closes every window of the app. A menu the app names after itself (or a GTK
+  app menu) is not repeated in the bar; its items appear in this menu under
+  *About*.
+- Every focused app gets a **Window** menu. Shell window controls appear in a separate *Window Controls* subgroup when an application already supplies its own Window menu, otherwise in a new Window menu before *Help*. Native actions are preserved; only known duplicate built-in fallback controls are replaced.
+- On a workspace with no visible window, the name reads **Finder**. Its menu
+  holds *New Finder Window*, *Preferences...* and *Open Trash*; decorative
+  *File*, *Edit*, *View*, *Window* and *Help* menus follow it.
+- Popup rows get an icon matched from their label's words (*New Tab*, *Save*,
+  *Quit*, ...); a checkmark takes its place when the item is toggled on.
 - Inside the popup: `Up`/`Down` move the selection and keep it visible,
   `Right` enters a submenu, `Left` or `Backspace` goes back, and `Return`
   activates. The About view's back row and the same keys return to the app menu.
@@ -131,10 +148,15 @@ plugin row); the two widget settings are edited where the widget is added.
 | `hover_navigation` | `bool` | `true` | Switch top-level menus and select rows by hovering; submenus still require click or `Right`. |
 | `shortcut_menus` | `bool` | `true` | Curated menus for apps that export none; clicks activate GTK actions or send keystrokes (`wtype`). |
 | `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
-| `highlight_color` | `select` | `primary` | Theme color for the open menu's label and the hovered or selected row: `primary`, `secondary` or `tertiary`. |
-| `highlight_style` | `select` | `tint` | `tint` shades the highlight faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. |
-| `max_menus` | `int` (widget) | `0` | Hard cap on top-level menu labels in the bar; `0` shows every menu. |
+| `available_menus_only` | `bool` | `false` | Hide items that are disabled right now, and menus left with none (e.g. a Help menu whose items are all unavailable). The empty-desktop Finder menus always show. |
+| `highlight_color` | `select` | `primary` | Theme color for the app name in the bar and the popup's hovered or selected row: `primary`, `secondary` or `tertiary`. |
+| `highlight_style` | `select` | `tint` | `tint` shades the popup's highlighted row faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. Active and hovered bar pills reflect the selected highlight style. |
+| `logo_icon` | `glyph` (widget) | `brand-apple-filled` | *Glyph*: icon before the app name that opens *About This PC*; empty (with no custom image) hides it. |
+| `logo_image` | `file` (widget) | `""` | *Custom Image*: picture used instead of the glyph; empty uses the glyph. |
+| `icon_scale` | `double` (widget) | `1.0` | *Icon Scale*: logo glyph or custom image size relative to the default glyph size (0.1 to 2.0, step 0.1). |
+| `max_menus` | `int` (widget) | `0` | Maximum number of visible top-level labels; extra labels remain accessible under ». `0` uses the width budget alone. |
 | `bar_max_width` | `int` (widget) | `0` | Max width in px for the app name and menu labels before the rest moves under »; `0` fits to half of the screen width. |
+| `menu_spacing` | `int` (widget) | `8` | Space in px between the app name and each menu label. |
 
 Corner radii of the menu labels and rows follow the shell's roundness setting
 (`shell.corner_radius_scale`), so a square shell gets square menus.
@@ -162,7 +184,8 @@ Reloads custom shortcut mappings from
 - **Spawned processes.** A `python3` companion daemon (`daemon/globalmenu_daemon.py`)
   is started with the plugin and owns all D-Bus and Wayland work; it is
   stopped when the plugin is disabled, reloaded or uninstalled. Shortcut
-  activation may run `wtype`.
+  activation may run `wtype`; Maximize and Fullscreen run `umbriel msg` on
+  Umbriel; fallback Session items run `noctalia msg session <action>`.
 - **Network.** The Luau entries talk to the daemon over `127.0.0.1` only
   (loopback HTTP on an ephemeral port); no external hosts are contacted.
 - **Files.** Runtime state (pid file, cached menu data) lives under the
@@ -214,3 +237,13 @@ this project would not exist without it.
 ## License
 
 GPL-3.0-or-later; see `LICENSE`.
+
+### Independent-feature validation
+
+Run `cd daemon && python3 test_daemon.py` and, from the repository root,
+`lua5.4 tests/independent.lua`. The offline frontend harness exercises the
+actual panel and widget callbacks using mocked Noctalia APIs. It does not
+verify the host's rendering, compositor behavior, or real session commands.
+Umbriel IPC and empty-desktop behavior on real workspaces still need live
+validation. The default width budget remains an estimate, not a measured
+Noctalia slot width.
