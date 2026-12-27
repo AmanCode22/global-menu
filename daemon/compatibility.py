@@ -53,8 +53,8 @@ def _niri_ipc_timeout():
     return .35
 
 
-def _niri_request(path, request):
-    """Bound both total wall time and bytes, even for a stalled partial reply."""
+def _niri_request_raw(path, request):
+    """Bound both total wall time and bytes; return raw Ok payload dict."""
     deadline = time.monotonic() + _niri_ipc_timeout()
     limit = 4 * 1024 * 1024
     reply = bytearray()
@@ -79,6 +79,38 @@ def _niri_request(path, request):
     require(isinstance(value, dict) and isinstance(value.get('Ok'), dict)
             and request in value['Ok'], 'ipc_unavailable')
     return value['Ok'][request]
+
+
+def _niri_request(path, request):
+    return _niri_request_raw(path, request)
+
+
+def window_placement(target):
+    """Return (workspace_id, output_name) for a proven target window, or (None, '')."""
+    if not target:
+        return None, ''
+    try:
+        provider = focus_provider()
+        if provider == 'niri' and os.getenv('NIRI_SOCKET'):
+            path = os.getenv('NIRI_SOCKET')
+            wins = _niri_request_raw(path, 'Windows')
+            if not isinstance(wins, list):
+                return None, ''
+            win = next((w for w in wins if isinstance(w, dict) and w.get('id') == target[0]), None)
+            if not win:
+                return None, ''
+            ws_id = win.get('workspace_id')
+            output = ''
+            if type(ws_id) is int:
+                workspaces = _niri_request_raw(path, 'Workspaces')
+                if isinstance(workspaces, list):
+                    ws = next((w for w in workspaces if isinstance(w, dict) and w.get('id') == ws_id), None)
+                    if ws and isinstance(ws.get('output'), str):
+                        output = ws['output']
+            return (ws_id if type(ws_id) is int else None), output
+    except (Refused, OSError, ValueError, TypeError):
+        pass
+    return None, ''
 
 
 def _read_json(argv):
