@@ -327,6 +327,33 @@ set("menu", makeLargeMenu(100, 4003, 23, 1, false))
 assert(hud.currentMenu("q").id == 4003)
 noctalia.state.watch = origWatch
 
+-- Real HUD callback must send a small request and ignore stale responses.
+local origHttp = noctalia.http
+local callbacks = {}
+local requests = {}
+set("hudContext", { epoch=1, id=4003, windowId=23, source="gtk", appName="Demo" })
+noctalia.http = function(req, cb)
+    requests[#requests+1] = req
+    callbacks[#callbacks+1] = cb
+    return true
+end
+local hudEnv = setmetatable({}, {__index=_G})
+assert(loadfile("entries/hud.luau", "t", hudEnv))()
+menuReads = 0
+hudEnv.onQuery("first")
+hudEnv.onQuery("second")
+assert(menuReads == 0 and #requests == 2)
+assert(requests[2].url:find("/hud-search", 1, true) and requests[2].body.query == "second")
+callbacks[1]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="old",title="Old"}}}})
+assert(hudRows[1].title ~= "Old")
+callbacks[2]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="new",title="New"}}}})
+assert(hudRows[1].title == "New")
+hudEnv.onQuery("third")
+set("hudContext", {epoch=1,id=4004,windowId=23,source="gtk"})
+callbacks[3]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="stale",title="Stale"}}}})
+assert(hudRows[1].title ~= "Stale")
+noctalia.http = origHttp
+
 -- Service must propagate explicit desktopState and normalize invalid values.
 local svcStream = nil
 local origRunStream = noctalia.runStream

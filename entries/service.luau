@@ -43,6 +43,11 @@ end
 -- publish a plain-data snapshot for the other entries
 local function publish(menu)
     noctalia.state.set("menu", menu)
+    -- A compact revision guard; HUD queries never copy menu.tree.
+    noctalia.state.set("hudContext", {
+        epoch = menu.epoch, id = menu.id, windowId = menu.windowId,
+        app = menu.app, appName = menu.appName, source = menu.source,
+    })
 end
 
 local function focusIdentity(menu)

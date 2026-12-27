@@ -508,8 +508,22 @@ assert probe.handle_command({'cmd': 'window', 'action': 'unminimize_all'}) is Tr
 probe._workspace_desktop_answered((False, False), gen=20, rev=20, provider='niri', target=target)
 assert probe.handle_command(activation) is False
 probe._workspace_desktop_answered((False, True), gen=20, rev=20, provider='niri', target=target)
-assert probe.handle_command(activation) is True
-assert probe.handle_command(close_window) is True
+assert probe.handle_command(activation) is False, 'cached occupancy cannot authorize a silent switch'
+assert probe.handle_command(close_window) is False
+evidence = ('niri', 20, target)
+assert probe.handle_command(activation, retained_evidence=evidence) is True
+assert probe.handle_command(close_window, retained_evidence=evidence) is True
+# Dispatch completion must reject an empty workspace even with unchanged revision.
+reported = []
+probe._report_command = lambda request, ok: reported.append(ok)
+probe._finish_retained_command(activation, bridge, 'niri', 20, 42, target, (True, False))
+assert reported == [False]
+probe._finish_retained_command(activation, bridge, 'niri', 20, 42, target, (False, True))
+assert reported == [False, True]
+assert probe._needs_ambiguous_workspace_refresh()
+win.activated = True
+assert not probe._needs_ambiguous_workspace_refresh()
+win.activated = False
 # Switching workspaces while the new reply is delayed invalidates old evidence.
 probe._window_state_rev += 1
 probe._desktop_query_running = True
@@ -783,6 +797,28 @@ assert command_results == [{
     command_results
 print('failed activation result reporting OK')
 
+# The daemon search index covers cold large trees, stable ranking, browsing and
+# safety exclusions without invoking Luau or copying a host menu.
+from hudsearch import HudIndex
+large = [{'label': 'File', 'children': [
+    {'label': 'Action %d' % i, 'key': 'k%d' % i} for i in range(1000)] +
+    [{'label': 'Save', 'key': 'save', 'toggleState': True, 'toggleType': 'check', 'accelLabel': 'Ctrl+S'},
+     {'label': 'Disabled', 'key': 'disabled', 'enabled': False},
+     {'label': 'Restart', 'key': 'Session  »  Restart'}]}]
+index = HudIndex('demo', 'fallback', 7, 42, large)
+req = {'epoch': 2, 'windowId': 7, 'menuId': 42, 'mode': 'search', 'query': 'save'}
+rows = index.response(req)['rows']
+assert len(rows) == 1 and rows[0]['title'] == '✓ File › Save   (Ctrl+S)'
+assert rows[0]['id'] == '\x01action:2:7:42:save'
+assert index.response(dict(req, query='restart'))['rows'] == []
+assert index.response(dict(req, query='disabled'))['rows'] == []
+assert len(index.response(dict(req, query='action'))['rows']) == 80
+assert index.response(dict(req, mode='browse', query=''))['rows'][0]['id'] == '\x01open:File'
+assert index.response(dict(req, mode='browse', query='File › save'))['rows'][0]['id'].endswith(':save')
+assert not index.response(dict(req, menuId=41))['ok']
+assert not index.response(dict(req, windowId=8))['ok']
+print('daemon HUD search index OK')
+
 # --- failed synthesized keystrokes surface their actual error ---------------
 import keyer as keyer_module
 
@@ -856,6 +892,15 @@ status = raw_request('GET', '/health',
                      [('Host', '127.0.0.1:%d' % port),
                       ('X-GlobalMenu-Token', daemon.token)])
 assert ' 200 ' in status, status
+# Search uses the same token gate, not the command queue.
+daemon.out.hud_index = index
+search_body = json.dumps(req).encode()
+assert ' 403 ' in raw_request('POST', '/hud-search',
+    [('Host', '127.0.0.1:%d' % port), ('Content-Type', 'application/json')], search_body)
+assert ' 200 ' in raw_request('POST', '/hud-search',
+    [('Host', '127.0.0.1:%d' % port), ('Content-Type', 'application/json'),
+     ('X-GlobalMenu-Token', daemon.token)], search_body)
+assert len(received) == 1, 'search must never enqueue a command'
 daemon._http.shutdown()
 daemon._http.server_close()
 print('loopback HTTP auth OK: unauthenticated repro rejected, '

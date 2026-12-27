@@ -49,6 +49,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from hudsearch import HudIndex                       # noqa: E402
 from fallback import FallbackMenu                 # noqa: E402
 from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
@@ -63,6 +64,7 @@ RESEND_AFTER_ACTIVATE_MS = 300
 WINDOW_STATE_COALESCE_MS = 30
 DESKTOP_MAX_AGE_SEC = 10.0
 DESKTOP_RETRY_DELAYS_MS = (200, 600)
+AMBIGUOUS_WORKSPACE_REFRESH_MS = 750
 
 
 class StdoutBridge(object):
@@ -71,6 +73,7 @@ class StdoutBridge(object):
     def __init__(self):
         self._lock = threading.Lock()
         self.tree_seq = 0
+        self.hud_index = None
 
     def line(self, payload):
         try:
@@ -93,6 +96,9 @@ class StdoutBridge(object):
         header = {'type': 'menu', 'app': app_id or '', 'title': title or '',
                   'appName': app_name or '', 'source': source,
                   'windowId': window_id, 'id': self.tree_seq}
+        # Publish an immutable search snapshot for the authenticated HTTP worker.
+        # The launcher never clones or traverses the full tree to search it.
+        self.hud_index = HudIndex(app_id or '', source, window_id, self.tree_seq, tree)
         try:
             body = json.dumps(tree)
         except (TypeError, ValueError):
@@ -175,15 +181,25 @@ class CommandServer(BaseHTTPRequestHandler):
             self._deny()
             return
         ctype = self.headers.get('Content-Type', '').split(';', 1)[0]
-        if self.path != '/cmd' or ctype.strip().lower() != 'application/json':
+        if self.path not in ('/cmd', '/hud-search') or ctype.strip().lower() != 'application/json':
             self._reply({'ok': False})
             return
         try:
             length = int(self.headers.get('Content-Length', 0))
+            if length < 0 or length > 65536:
+                self._reply({'ok': False})
+                return
             body = self.rfile.read(length) if length else b'{}'
             request = json.loads(body.decode('utf-8'))
         except (ValueError, OSError):
             self._reply({'ok': False})
+            return
+        if not isinstance(request, dict):
+            self._reply({'ok': False})
+            return
+        if self.path == '/hud-search':
+            index = getattr(self.daemon_ref.out, 'hud_index', None)
+            self._reply(index.response(request) if index else {'ok': False})
             return
         self.daemon_ref.queue_command(request)
         self._reply({'ok': True})
@@ -229,6 +245,8 @@ class GlobalMenuDaemon(object):
         self._desktop_query_failures = 0
         self._desktop_query_running = False
         self._desktop_query_again = False
+        self._ambiguous_workspace_id = 0
+        self._retained_dispatch_pending = False
 
         self.config = {'shortcutMenus': True, 'fallbackMenus': True}
         self._http = None
@@ -339,6 +357,7 @@ class GlobalMenuDaemon(object):
         self._emit_hello()
         # publish the focused window's state (maximized/minimized/...)
         self._emit_window_state()
+        self._sync_ambiguous_workspace_refresh()
         # first resolve once things settle
         GLib.timeout_add(600, self.resolve)
         return True
@@ -403,6 +422,7 @@ class GlobalMenuDaemon(object):
     def _on_wayland_disconnected(self):
         """Immediately invalidate unsafe targets and stale workspace state."""
         self._cancel_desktop_retry()
+        self._cancel_ambiguous_workspace_refresh()
         self._window_state_rev = getattr(self, '_window_state_rev', 0) + 1
         self._desktop_query_gen = getattr(self, '_desktop_query_gen', 0) + 1
         self._desktop_query_result = None
@@ -494,7 +514,36 @@ class GlobalMenuDaemon(object):
         provider = self._workspace_provider()
         if provider:
             self._refresh_workspace_desktop(provider)
+        self._sync_ambiguous_workspace_refresh()
         return self._emit_window_state()
+
+    def _needs_ambiguous_workspace_refresh(self):
+        win = self.wayland.focused_window() if self.wayland else None
+        return bool(self._workspace_provider() and win is not None and not win.activated)
+
+    def _cancel_ambiguous_workspace_refresh(self):
+        timer = getattr(self, '_ambiguous_workspace_id', 0)
+        if timer:
+            GLib.source_remove(timer)
+            self._ambiguous_workspace_id = 0
+
+    def _sync_ambiguous_workspace_refresh(self):
+        # Some compositors emit no toplevel event when an overlay keeps focus.
+        # Only sample in that ambiguous state, never while an app is active.
+        if self._needs_ambiguous_workspace_refresh():
+            if not getattr(self, '_ambiguous_workspace_id', 0):
+                self._ambiguous_workspace_id = GLib.timeout_add(
+                    AMBIGUOUS_WORKSPACE_REFRESH_MS, self._poll_ambiguous_workspace)
+        else:
+            self._cancel_ambiguous_workspace_refresh()
+
+    def _poll_ambiguous_workspace(self):
+        if not self._needs_ambiguous_workspace_refresh():
+            self._ambiguous_workspace_id = 0
+            return False
+        if not self._desktop_query_running and not self._desktop_retry_id:
+            self._refresh_workspace_desktop(self._workspace_provider())
+        return True
 
     def _refresh_workspace_desktop(self, provider):
         """Query focused-workspace emptiness off the main loop, bound to the
@@ -653,12 +702,68 @@ class GlobalMenuDaemon(object):
     def queue_command(self, request):
         GLib.idle_add(self._run_command, request)
 
+    def _window_scoped_request(self, request):
+        cmd = request.get('cmd')
+        return (cmd == 'window' and request.get('action') != 'unminimize_all') or (
+            cmd == 'activate' and not (getattr(self, 'source_name', None) == 'fallback'
+                and str(request.get('key', '')).startswith('Session  »  ')))
+
     def _run_command(self, request):
-        ok = False
         try:
+            bridge = getattr(self, 'wayland', None)
+            win = bridge.focused_window() if bridge and bridge.has_toplevels() else None
+            if self._window_scoped_request(request) and win is not None and not win.activated:
+                # Cached membership is not sufficient: a workspace switch behind
+                # an overlay may produce no toplevel event at all. Query anew
+                # off the main loop, then validate the same target and menu.
+                target = self._workspace_target()
+                provider = self._workspace_provider()
+                if (target is None or provider is None or request.get('windowId') != target[0]
+                        or getattr(self, '_retained_dispatch_pending', False)):
+                    self._report_command(request, False)
+                    return False
+                self._retained_dispatch_pending = True
+                rev = self._window_state_rev
+                menu_id = self.out.tree_seq
+
+                def work():
+                    try:
+                        result = query_workspace_desktop(provider, target=target[1:])
+                    except Exception:
+                        result = None
+                    GLib.idle_add(self._finish_retained_command, request, bridge,
+                                  provider, rev, menu_id, target, result)
+
+                try:
+                    threading.Thread(target=work, name='workspace-dispatch', daemon=True).start()
+                except Exception:
+                    self._retained_dispatch_pending = False
+                    raise
+                return False
             ok = bool(self.handle_command(request))
         except Exception as exc:      # never die from a bad command
             self.log('command error: %s' % exc)
+            ok = False
+        self._report_command(request, ok)
+        return False
+
+    def _finish_retained_command(self, request, bridge, provider, rev, menu_id, target, result):
+        self._retained_dispatch_pending = False
+        ok = False
+        try:
+            if (self.wayland is bridge and self._workspace_provider() == provider
+                    and self.out.tree_seq == menu_id and self._workspace_target() == target
+                    and result == (False, True)):
+                win = bridge.focused_window()
+                if win.activated or self._window_state_rev == rev:
+                    evidence = (provider, self._window_state_rev, target)
+                    ok = bool(self.handle_command(request, retained_evidence=evidence))
+        except Exception as exc:
+            self.log('workspace dispatch error: %s' % exc)
+        self._report_command(request, ok)
+        return False
+
+    def _report_command(self, request, ok):
         request_id = request.get('requestId')
         if request_id is not None:
             self.out.line({
@@ -669,7 +774,7 @@ class GlobalMenuDaemon(object):
             })
         return False
 
-    def handle_command(self, request):
+    def handle_command(self, request, retained_evidence=None):
         cmd = request.get('cmd')
         is_window_scoped = (cmd == 'window' and request.get('action') != 'unminimize_all')
         is_session_fallback = (
@@ -686,11 +791,15 @@ class GlobalMenuDaemon(object):
             # Never dispatch using occupancy from a previous revision or an
             # unrelated window. An expired snapshot can be refreshed on demand;
             # the user may retry once evidence is available.
-            if not self._window_target_verified():
-                provider = self._workspace_provider()
-                if (provider and not self._desktop_result_fresh() and
-                        not getattr(self, '_desktop_query_running', False)):
-                    self._refresh_workspace_desktop(provider)
+            win = self.wayland.focused_window()
+            if win.minimized:
+                return False
+            if not win.activated:
+                target = self._workspace_target()
+                if (target is None or retained_evidence != (
+                        self._workspace_provider(), getattr(self, '_window_state_rev', 0), target)):
+                    return False
+            elif retained_evidence is None and not self._window_target_verified():
                 return False
         if cmd == 'activate':
             revision = request.get('menuId')
@@ -990,6 +1099,7 @@ class GlobalMenuDaemon(object):
 
     def shutdown(self):
         self._cancel_desktop_retry()
+        self._cancel_ambiguous_workspace_refresh()
         if self._window_state_id:
             GLib.source_remove(self._window_state_id)
             self._window_state_id = 0
