@@ -26,4 +26,13 @@ function M.isAppMenu(node, data)
     return label == norm(data.appName) or label == norm(data.app)
 end
 
+function M.displayLabel(node, data)
+    if type(node) ~= "table" then return "" end
+    local label = tostring(node.label or "")
+    if label == "" and node.appMenu == true then
+        return tostring((data and (data.appName ~= "" and data.appName or data.app)) or "Application")
+    end
+    return label
+end
+
 return M

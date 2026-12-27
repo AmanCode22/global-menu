@@ -12,6 +12,7 @@ local SessionMenu = require("./entries/sessionmenu.luau")
 
 M.SEP = " › "
 local MAX_RESULTS = 200
+local ACTION = "\1action:"
 
 local function postCommand(body)
     local port = tonumber(noctalia.state.get("port"))
@@ -94,7 +95,12 @@ function M.leafRow(menu, item, showPath)
     if item.accel ~= nil and item.accel ~= "" then
         title = title .. "   (" .. item.accel .. ")"
     end
-    return { id = item.key, title = title, icon = menu.app, glyph = "menu-2" }
+    local id = ""
+    if type(menu.epoch) == "number" and type(menu.id) == "number" and
+            type(menu.windowId) == "number" then
+        id = ACTION .. string.format("%d:%d:%d:", menu.epoch, menu.windowId, menu.id) .. item.key
+    end
+    return { id = id, title = title, icon = menu.app, glyph = "menu-2" }
 end
 
 -- the leaf item record for a single tree node
@@ -155,13 +161,16 @@ function M.search(query, menu, nodes, basePath, text)
     launcher.setResults(query, rows)
 end
 
-function M.activate(key)
+function M.activate(id)
+    if type(id) ~= "string" then return end
+    local epoch, wid, revision, key = id:match("^" .. ACTION .. "(%d+):(%d+):(%d+):(.*)$")
     local menu = noctalia.state.get("menu")
-    if key ~= nil and key ~= "" and menu ~= nil and
-            noctalia.state.get("finder") ~= true and
-            not SessionMenu.isFallbackPower(key, menu.source) then
-        postCommand({ cmd = "activate", key = key })
-    end
+    if key == nil or key == "" or menu == nil or
+            noctalia.state.get("finder") == true or
+            tonumber(epoch) ~= menu.epoch or tonumber(wid) ~= menu.windowId or
+            tonumber(revision) ~= menu.id or
+            SessionMenu.isFallbackPower(key, menu.source) then return end
+    postCommand({ cmd = "activate", key = key, windowId = menu.windowId, menuId = menu.id })
 end
 
 return M

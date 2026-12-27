@@ -71,6 +71,7 @@ local function hasVisibleBarContent(menu)
 end
 
 local previousMenu = noctalia.state.get("menu")
+local menuEpoch = tonumber(noctalia.state.get("menuEpoch")) or 0
 local lastFocusIdentity = focusIdentity(previousMenu)
 local hasPreviousMenu = type(previousMenu) == "table"
 
@@ -88,6 +89,15 @@ local function closePanelForMenu(menu)
         noctalia.log("[global-menu] closing popup after focused window/menu changed")
         noctalia.togglePanel(PANEL_ID)
     end
+end
+
+local function retireMenu()
+    pendingChunks = nil
+    local empty = { app = "", title = "", source = "none", tree = {}, epoch = menuEpoch }
+    closePanelForMenu(empty)
+    publish(empty)
+    noctalia.state.set("window", nil)
+    noctalia.state.set("desktop", false)
 end
 
 -- send a command to the daemon (authenticated with the hello token)
@@ -117,6 +127,9 @@ local function onLine(line)
 
     local kind = msg.type
     if kind == "hello" then
+        menuEpoch = menuEpoch + 1
+        noctalia.state.set("menuEpoch", menuEpoch)
+        retireMenu()
         failedStarts = 0
         lastErrorLine = nil
         port = tonumber(msg.port)
@@ -154,7 +167,7 @@ local function onLine(line)
                 local menu = {
                     app = msg.app, title = msg.title,
                     appName = msg.appName, windowId = msg.windowId,
-                    source = msg.source, id = msg.id,
+                    source = msg.source, id = msg.id, epoch = menuEpoch,
                 }
                 pendingChunks.menu = menu
                 local raw = table.concat(pendingChunks.body, "")
@@ -173,7 +186,7 @@ local function onLine(line)
             local menu = {
                 app = msg.app, title = msg.title,
                 appName = msg.appName, windowId = msg.windowId,
-                source = msg.source, tree = msg.tree or {}, id = msg.id,
+                source = msg.source, tree = msg.tree or {}, id = msg.id, epoch = menuEpoch,
             }
             closePanelForMenu(menu)
             publish(menu)
@@ -197,7 +210,7 @@ local function onLine(line)
         -- nil when no window is focused
         noctalia.state.set("window", msg.state)
         -- no toplevel activated: empty workspace or our popup has focus
-        noctalia.state.set("desktop", msg.desktop == true)
+        noctalia.state.set("desktop", features.toplevels == true and msg.desktop == true)
     elseif kind == "fatal" then
         noctalia.notifyError("Global Menu", tostring(msg.error or "daemon failed"))
         log("fatal: " .. tostring(msg.error))
@@ -289,6 +302,8 @@ function update()
         token = nil
         noctalia.state.set("port", nil)
         noctalia.state.set("token", nil)
+        noctalia.state.set("features", {})
+        retireMenu()
         -- a moment for the old process to die before starting a new one
         lastSpawnMs = 0
         spawnDaemon()

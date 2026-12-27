@@ -116,9 +116,9 @@ local function visibleMenus()
     local mergeAppMenu = noctalia.getConfig("show_app_name") ~= false
     for _, node in ipairs(tree) do
         if type(node) == "table" and node.separator ~= true and
-                node.label ~= nil and node.label ~= "" and
                 not (mergeAppMenu and AppMenu.isAppMenu(node, data)) then
-            table.insert(labels, node.label)
+            local label = AppMenu.displayLabel(node, data)
+            if label ~= "" then table.insert(labels, label) end
         end
     end
      return labels
@@ -296,7 +296,8 @@ local function showMenu(label)
     end
     -- unique across widget instances (one per bar) and widget rebuilds
     prepareSeq = prepareSeq + 1
-    pendingOpen.token = tostring(noctalia.nowMs()) .. "-" .. tostring(prepareSeq)
+    pendingOpen.token = tostring(barWidget.outputName()) .. "-" ..
+        tostring(noctalia.nowMs()) .. "-" .. tostring(prepareSeq)
     noctalia.state.set("prepareMenu", pendingOpen.token)
 end
 
@@ -349,7 +350,9 @@ local function updateFinder(fresh)
         finderShown = true
     end
     if was ~= finderShown then
-        -- the popup reads this to show the Finder menus, not the stale app's
+        -- Invalidate pending popup preparation from the previous surface.
+        pendingOpen = nil
+        pendingReopenSince = nil
         noctalia.state.set("finder", finderShown)
     end
     return was ~= finderShown
@@ -562,7 +565,8 @@ function update()
         openPrepared()
     end
     if pendingReopenSince == nil then return end
-    if data == nil or (appName() == nil and #visibleMenus() == 0) then
+    if appName() == nil and #visibleMenus() == 0 and
+            logoIcon() == nil and logoImage() == nil then
         pendingReopenSince = nil
         return
     end

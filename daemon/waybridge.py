@@ -46,7 +46,11 @@ def umbriel_desktop(windows, workspaces):
     desktop there. Minimized and scratchpad windows do not count; pinned
     windows count on their output.
     """
-    focused = next((w for w in workspaces if w.get('focused')), None)
+    if (not isinstance(windows, list) or not isinstance(workspaces, list) or
+            not all(isinstance(row, dict) for row in windows + workspaces)):
+        return None
+    focused_rows = [w for w in workspaces if w.get('focused') is True]
+    focused = focused_rows[0] if len(focused_rows) == 1 else None
     if focused is None:
         return None
     for win in windows:
@@ -511,9 +515,9 @@ class WaylandBridge(object):
                             (['fullscreen'] if win.fullscreen else [])),
             }.get(action)
             if toggles is not None:
-                for toggle in toggles:
+                return bool(toggles) and all(
                     self._umbriel_msg(UMBRIEL_GEOMETRY_ACTIONS[toggle])
-                return bool(toggles)
+                    for toggle in toggles)
         if action == 'minimize':
             self._send(wid, REQ_SET_MINIMIZED)
         elif action == 'unminimize':
@@ -558,8 +562,10 @@ class WaylandBridge(object):
                              stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
+            return True
         except OSError as exc:
             self._log('umbriel msg %s failed: %s' % (action, exc))
+            return False
 
     def _quit_app(self, app_id):
         if not app_id:

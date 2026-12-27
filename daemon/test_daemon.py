@@ -185,6 +185,7 @@ probe._last_window_state = None
 probe._last_desktop = None
 probe._umbriel_desktop = None
 bridge.umbriel = False   # the protocol path, whatever this session runs
+bridge.has_toplevels = lambda: True
 probe._emit_window_state()
 assert sent[-1]['desktop'] is True, sent
 win.activated = True
@@ -208,6 +209,9 @@ assert umbriel_desktop([dict(foot, minimized=True), elsewhere], ws) is True, \
 assert umbriel_desktop([dict(foot, workspace='', scratchpad='term')], ws) is True
 assert umbriel_desktop([{'workspace': '', 'output': 'eDP-1', 'pinned': True}], ws) is False
 assert umbriel_desktop([foot], []) is None, 'no focused workspace: no answer'
+assert umbriel_desktop({}, ws) is None
+assert umbriel_desktop([foot], [None]) is None
+assert umbriel_desktop([foot], [ws[0], ws[0]]) is None
 # the daemon prefers Umbriel's answer over "nothing activated"
 probe._last_desktop = None
 probe._umbriel_desktop = False
@@ -221,7 +225,7 @@ print('umbriel desktop OK')
 # --- Umbriel: maximize/fullscreen go through its IPC, the rest stay wire ---
 ipc, wire = [], []
 bridge.umbriel = True
-bridge._umbriel_msg = ipc.append
+bridge._umbriel_msg = lambda action: (ipc.append(action) or True)
 bridge._send = lambda wid, opcode, payload=b'': wire.append(opcode)
 bridge.focused_wid = 7
 win.maximized, win.fullscreen = True, True
@@ -234,6 +238,8 @@ assert bridge.window_action('fullscreen') is True
 assert ipc == ['window-toggle-fullscreen'] and wire == [], (ipc, wire)
 bridge.window_action('minimize')
 assert wire == [2], 'minimize must stay on foreign-toplevel'
+bridge._umbriel_msg = lambda action: False
+assert bridge.window_action('fullscreen') is False, 'failed IPC spawn is not success'
 print('umbriel geometry routing OK')
 
 # Bring All to Front: un-minimize every minimized window, no focus needed
@@ -250,6 +256,30 @@ sent_ids.clear()
 a_win.minimized = c_win.minimized = False
 assert bridge.window_action('unminimize_all') is False and sent_ids == []
 print('bring all to front OK')
+
+# The new panel and HUD always identify the window and rendered menu.
+guarded = object.__new__(gmd.GlobalMenuDaemon)
+guarded.out = types.SimpleNamespace(tree_seq=8)
+guarded.source_name = 'shortcut'
+dispatched = []
+guarded.wayland = types.SimpleNamespace(
+    focused_wid=23, window_action=lambda action: (dispatched.append(action) or True))
+guarded.activate = lambda key, *args: (dispatched.append(key) or True)
+request = {'cmd': 'activate', 'key': 'save', 'windowId': 23, 'menuId': 8}
+assert guarded.handle_command(request) is True
+for change in ({'windowId': 24}, {'menuId': 7}, {'windowId': True},
+               {'menuId': None}, {'menuId': True}):
+    assert guarded.handle_command(dict(request, **change)) is False
+assert dispatched == ['save'], dispatched
+assert guarded.handle_command({'cmd': 'window', 'action': 'minimize', 'windowId': 22}) is False
+assert guarded.handle_command({'cmd': 'window', 'action': 'minimize', 'windowId': 23}) is True
+guarded.source_name = 'fallback'
+power = dict(request, key='Session  »  Restart')
+assert guarded.handle_command(power) is False
+assert guarded.handle_command(dict(power, confirmed=1)) is False
+assert guarded.handle_command(dict(power, confirmed=True)) is True
+assert dispatched == ['save', 'minimize', 'Session  »  Restart'], dispatched
+print('window/revision guards and fallback confirmation OK')
 
 # --- registrar ownership must fall back to adopting an existing owner ------
 import resolver
@@ -489,6 +519,9 @@ print('loopback HTTP auth OK: unauthenticated repro rejected, '
 
 # --- session power actions must use the system-bus login1 API ----------------
 import fallback
+
+assert fallback.FallbackMenu(None, types.SimpleNamespace(
+    window_action=lambda action: False)).execute('window', 'minimize') is False
 
 
 class DBusException(Exception):

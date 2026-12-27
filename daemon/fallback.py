@@ -129,8 +129,7 @@ class FallbackMenu(object):
     def execute(self, kind, action):
         if kind == 'window':
             if self.wayland is not None:
-                self.wayland.window_action(action)
-                return True
+                return bool(self.wayland.window_action(action))
             return False
         if kind == 'session':
             return self._session_action(action)

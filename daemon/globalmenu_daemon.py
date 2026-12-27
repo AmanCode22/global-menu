@@ -407,12 +407,14 @@ class GlobalMenuDaemon(object):
 
     def _umbriel_desktop_answered(self, result):
         self._umbriel_query_running = False
-        if result is not None and result != self._umbriel_desktop:
-            self._umbriel_desktop = result
-            self._emit_window_state()
         if self._umbriel_query_again:
+            # The workspace may have changed while the query was running.
+            # Do not publish a snapshot already known to be superseded.
             self._umbriel_query_again = False
             self._refresh_umbriel_desktop()
+        elif result != self._umbriel_desktop:
+            self._umbriel_desktop = result
+            self._emit_window_state()
         return False
 
     def _emit_window_state(self):
@@ -420,7 +422,9 @@ class GlobalMenuDaemon(object):
         if self.wayland is None:
             return False
         state = self.wayland.window_state()
-        if self.wayland.umbriel and self._umbriel_desktop is not None:
+        if not self.wayland.has_toplevels():
+            desktop = False
+        elif self.wayland.umbriel and self._umbriel_desktop is not None:
             # Umbriel answers per workspace, so a shell panel holding the
             # keyboard no longer reads as an empty desktop
             desktop = self._umbriel_desktop
@@ -487,8 +491,21 @@ class GlobalMenuDaemon(object):
 
     def handle_command(self, request):
         cmd = request.get('cmd')
+        if cmd == 'activate' or (cmd == 'window' and request.get('action') != 'unminimize_all'):
+            wid = request.get('windowId')
+            if (type(wid) is not int or self.wayland is None or
+                    self.wayland.focused_wid != wid):
+                return False
         if cmd == 'activate':
-            return self.activate(request.get('key', ''),
+            revision = request.get('menuId')
+            if type(revision) is not int or revision != self.out.tree_seq:
+                return False
+            key = request.get('key', '')
+            if self.source_name == 'fallback' and key in (
+                    'Session  »  Suspend', 'Session  »  Restart', 'Session  »  Shut Down'):
+                if request.get('confirmed') is not True:
+                    return False
+            return self.activate(key,
                                  request.get('requestId'),
                                  request.get('label'))
         elif cmd == 'config':
@@ -509,8 +526,10 @@ class GlobalMenuDaemon(object):
             return bool(self.wayland and self.wayland.window_action(
                     request.get('action', '')))
         elif cmd == 'session':
-            return bool(self.fallback and self.fallback.execute(
-                    'session', request.get('action', '')))
+            action = request.get('action', '')
+            if action != 'lock' and request.get('confirmed') is not True:
+                return False
+            return bool(self.fallback and self.fallback.execute('session', action))
         elif cmd == 'ping':
             self.out.line({'type': 'pong'})
             return True
@@ -774,6 +793,9 @@ class GlobalMenuDaemon(object):
             self.shutdown()
 
     def shutdown(self):
+        if self._window_state_id:
+            GLib.source_remove(self._window_state_id)
+            self._window_state_id = 0
         if self.reader is not None:
             try:
                 self.reader.stop()

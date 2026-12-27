@@ -29,7 +29,10 @@ function M.protectFallback(tree, source)
     local out = {}
     for _, item in ipairs(tree) do
         if M.isFallbackPower(item.key, source) then
-            out[#out + 1] = M.confirm(item)
+            local copy = {}
+            for k, v in pairs(item) do copy[k] = v end
+            copy.action = { cmd = "activate", key = item.key, confirmed = true }
+            out[#out + 1] = M.confirm(copy)
         elseif type(item.children) == "table" and #item.children > 0 then
             local copy = {}
             for k, v in pairs(item) do copy[k] = v end

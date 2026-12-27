@@ -46,6 +46,7 @@ local lastWheelSequence = tonumber(noctalia.state.get("menuScrollSequence")) or 
 
 -- defined near the bottom; activate() and view callbacks below call it
 local syncFromState
+local lastSelection, lastFinder
 
 -- pill styling: every row is its own rounded button, floating free of its
 -- neighbours so the list never reads as one merged block
@@ -162,6 +163,9 @@ local function postCommand(body, label)
         noctalia.notifyError("Global Menu", "The menu service is not ready.")
         return false
     end
+    local copied = {}
+    for key, value in pairs(body) do copied[key] = value end
+    body = copied
     commandSeq = commandSeq + 1
     body.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSeq)
     body.label = label or "Menu action"
@@ -169,6 +173,9 @@ local function postCommand(body, label)
         if data == nil or data.windowId == nil or noctalia.state.get("finder") == true then
             return false
         end
+        local live = noctalia.state.get("menu")
+        if live == nil or live.windowId ~= data.windowId or live.id ~= data.id or
+                live.epoch ~= data.epoch then return false end
         body.windowId = data.windowId
         if body.cmd == "activate" then body.menuId = data.id end
     end
@@ -390,7 +397,7 @@ local function buildFinderMenu()
         -- opens the Trash in the file manager to review and empty it there,
         -- never deletes from the menu. The folder path, not trash:///, works
         -- with every file manager (few register the trash: scheme)
-        { label = "Empty Trash...", glyph = "trash", run = { "xdg-open", trashDir() } },
+        { label = "Open Trash", glyph = "trash", run = { "xdg-open", trashDir() } },
     }
 end
 
@@ -410,19 +417,17 @@ end
 -- the same index space the nav stack and the keyboard selection use
 local function topIndexForLabel(label)
     local tree = menuTree()
-    if tree == nil then return 1 end
-    if label ~= nil and label ~= "" then
-        local seen = 0
-        for _, node in ipairs(tree) do
-            if type(node) == "table" then
-                seen = seen + 1
-                if node.label == label then
-                    return seen
-                end
+    if tree == nil or label == nil or label == "" then return nil end
+    local seen = 0
+    for _, node in ipairs(tree) do
+        if type(node) == "table" then
+            seen = seen + 1
+            if node.separator ~= true and AppMenu.displayLabel(node, data) == label then
+                return seen
             end
         end
     end
-    return 1
+    return nil
 end
 
 -- resolve the current nav stack to the list of visible items
@@ -437,6 +442,7 @@ end
 local function currentItems()
     local root = surfaceRoot()
     if root == nil then return nil end
+    if mode == MODE_MENU and (nav == nil or #nav == 0) then return nil end
     local node = { children = root, label = "" }
     local items = root
     -- nav holds the same raw indices the renderer and the keyboard
@@ -444,7 +450,7 @@ local function currentItems()
     -- included
     for level, index in ipairs(nav or {}) do
         local chosen = childItems(node)[index]
-        if chosen == nil or chosen.separator == true then
+        if chosen == nil or chosen.separator == true or chosen.enabled == false then
             -- the tree changed under us; clamp back to the top level
             nav = nil
             depthLabels = {}
@@ -455,6 +461,7 @@ local function currentItems()
             root = surfaceRoot()
             if root == nil then return nil end
             nav = {}
+            if mode == MODE_MENU then return nil end
             return root
         end
         node = chosen
@@ -504,19 +511,20 @@ local function activate(item, index)
     end
     if item.run ~= nil then
         -- a shell-side command (Settings, session actions)
-        noctalia.runAsync(item.run)
-        panel.close()
+        if noctalia.runAsync(item.run) then
+            panel.close()
+        else
+            noctalia.notifyError("Global Menu", tostring(item.label) .. " could not be started.")
+        end
         return
     end
     if item.action ~= nil then
         -- synthetic command: window control or app-menu action
-        postCommand(item.action, item.label)
-        panel.close()
+        if postCommand(item.action, item.label) then panel.close() end
         return
     end
-    postCommand({ cmd = "activate", key = item.key or item.label or "" },
-                item.label)
-    panel.close()
+    if postCommand({ cmd = "activate", key = item.key or item.label or "" },
+                   item.label) then panel.close() end
 end
 
 -- ----------------------------------------------------------------- render
@@ -599,6 +607,8 @@ local function renderRow(item, index, items)
 
     local renderedId = data and data.id
     local renderedWindow = data and data.windowId
+    local renderedEpoch = data and data.epoch
+    local renderedPath = table.concat(nav or {}, ".")
     local renderedFinder = noctalia.state.get("finder") == true
     local renderedSelection = noctalia.state.get("openMenu")
     return ui.row({
@@ -612,9 +622,15 @@ local function renderRow(item, index, items)
         onClick = function()
             local live = noctalia.state.get("menu")
             if renderedId ~= (live and live.id) or renderedWindow ~= (live and live.windowId) or
+                    renderedEpoch ~= (live and live.epoch) or
                     renderedFinder ~= (noctalia.state.get("finder") == true) or
-                    renderedSelection ~= noctalia.state.get("openMenu") then return end
-            activate(item, index)
+                    renderedSelection ~= noctalia.state.get("openMenu") or
+                    renderedPath ~= table.concat(nav or {}, ".") then return end
+            local current = currentItems()
+            local row = current and current[index]
+            if row == nil or row.label ~= item.label or row.key ~= item.key or
+                    row.enabled == false then return end
+            activate(row, index)
         end,
         onHover = function(state)
             if state == "true" then
@@ -931,6 +947,17 @@ local function renderPcInfo()
     end
     table.insert(column, ui.scroll({ flexGrow = 1, width = "fill",
                                      gap = LIST_GAP }, rows))
+    table.insert(column, ui.row({
+        key = "pc-back", height = ROW_HEIGHT, align = "center",
+        paddingH = ROW_PAD_H, radius = getRadius(ROW_RADIUS),
+        fill = accentRole() .. "/0.10",
+        onClick = function()
+            noctalia.state.set("openMenu", "__logo__")
+            syncFromState()
+            render()
+        end,
+    }, { ui.glyph({ name = "chevron-left", color = accentRole(), size = 14 }),
+         ui.label({ text = "Back", color = accentRole() }) }))
 
     panel.render(popColumn({ flexGrow = 1, gap = 4 }, column))
 end
@@ -1127,10 +1154,17 @@ end
 
 -- assigns the forward-declared local above so early helpers see it
 function syncFromState()
+    local previous = data
     data = noctalia.state.get("menu")
     local selection = noctalia.state.get("openMenu")
+    local finder = noctalia.state.get("finder") == true
     local nextMode = modeForLabel(selection)
-    if nextMode ~= mode then
+    local changed = (previous and previous.id) ~= (data and data.id) or
+        (previous and previous.windowId) ~= (data and data.windowId) or
+        (previous and previous.epoch) ~= (data and data.epoch) or
+        selection ~= lastSelection or finder ~= lastFinder
+    lastSelection, lastFinder = selection, finder
+    if nextMode ~= mode or changed then
         mode = nextMode
         nav = {}
         depthLabels = {}
@@ -1161,7 +1195,7 @@ function syncFromState()
             -- so clicking another label in the bar swaps the popup there
             local index = topIndexForLabel(selection)
             if nav[1] ~= index then
-                nav = { index }
+                nav = index and { index } or {}
                 depthLabels = {}
                 selIndex = 0
                 hoverIndex = nil
@@ -1240,7 +1274,8 @@ noctalia.state.watch("openMenu", function(_value)
     syncFromState()
     if mode == MODE_MENU and inSubmenu then
         -- an explicit menu switch from the bar resets navigation
-        nav = { topIndexForLabel(noctalia.state.get("openMenu")) }
+        local index = topIndexForLabel(noctalia.state.get("openMenu"))
+        nav = index and { index } or {}
         depthLabels = {}
         selIndex = 0
         hoverIndex = nil
@@ -1249,8 +1284,26 @@ noctalia.state.watch("openMenu", function(_value)
 end)
 
 noctalia.state.watch("window", function(_value)
-    -- window state drives the Window menu's checkmarks and enabled rows
+    -- Filtering may shift row indices when a window becomes unavailable.
     if data ~= nil and (mode == MODE_MENU or mode == MODE_ABOUT) then
+        if mode == MODE_MENU and availableOnly() then
+            nav = nil; selIndex = 0; hoverIndex = nil; depthLabels = {}
+        end
+        syncFromState()
+        render()
+    end
+end)
+
+noctalia.state.watch("finder", function(_value)
+    if noctalia.state.get("panelOpen") == true then
+        -- A desktop transition must not reinterpret a real app's popup.
+        panel.close()
+    end
+end)
+
+noctalia.state.watch("configRev", function(_value)
+    if noctalia.state.get("panelOpen") == true then
+        nav = nil; selIndex = 0; hoverIndex = nil; depthLabels = {}
         syncFromState()
         render()
     end
