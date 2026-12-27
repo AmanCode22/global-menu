@@ -8,7 +8,7 @@
 -- formatted (accelLabel), so the HUD and the panel always agree.
 
 local M = {}
-local SessionMenu = require("./entries/sessionmenu.luau")
+local SessionMenu = require("./sessionmenu.luau")
 
 M.SEP = " › "
 local MAX_RESULTS = 200
@@ -28,31 +28,40 @@ local function postCommand(body)
     }, function() end)
 end
 
+local function trim(text)
+    return (tostring(text or ""):match("^%s*(.-)%s*$"))
+end
+
 function M.label(node)
-    return noctalia.string.trim(tostring(node.label or ""))
+    return trim(node.label)
 end
 
 -- a node the HUD can show: not a separator, not disabled, has a label
--- or children
-function M.usable(node)
-    local menu = noctalia.state.get("menu")
+-- or children. Callers walking a tree should pass menu.source once so we
+-- do not clone the entire menu snapshot from host state per node.
+function M.usable(node, source)
+    if source == nil then
+        local menu = noctalia.state.get("menu")
+        source = menu and menu.source or ""
+    end
     return type(node) == "table" and node.separator ~= true and
-            node.enabled ~= false and not SessionMenu.isFallbackPower(node.key, menu and menu.source)
+            node.enabled ~= false and not SessionMenu.isFallbackPower(node.key, source)
 end
 
 function M.hasChildren(node)
     return type(node.children) == "table" and #node.children > 0
 end
 
--- every enabled leaf below nodes, in menu order
-local function flatten(nodes, path, out)
+-- every enabled leaf below nodes, in menu order (avoids per-node table.clone)
+local function flatten(nodes, path, out, source)
     for _, node in ipairs(nodes or {}) do
-        if M.usable(node) then
+        if M.usable(node, source) then
             local label = M.label(node)
             if M.hasChildren(node) then
-                local sub = table.clone(path)
-                if label ~= "" then table.insert(sub, label) end
-                flatten(node.children, sub, out)
+                local depth = #path
+                if label ~= "" then path[depth + 1] = label end
+                flatten(node.children, path, out, source)
+                if label ~= "" then path[depth + 1] = nil end
             elseif label ~= "" then
                 table.insert(out, {
                     label = label,
@@ -104,8 +113,8 @@ function M.leafRow(menu, item, showPath)
 end
 
 -- the leaf item record for a single tree node
-function M.leaf(node, path)
-    return flatten({ node }, path, {})[1]
+function M.leaf(node, path, source)
+    return flatten({ node }, path, {}, source)[1]
 end
 
 function M.message(query, title, subtitle)
@@ -129,25 +138,47 @@ function M.currentMenu(query)
     return menu
 end
 
+local flatCacheKey, flatCacheItems = nil, nil
+
+local function getFlattened(menu, nodes, basePath, source)
+    local isRoot = nodes == menu.tree and (basePath == nil or #basePath == 0)
+    if isRoot then
+        local cacheKey = tostring(menu.epoch or "") .. ":" ..
+                tostring(menu.windowId or "") .. ":" ..
+                tostring(menu.id or "") .. ":" .. source
+        if cacheKey == flatCacheKey and flatCacheItems ~= nil then
+            return flatCacheItems
+        end
+        local items = flatten(nodes, {}, {}, source)
+        flatCacheKey, flatCacheItems = cacheKey, items
+        return items
+    end
+    local path = basePath and table.clone(basePath) or {}
+    return flatten(nodes, path, {}, source)
+end
+
 -- the search results for text over nodes (whose own path is basePath),
 -- best match first; shows a message when nothing matches
 function M.search(query, menu, nodes, basePath, text)
-    text = noctalia.string.trim(text or ""):lower()
+    text = trim(text):lower()
     local words = {}
     for word in text:gmatch("%S+") do table.insert(words, word) end
 
+    local source = menu.source or ""
     local matches = {}
-    for index, item in ipairs(flatten(nodes, basePath or {}, {})) do
+    for index, item in ipairs(getFlattened(menu, nodes, basePath, source)) do
         local s = score(item, words, text)
         if s ~= nil then
             table.insert(matches, { item = item, score = s, order = index })
         end
     end
-    -- stable: best score first, then menu order
-    table.sort(matches, function(a, b)
-        if a.score ~= b.score then return a.score > b.score end
-        return a.order < b.order
-    end)
+    -- stable: best score first, then menu order; empty query is already ordered
+    if text ~= "" then
+        table.sort(matches, function(a, b)
+            if a.score ~= b.score then return a.score > b.score end
+            return a.order < b.order
+        end)
+    end
 
     local rows = {}
     for i, match in ipairs(matches) do

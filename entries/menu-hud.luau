@@ -21,10 +21,10 @@ local function pathString(segments)
 end
 
 -- the usable child of nodes that is a submenu labelled label
-local function submenu(nodes, label)
+local function submenu(nodes, label, source)
     label = label:lower()
     for _, node in ipairs(nodes or {}) do
-        if hud.usable(node) and hud.hasChildren(node) and
+        if hud.usable(node, source) and hud.hasChildren(node) and
                 hud.label(node):lower() == label then
             return node
         end
@@ -34,7 +34,7 @@ end
 
 -- "File › Recent › nov" -> nodes of File › Recent, the path {"File",
 -- "Recent"} and the filter "nov"; nil when the path names no submenu
-local function resolve(tree, text)
+local function resolve(tree, text, source)
     -- split on the arrow itself: the launcher trims the trailing space,
     -- so "File › " arrives as "File ›"
     local parts, start = {}, 1
@@ -48,7 +48,7 @@ local function resolve(tree, text)
     local filter = table.remove(parts)
     local nodes, path = tree, {}
     for _, segment in ipairs(parts) do
-        local node = submenu(nodes, segment)
+        local node = submenu(nodes, segment, source)
         if node == nil then return nil end
         nodes = node.children
         table.insert(path, hud.label(node))
@@ -59,6 +59,7 @@ end
 -- one level of the tree: submenus first-class ("Edit ›"), items with
 -- their accelerators, and a back row below the top level
 local function browse(query, menu, nodes, path)
+    local source = menu.source or ""
     local rows = {}
     if #path > 0 then
         local parent = table.clone(path)
@@ -70,7 +71,7 @@ local function browse(query, menu, nodes, path)
         })
     end
     for _, node in ipairs(nodes or {}) do
-        if hud.usable(node) then
+        if hud.usable(node, source) then
             local label = hud.label(node)
             if hud.hasChildren(node) then
                 local sub = table.clone(path)
@@ -82,7 +83,7 @@ local function browse(query, menu, nodes, path)
                     glyph = "chevron-right",
                 })
             elseif label ~= "" then
-                local item = hud.leaf(node, path)
+                local item = hud.leaf(node, path, source)
                 if item ~= nil then
                     table.insert(rows, hud.leafRow(menu, item, false))
                 end
@@ -106,7 +107,7 @@ function onQuery(query)
         return
     end
     if text:find(ARROW, 1, true) then     -- a "›" path was typed
-        local nodes, path, filter = resolve(menu.tree, text)
+        local nodes, path, filter = resolve(menu.tree, text, menu.source or "")
         if nodes ~= nil then
             if filter == "" then
                 browse(query, menu, nodes, path)

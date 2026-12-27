@@ -2,10 +2,32 @@
 -- It executes production entry callbacks, never real session commands.
 local nativeRequire = require
 local modules = {}
+local manifestEntries = {
+    ["entries/widget.luau"] = true,
+    ["entries/panel.luau"] = true,
+    ["entries/hud.luau"] = true,
+    ["entries/menu-hud.luau"] = true,
+    ["entries/service.luau"] = true,
+}
+local function callerSource()
+    local info = debug and debug.getinfo and debug.getinfo(3, "S")
+    local src = info and info.source or ""
+    return (src:gsub("^@", ""):gsub("^%./", ""))
+end
 function require(name)
-    if name:match("^%./entries/") then
-        if modules[name] == nil then modules[name] = assert(loadfile(name))() end
-        return modules[name]
+    if name:match("^%./") then
+        local src = callerSource()
+        local base = src:match("^(.*)/[^/]+$") or "."
+        local path
+        if manifestEntries[src] or base == "." or base == "tests" then
+            -- Match Noctalia: manifest entries and tests resolve from plugin root.
+            path = name:gsub("^%./", "")
+        else
+            -- Match Noctalia: required modules resolve relative to their own directory.
+            path = base .. "/" .. name:sub(3)
+        end
+        if modules[path] == nil then modules[path] = assert(loadfile(path))() end
+        return modules[path]
     end
     return nativeRequire(name)
 end
@@ -208,5 +230,24 @@ assert(#posted==3 and posted[3].menuId==12 and posted[3].windowId==23)
 set("finder",true)
 hud.activate(hud.leafRow(store.menu,item,true).id)
 assert(#posted==3,"Finder must never dispatch to the previous app")
+-- Regression: hud.search() must not clone state.menu once per node (CPU budget crash on Chrome).
+set("finder",false)
+local bigChildren={}
+for i=1,120 do bigChildren[i]=leaf("Action "..i,"act-"..i) end
+local bigTree={{label="Big",children=bigChildren}}
+local hudRows = nil
+launcher = { setResults = function(_, rows) hudRows = rows end }
+local menuReads=0
+local origGet=noctalia.state.get
+noctalia.state.get=function(k)
+    if k=="menu" then menuReads=menuReads+1 end
+    return origGet(k)
+end
+set("menu",snapshot(13,"shortcut",bigTree))
+menuReads=0
+hud.search("action 42",store.menu,bigTree,{},"action 42")
+noctalia.state.get=origGet
+assert(menuReads<=1,"hud.search must not read state.menu per node (got "..menuReads..")")
+assert(type(hudRows)=="table" and #hudRows==1 and hudRows[1].title:find("Action 42",1,true))
 assert(#errors==0,table.concat(errors,"; "))
 print("widget overflow, panel actions, session confirmation, stale rows and HUD guards OK")
