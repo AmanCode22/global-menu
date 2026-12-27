@@ -215,8 +215,11 @@ class GlobalMenuDaemon(object):
         self._wm_classes = None
         self._last_window_state = None
         self._last_desktop = None
+        self._last_desktop_state = None
         self._window_state_id = 0
         self._desktop_query_result = None
+        self._desktop_query_state = 'unknown'   # 'known' | 'unknown' | 'stale' | 'unsupported'
+        self._desktop_query_failures = 0
         self._desktop_query_running = False
         self._desktop_query_again = False
 
@@ -334,6 +337,9 @@ class GlobalMenuDaemon(object):
 
     def _emit_hello(self):
         """The one-time handshake: port + private token for the HTTP API."""
+        caps = (self.wayland.capabilities()
+                if self.wayland is not None and hasattr(self.wayland, 'capabilities')
+                else {})
         self.out.line({
             'type': 'hello', 'protocol': PROTOCOL,
             'port': self._http_port,
@@ -343,6 +349,9 @@ class GlobalMenuDaemon(object):
                 'fullscreen': (self.wayland is not None and
                                self.wayland.has_toplevels() and
                                self.wayland.manager_version >= 2),
+                'extWorkspace': bool(caps.get('extWorkspace')),
+                'extToplevelList': bool(caps.get('extToplevelList')),
+                'workspaceAdapter': caps.get('workspaceAdapter'),
                 'wtype': self.keyer.available(),
                 'registrar': self.registrar.owned,
                 'shortcuts': len(self.store.mappings),
@@ -423,33 +432,64 @@ class GlobalMenuDaemon(object):
             provider = self._workspace_provider()
             if provider:
                 self._refresh_workspace_desktop(provider)
-        elif result is not None and result != self._desktop_query_result:
+            return False
+        if result is None:
+            # Retain the last known state across transient glitches, but mark
+            # it explicitly 'stale' after repeated failures so a restarted or
+            # disconnected compositor cannot freeze workspace state forever.
+            self._desktop_query_failures = getattr(self, '_desktop_query_failures', 0) + 1
+            if self._desktop_query_failures >= 3 and (
+                    self._desktop_query_result is not None or
+                    getattr(self, '_desktop_query_state', None) != 'stale'):
+                self._desktop_query_result = None
+                self._desktop_query_state = 'stale'
+                self._emit_window_state()
+            return False
+        self._desktop_query_failures = 0
+        self._desktop_query_state = 'known'
+        if result != self._desktop_query_result or self._last_desktop_state != 'known':
             self._desktop_query_result = result
             self._emit_window_state()
         return False
 
     def _emit_window_state(self):
-        """Push focused-window state so the panel can reflect it live."""
+        """Push focused-window state and explicit workspace state live."""
         if self.wayland is None:
             return False
         state = self.wayland.window_state()
         provider = self._workspace_provider()
         if not self.wayland.has_toplevels():
             desktop = False
+            desktop_state = 'unsupported'
         elif provider and self._desktop_query_result is not None:
-            # Workspace-aware providers answer per workspace, so a shell
-            # panel or launcher holding keyboard focus never reads as empty.
+            # Verified optional workspace-occupancy adapter.
             desktop = self._desktop_query_result
+            desktop_state = 'known'
         else:
-            # Universal fallback: no activated toplevel means an empty
-            # workspace or a layer-shell overlay holding keyboard focus.
-            desktop = not self.wayland.any_activated()
+            # Protocol-only fallback: never infer an empty workspace solely
+            # because no window holds STATE_ACTIVATED (shell overlays and
+            # launchers clear activation on every compositor). Only treat the
+            # desktop as empty when zero non-minimized toplevels exist.
+            if getattr(self, '_desktop_query_state', None) == 'stale':
+                desktop_state = 'stale'
+            elif provider:
+                desktop_state = 'unknown'
+            else:
+                desktop_state = 'unsupported'
+            toplevels = getattr(self.wayland, 'toplevels', {})
+            if self.wayland.any_activated() or any(
+                    not getattr(t, 'minimized', False) for t in toplevels.values()):
+                desktop = False
+            else:
+                desktop = True
         if state != self._last_window_state or \
-                desktop != self._last_desktop:
+                desktop != self._last_desktop or \
+                desktop_state != getattr(self, '_last_desktop_state', None):
             self._last_window_state = dict(state) if state else None
             self._last_desktop = desktop
-            self.out.line({'type': 'window', 'state':
-                           self._last_window_state, 'desktop': desktop})
+            self._last_desktop_state = desktop_state
+            self.out.line({'type': 'window', 'state': self._last_window_state,
+                           'desktop': desktop, 'desktopState': desktop_state})
         return False
 
     def _heartbeat(self):

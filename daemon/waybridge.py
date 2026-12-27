@@ -26,6 +26,10 @@ import socket
 import struct
 import subprocess
 import threading
+import time
+
+MAX_IPC_BYTES = 4 * 1024 * 1024
+IPC_TIMEOUT_SEC = 2.0
 
 # Umbriel ignores foreign-toplevel maximize/fullscreen requests (it only
 # handles activate, close and minimize), so on Umbriel those two go through
@@ -96,19 +100,31 @@ def niri_desktop(windows, workspaces):
 
 
 def _niri_ipc(path, request):
+    deadline = time.monotonic() + IPC_TIMEOUT_SEC
+    buf = bytearray()
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('niri ipc deadline exceeded')
+        return left
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(2.0)
+        sock.settimeout(remaining())
         sock.connect(path)
+        sock.settimeout(remaining())
         sock.sendall(json.dumps(request).encode('utf-8') + b'\n')
-        chunks = []
-        while True:
-            chunk = sock.recv(65536)
+        while b'\n' not in buf:
+            if len(buf) >= MAX_IPC_BYTES:
+                raise ValueError('niri ipc response too large')
+            sock.settimeout(remaining())
+            chunk = sock.recv(min(65536, MAX_IPC_BYTES - len(buf)))
             if not chunk:
                 break
-            chunks.append(chunk)
-            if b'\n' in chunk:
-                break
-    raw = b''.join(chunks).split(b'\n', 1)[0]
+            buf.extend(chunk)
+    raw = bytes(buf).split(b'\n', 1)[0]
+    if not raw:
+        return None
     reply = json.loads(raw)
     if not isinstance(reply, dict) or 'Ok' not in reply:
         return None
@@ -131,39 +147,44 @@ def query_niri_desktop():
         return None
 
 
+def _node_children(node):
+    nodes = node.get('nodes')
+    floating = node.get('floating_nodes')
+    out = []
+    if isinstance(nodes, list):
+        out.extend(nodes)
+    if isinstance(floating, list):
+        out.extend(floating)
+    return out
+
+
 def sway_desktop(tree):
     """True when Sway/i3's focused workspace has no tiled or floating windows."""
     if not isinstance(tree, dict):
         return None
     focused_ws = []
 
-    def walk(node, in_focused_branch=False):
-        if not isinstance(node, dict):
-            return
-        if node.get('type') == 'workspace':
-            if node.get('focused') is True or in_focused_branch:
-                focused_ws.append(node)
-                return
-            for child in (node.get('nodes') or []) + (node.get('floating_nodes') or []):
-                if _node_has_focus(child):
-                    focused_ws.append(node)
-                    return
-            return
-        for child in (node.get('nodes') or []) + (node.get('floating_nodes') or []):
-            walk(child, in_focused_branch)
-
     def _node_has_focus(node):
         if not isinstance(node, dict):
             return False
         if node.get('focused') is True:
             return True
-        return any(_node_has_focus(c) for c in (node.get('nodes') or []) + (node.get('floating_nodes') or []))
+        return any(_node_has_focus(c) for c in _node_children(node))
+
+    def walk(node):
+        if not isinstance(node, dict):
+            return
+        if node.get('type') == 'workspace':
+            if node.get('focused') is True or any(_node_has_focus(c) for c in _node_children(node)):
+                focused_ws.append(node)
+            return
+        for child in _node_children(node):
+            walk(child)
 
     walk(tree)
     if len(focused_ws) != 1:
         return None
-    ws = focused_ws[0]
-    return not (ws.get('nodes') or ws.get('floating_nodes'))
+    return not _node_children(focused_ws[0])
 
 
 def hyprland_desktop(active_ws, clients):
@@ -173,37 +194,53 @@ def hyprland_desktop(active_ws, clients):
     if not isinstance(clients, list) or not all(isinstance(c, dict) for c in clients):
         return None
     ws_id = active_ws['id']
+    monitor_id = active_ws.get('monitorID')
     for client in clients:
-        ws = client.get('workspace')
-        if not isinstance(ws, dict) or ws.get('id') != ws_id:
+        if client.get('mapped', True) is False or client.get('hidden', False) is True:
             continue
-        if client.get('mapped', True) and not client.get('hidden', False):
+        if client.get('pinned') is True and monitor_id is not None and client.get('monitor') == monitor_id:
+            return False
+        ws = client.get('workspace')
+        if isinstance(ws, dict) and ws.get('id') == ws_id:
             return False
     return True
 
 
 def _sway_ipc(path, msg_type):
+    deadline = time.monotonic() + IPC_TIMEOUT_SEC
     header = b'i3-ipc' + struct.pack('<II', 0, msg_type)
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('sway ipc deadline exceeded')
+        return left
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(2.0)
+        sock.settimeout(remaining())
         sock.connect(path)
+        sock.settimeout(remaining())
         sock.sendall(header)
-        resp_hdr = b''
+        resp_hdr = bytearray()
         while len(resp_hdr) < 14:
+            sock.settimeout(remaining())
             chunk = sock.recv(14 - len(resp_hdr))
             if not chunk:
                 return None
-            resp_hdr += chunk
-        if not resp_hdr.startswith(b'i3-ipc'):
+            resp_hdr.extend(chunk)
+        if not bytes(resp_hdr).startswith(b'i3-ipc'):
             return None
         length = struct.unpack_from('<I', resp_hdr, 6)[0]
-        body = b''
+        if length > MAX_IPC_BYTES:
+            raise ValueError('sway ipc response too large')
+        body = bytearray()
         while len(body) < length:
+            sock.settimeout(remaining())
             chunk = sock.recv(min(65536, length - len(body)))
             if not chunk:
                 return None
-            body += chunk
-    return json.loads(body)
+            body.extend(chunk)
+    return json.loads(bytes(body))
 
 
 def query_sway_desktop():
@@ -218,17 +255,31 @@ def query_sway_desktop():
 
 
 def _hyprland_ipc(path, request):
+    deadline = time.monotonic() + IPC_TIMEOUT_SEC
+    buf = bytearray()
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('hyprland ipc deadline exceeded')
+        return left
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(2.0)
+        sock.settimeout(remaining())
         sock.connect(path)
+        sock.settimeout(remaining())
         sock.sendall(request.encode('utf-8'))
-        chunks = []
         while True:
-            chunk = sock.recv(65536)
+            if len(buf) >= MAX_IPC_BYTES:
+                raise ValueError('hyprland ipc response too large')
+            sock.settimeout(remaining())
+            chunk = sock.recv(min(65536, MAX_IPC_BYTES - len(buf)))
             if not chunk:
                 break
-            chunks.append(chunk)
-    return json.loads(b''.join(chunks))
+            buf.extend(chunk)
+    if not buf:
+        return None
+    return json.loads(bytes(buf))
 
 
 def query_hyprland_desktop():
@@ -257,25 +308,44 @@ def is_umbriel():
     return 'umbriel' in desktops and shutil.which('umbriel') is not None
 
 
-def detect_workspace_provider():
-    """Return the active compositor's workspace-query backend, or None.
+def detect_workspace_provider(exists=os.path.exists):
+    """Return the single active optional workspace adapter, or None.
 
-    Works across any Wayland WM: compositors with a direct workspace query
-    can distinguish an empty workspace from a shell overlay/launcher holding
-    keyboard focus; all other WMs fall back seamlessly to the universal
-    wlr-foreign-toplevel activation state.
+    Global Menu never requires a compositor-specific adapter. When no adapter
+    is available — or when two live adapter sockets conflict without an
+    explicit GLOBAL_MENU_FOCUS_PROVIDER override — callers fall back to
+    universal Wayland protocol capabilities and explicit state reporting.
     """
-    if os.environ.get('NIRI_SOCKET'):
-        return 'niri'
-    if os.environ.get('SWAYSOCK'):
-        return 'sway'
-    if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
-        return 'hyprland'
+    requested = os.environ.get('GLOBAL_MENU_FOCUS_PROVIDER')
+    if requested:
+        if requested in WORKSPACE_PROVIDERS:
+            return requested
+        return None
+    live = []
+    niri = os.environ.get('NIRI_SOCKET')
+    if niri and exists(niri):
+        live.append('niri')
+    sway = os.environ.get('SWAYSOCK')
+    if sway and exists(sway):
+        live.append('sway')
+    sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    if sig:
+        runtime = os.environ.get('XDG_RUNTIME_DIR')
+        paths = ([os.path.join(runtime, 'hypr', sig, '.socket.sock')] if runtime else []) + [
+            os.path.join('/tmp', 'hypr', sig, '.socket.sock')
+        ]
+        if any(exists(p) for p in paths):
+            live.append('hyprland')
     if is_umbriel():
-        return 'umbriel'
-    return None
+        live.append('umbriel')
+    # Never mix workspace state from conflicting live compositor sockets.
+    if len(live) != 1:
+        return None
+    return live[0]
 
 
+# Common optional-adapter contract: each returns True (empty workspace),
+# False (occupied workspace), or None (unknown/unavailable).
 WORKSPACE_PROVIDERS = {
     'niri': query_niri_desktop,
     'sway': query_sway_desktop,
@@ -285,12 +355,15 @@ WORKSPACE_PROVIDERS = {
 
 
 def query_workspace_desktop(provider):
-    """Query empty-workspace state for any supported WM backend; None if unknown."""
+    """Query empty-workspace state for any supported optional adapter; None if unknown."""
     fn = WORKSPACE_PROVIDERS.get(provider)
     if fn is None:
         return None
     return fn()
 
+
+EXT_WORKSPACE_IFACE = 'ext_workspace_manager_v1'
+EXT_TOPLEVEL_LIST_IFACE = 'ext_foreign_toplevel_list_v1'
 MANAGER_IFACE = 'zwlr_foreign_toplevel_manager_v1'
 
 # zwlr_foreign_toplevel_manager_v1 events
@@ -389,6 +462,7 @@ class WaylandBridge(object):
         self.focused_wid = None
         self.manager_id = None
         self.manager_version = 0
+        self.protocols = {}          # advertised Wayland protocol -> max version
         self.workspace_provider = detect_workspace_provider()
         self.umbriel = is_umbriel()
 
@@ -581,6 +655,10 @@ class WaylandBridge(object):
     def _on_global(self, payload):
         # wl_registry.global(name: uint, interface: string, version: uint)
         name, interface, version = self._parse_args('usu', payload)
+        if interface in (MANAGER_IFACE, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE):
+            prev = self.protocols.get(interface, 0)
+            if version > prev:
+                self.protocols[interface] = version
         if interface != MANAGER_IFACE:
             return
         self.manager_version = min(version, 2)
@@ -590,6 +668,18 @@ class WaylandBridge(object):
                    self._pack_uint(self.manager_version) + self._pack_uint(wid))
         self._send(2, 0, payload)                             # registry.bind
         self._log('bound %s v%d' % (MANAGER_IFACE, self.manager_version))
+
+    def capabilities(self):
+        """Explicit protocol-first capability report for the active session."""
+        protos = getattr(self, 'protocols', {})
+        return {
+            'toplevels': self.has_toplevels(),
+            'fullscreen': self.has_toplevels() and self.manager_version >= 2,
+            'extWorkspace': EXT_WORKSPACE_IFACE in protos,
+            'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
+            'protocols': dict(protos),
+            'workspaceAdapter': getattr(self, 'workspace_provider', None),
+        }
 
     def _read_loop(self):
         buf = b''

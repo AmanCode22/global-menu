@@ -175,7 +175,7 @@ bridge._maybe_focus(win)
 assert bridge.focused_wid == 7, 'deactivation must keep the last focused app'
 print('non-blocking wayland drain + focus persistence OK')
 
-# --- desktop flag: no activated toplevel (empty workspace) -------------------
+# --- desktop flag: explicit capability states (unknown WM / deactivation) -----
 bridge.toplevels = {7: win}
 sent = []
 probe = object.__new__(gmd.GlobalMenuDaemon)
@@ -183,17 +183,39 @@ probe.wayland = bridge
 probe.out = types.SimpleNamespace(line=sent.append)
 probe._last_window_state = None
 probe._last_desktop = None
+probe._last_desktop_state = None
 probe._desktop_query_result = None
-bridge.umbriel = False   # the protocol path, whatever this session runs
+probe._desktop_query_state = 'unknown'
+probe._desktop_query_failures = 0
+bridge.umbriel = False   # protocol-only unknown compositor
 bridge.workspace_provider = None
 bridge.has_toplevels = lambda: True
+# Deactivation alone (e.g. launcher/overlay focus) must NOT report empty desktop
+win.activated = False
+win.minimized = False
 probe._emit_window_state()
-assert sent[-1]['desktop'] is True, sent
+assert sent[-1]['desktop'] is False and sent[-1]['desktopState'] == 'unsupported', sent
+# Zero non-minimized toplevels on unknown compositor -> safe empty desktop
+win.minimized = True
+probe._emit_window_state()
+assert sent[-1]['desktop'] is True and sent[-1]['desktopState'] == 'unsupported', sent
+win.minimized = False
+bridge.toplevels = {}
+probe._emit_window_state()
+assert sent[-1]['desktop'] is True and sent[-1]['desktopState'] == 'unsupported', sent
+# Restore window and verify unchanged state is not re-sent
+bridge.toplevels = {7: win}
 win.activated = True
 probe._emit_window_state()
 assert sent[-1]['desktop'] is False, sent
+count_before = len(sent)
 probe._emit_window_state()
-assert len(sent) == 2, 'unchanged state must not be re-sent'
+assert len(sent) == count_before, 'unchanged state must not be re-sent'
+# Missing foreign-toplevel protocol degrades gracefully to unsupported
+bridge.has_toplevels = lambda: False
+probe._emit_window_state()
+assert sent[-1]['desktop'] is False and sent[-1]['desktopState'] == 'unsupported', sent
+bridge.has_toplevels = lambda: True
 print('desktop flag OK')
 
 # Universal workspace-provider helpers: panel/launcher focus is not an empty desktop
@@ -234,13 +256,113 @@ for prov in ('umbriel', 'niri', 'sway', 'hyprland'):
     win.activated = False
     probe._emit_window_state()
     assert sent[-1]['desktop'] is False, f'overlay focus is not a desktop on {prov}'
-# transient IPC failures (None) must not wipe a known workspace result
+# transient IPC failures (None) retain state briefly, then expire to fallback
 probe._desktop_query_result = False
+probe._desktop_query_failures = 0
 bridge.workspace_provider = 'niri'
 probe._desktop_query_running = False
 probe._desktop_query_again = False
+probe._last_desktop = False
 probe._workspace_desktop_answered(None)
-assert probe._desktop_query_result is False, 'transient None must keep prior workspace answer'
+assert probe._desktop_query_result is False, 'first transient None keeps prior answer'
+probe._workspace_desktop_answered(None)
+assert probe._desktop_query_result is False, 'second transient None keeps prior answer'
+win.activated = False
+win.minimized = False
+probe._workspace_desktop_answered(None)
+assert probe._desktop_query_result is None and probe._desktop_query_state == 'stale', \
+    'third failure marks workspace state stale'
+assert sent[-1]['desktopState'] == 'stale' and sent[-1]['desktop'] is False, \
+    'stale fallback must not infer empty desktop solely from deactivation'
+# zero toplevels while stale -> empty desktop
+bridge.toplevels = {}
+probe._emit_window_state()
+assert sent[-1]['desktop'] is True and sent[-1]['desktopState'] == 'stale'
+bridge.toplevels = {7: win}
+probe._workspace_desktop_answered(False)
+assert probe._desktop_query_result is False and probe._desktop_query_state == 'known'
+assert probe._desktop_query_failures == 0
+
+# detect_workspace_provider ignores stale sockets, rejects conflicts, honors override
+import os
+from waybridge import (
+    detect_workspace_provider, _niri_ipc, _sway_ipc,
+    EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE, MANAGER_IFACE,
+)
+old_env = dict(os.environ)
+try:
+    os.environ.pop('GLOBAL_MENU_FOCUS_PROVIDER', None)
+    os.environ.pop('HYPRLAND_INSTANCE_SIGNATURE', None)
+    os.environ['NIRI_SOCKET'] = '/nonexistent/stale.sock'
+    os.environ['SWAYSOCK'] = '/live/sway.sock'
+    assert detect_workspace_provider(exists=lambda p: p == '/live/sway.sock') == 'sway'
+    # Conflicting live sockets without explicit override -> safe None fallback
+    os.environ['NIRI_SOCKET'] = '/live/niri.sock'
+    assert detect_workspace_provider(exists=lambda p: p.startswith('/live/')) is None
+    # Explicit override selects one unambiguously
+    os.environ['GLOBAL_MENU_FOCUS_PROVIDER'] = 'niri'
+    assert detect_workspace_provider(exists=lambda p: False) == 'niri'
+    os.environ['GLOBAL_MENU_FOCUS_PROVIDER'] = 'unknown'
+    assert detect_workspace_provider(exists=lambda p: True) is None
+finally:
+    os.environ.clear()
+    os.environ.update(old_env)
+
+# dynamic registry capability discovery (protocol-first, no WM name assumptions)
+bridge.protocols = {}
+bridge._send = lambda *a, **k: None
+bridge._on_global(bridge._pack_uint(1) + bridge._pack_string(MANAGER_IFACE) + bridge._pack_uint(1))
+bridge._on_global(bridge._pack_uint(2) + bridge._pack_string(EXT_WORKSPACE_IFACE) + bridge._pack_uint(1))
+bridge._on_global(bridge._pack_uint(3) + bridge._pack_string(EXT_TOPLEVEL_LIST_IFACE) + bridge._pack_uint(1))
+caps = bridge.capabilities()
+assert caps['toplevels'] is True and caps['fullscreen'] is False, caps
+assert caps['extWorkspace'] is True and caps['extToplevelList'] is True, caps
+
+# malformed/non-list sway nodes and hyprland pinned multi-monitor window
+assert sway_desktop({'type': 'root', 'nodes': 'bad'}) is None
+assert sway_desktop({'type': 'root', 'nodes': [
+    {'type': 'output', 'nodes': [
+        {'type': 'workspace', 'focused': False, 'nodes': [{'type': 'con', 'focused': True}]}
+    ]}
+]}) is False
+assert hyprland_desktop(
+    {'id': 2, 'monitorID': 1},
+    [{'workspace': {'id': 9}, 'monitor': 1, 'pinned': True, 'mapped': True, 'hidden': False}],
+) is False
+
+# real Unix socket framing: partial/empty/malformed replies never crash
+import socket as _sock, tempfile as _tf, time as _tm
+with _tf.TemporaryDirectory() as _d:
+    _sp = os.path.join(_d, 'bad.sock')
+    _srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+    _srv.bind(_sp)
+    _srv.listen(4)
+    def _serve_bad():
+        # 1) truncated i3-ipc header
+        c, _ = _srv.accept(); c.recv(64); c.sendall(b'i3-ip'); c.close()
+        # 2) oversized i3-ipc payload length
+        import struct as _st
+        c, _ = _srv.accept(); c.recv(64); c.sendall(b'i3-ipc' + _st.pack('<II', 99 * 1024 * 1024, 4)); c.close()
+        # 3) malformed JSON on niri socket
+        c, _ = _srv.accept(); c.recv(64); c.sendall(b'{bad json\n'); c.close()
+        # 4) fragmented valid niri reply
+        c, _ = _srv.accept(); c.recv(64); c.sendall(b'{"Ok":{"Win'); _tm.sleep(0.02); c.sendall(b'dows":[]}}\n'); c.close()
+    _t = threading.Thread(target=_serve_bad, daemon=True); _t.start()
+    assert _sway_ipc(_sp, 4) is None
+    try:
+        _sway_ipc(_sp, 4)
+        raise AssertionError('oversized sway frame must raise ValueError')
+    except ValueError:
+        pass
+    try:
+        _niri_ipc(_sp, 'Windows')
+        raise AssertionError('bad json must raise ValueError')
+    except ValueError:
+        pass
+    assert _niri_ipc(_sp, 'Windows') == []
+    _t.join(timeout=1)
+    _srv.close()
+
 bridge.workspace_provider = None
 bridge.umbriel = False
 print('universal workspace desktop providers OK')

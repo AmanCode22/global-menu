@@ -27,11 +27,16 @@ under a » button instead of being cut off.
 - `wtype` on `PATH` if you want **shortcut menus**: item clicks either
   activate a GTK action on the application's own action bus (GIMP-style
   mappings) or synthesize real keystrokes into the focused window.
-- Window tracking uses the standard `wlr_foreign_toplevel_management_unstable_v1`
-  Wayland protocol, so any compositor that speaks it works identically —
-  Hyprland, niri, sway, river, Wayfire, labwc, KWin, MangoWC and others.
-  The one exception is Umbriel, which ignores the protocol's maximize and
-  fullscreen requests: there those two run `umbriel msg window-toggle-*`.
+- Window tracking is **protocol-first and WM-independent**: the daemon
+  discovers advertised Wayland protocols dynamically from the registry
+  (`zwlr_foreign_toplevel_manager_v1`, `ext_workspace_manager_v1`,
+  `ext_foreign_toplevel_list_v1`) and reports explicit capability and workspace
+  states (`known`, `unknown`, `stale`, `unsupported`). Optional direct-socket
+  workspace-occupancy adapters exist for Niri, Sway/i3, Hyprland and Umbriel
+  (plus Umbriel IPC for maximize/fullscreen, which its foreign-toplevel handles
+  omit). No adapter is required: unknown compositors never treat overlay/launcher
+  deactivation alone as an empty desktop, and conflicting live sockets fall back
+  safely unless `GLOBAL_MENU_FOCUS_PROVIDER` is explicitly set.
 - For native menus, the application must either register with the AppMenu
   registrar (most Qt, Electron, Chromium and Firefox apps) or export a
   GTK menubar (GTK 3/4 apps). Qt applications that export a menubar but
