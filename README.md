@@ -401,3 +401,25 @@ compositor. XWayland is not used as native PID proof by the new adapters.
 
 These providers are covered by offline tests, not yet independently
 verified in live Hyprland or Sway sessions on this revision.
+
+
+## Phase 7 integration
+
+The combined branch retains Phase 6's process and generation guarded
+activation, discovery shield, and AT-SPI cache. The HUD uses an authenticated,
+revision-bound Python index instead of walking the menu in the launcher
+callback. Deferred accessibility actions remain visible and require live
+verification.
+
+The Wayland transport advertises protocol capabilities; the existing ordered
+workspace event stream is preferred when available. Optional occupancy adapters
+supplement it without granting process identity or permission to inject keys.
+Unsupported protocols degrade conservatively. Direct binding of the generic
+workspace and foreign-toplevel-list protocols and desktop testing outside Niri
+remain follow-up work.
+
+The system logo, Finder, application menu, Window controls, icons, confirmation
+menus and available-only filter are integrated with the output-aware bar sizing.
+A clipped application-name menu remains reachable through overflow. Settings
+include logo_icon, logo_image, icon_scale, menu_spacing and available_menus_only.
+The integration requires combined desktop acceptance before release.

@@ -261,6 +261,7 @@ print('unregistered menubar discovery OK: tiering, cache, pruning')
 # --- friendly application names -------------------------------------------
 daemon = object.__new__(gmd.GlobalMenuDaemon)
 daemon._app_names = {}
+daemon._wm_classes = None
 assert daemon._display_app_name('org.gnome.Nautilus') == 'Nautilus'
 assert daemon._display_app_name('google-chrome') == 'Google Chrome'
 assert daemon._display_app_name(None) == ''
@@ -386,6 +387,18 @@ assert len(rows) == 1 and rows[0]['title'].endswith('(Verify on use)')
 assert rows[0]['id'] == '\x01action:2:7:42:deferred'
 assert not index.response(dict(req, menuId=41))['ok']
 assert index.response(dict(req, query='disabled'))['rows'] == []
+for count in (100, 250, 500, 1000):
+    tree = [{'label': 'File', 'children': [
+        {'label': 'Action %d' % i, 'key': 'k%d' % i,
+         'toggleState': i == 42, 'toggleType': 'check', 'accelLabel': 'Ctrl+K'}
+        for i in range(count)]}]
+    large_index = HudIndex('demo', 'gtk', 7, 42, tree)
+    result = large_index.response(dict(req, query='action 42'))
+    assert result['rows'][0]['title'] == '✓ File › Action 42   (Ctrl+K)'
+    assert len(large_index.response(dict(req, query='action'))['rows']) <= 80
+    assert large_index.response(dict(req, mode='browse', query=''))['rows'][0]['id'] == '\x01open:File'
+power_index = HudIndex('demo', 'fallback', 7, 42, [{'label': 'Restart', 'key': 'Session  »  Restart'}])
+assert power_index.response(dict(req, query='restart'))['rows'] == []
 daemon.out.hud_index = index
 daemon._ready = True
 search_body = json.dumps(req).encode()

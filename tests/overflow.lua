@@ -76,7 +76,8 @@ assert(request.id==2 and request.key=="key6" and request.cmd=="activate")
 config.max_menus=0
 config.bar_max_width=40
 w.onConfigChanged()
-assert(arrow() and state.overflow.total==6)
+assert(arrow() and state.overflow.total==7 and state.overflow.labels[1]=="__app__",
+    "clipped application menu remains accessible through overflow")
 config.bar_max_width=0
 vertical=true
 w.update()
