@@ -558,7 +558,7 @@ class Session:
                 down += 1
             if not command(label) and (restricted or not safe_label(label)):
                 continue
-            row = dict(label=label, role=role, route=path+[i], down=down,
+            row = dict(label=label, role=role, route=path+[i], down=down, _ref=child, _parent=ref,
                        children=[], _state=state)
             try:
                 actions = self.call(child, 'GetActions', iface=ACTION)
@@ -1015,7 +1015,7 @@ class Session:
                     if role == 39 and len(route) <= 3 and not name:
                         candidates.append(('strip', 'Tools'))
                 for kind, base in candidates:
-                    group = dict(surface=kind, role=role, route=route, down=0,
+                    group = dict(surface=kind, role=role, route=route, down=0, _ref=ref,
                                  label=base, children=[], _state={ENABLED, SHOWING, VISIBLE})
                     if kind in ('group', 'ribbon_group'):
                         group['surface_name'] = name
@@ -1044,7 +1044,7 @@ class Session:
                             continue
                         if ENABLED not in state:
                             if kind in ('ribbon_group', 'group', 'toolbar', 'toolbar_group'):
-                                rows.append(dict(role=child_role, route=route+[i], down=0,
+                                rows.append(dict(role=child_role, _ref=child, route=route+[i], down=0,
                                                  label=label, control_disabled=True,
                                                  accel=accelerator(raw, []), children=[],
                                                  _state=state))
@@ -1058,7 +1058,7 @@ class Session:
                         if len(names) != 1:
                             # Never invent a click for a control with no advertised action.
                             continue
-                        rows.append(dict(role=child_role, route=route+[i], down=0, label=label,
+                        rows.append(dict(role=child_role, _ref=child, route=route+[i], down=0, label=label,
                                          control_action=names[0], accel=accelerator(raw, actions),
                                          children=[], _state=state))
                     group.pop('_explicit_ribbon', None)
@@ -1161,6 +1161,7 @@ class Session:
                 return
             try:
                 ref = self.resolve(node)
+                node['_ref'] = ref
                 node['_state'] = self.state(ref)
                 if node.get('lazy'):
                     if not reveal or ENABLED not in node['_state']:
@@ -1185,6 +1186,7 @@ class Session:
             if node.get('surface'):
                 try:
                     surf_ref = self.surface_ref(node)
+                    node['_ref'] = surf_ref
                     explicit = False
                     if node['surface'] == 'tabs':
                         _, explicit = self._ribbon_tabs_explicit(surf_ref, node['route'])

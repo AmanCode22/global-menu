@@ -57,6 +57,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fcntl
 from pathlib import Path
 import supervisor
+import state_events
 import compatibility
 from concurrent.futures import ThreadPoolExecutor
 import accessible
@@ -239,6 +240,8 @@ class GlobalMenuDaemon(object):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self.access_busy = False
+        self._events = None
+        self._event_refresh = 0
         self._workspace_socket = None
         self._workspaces = {}
         self._focused_space = None
@@ -682,6 +685,7 @@ class GlobalMenuDaemon(object):
             self.emit_current()
 
     def resolve(self):
+        self._stop_events()
         empty = self._empty_workspace
         if self._discovery is not None:
             self._cancel_discovery('window_changed')
@@ -876,13 +880,103 @@ class GlobalMenuDaemon(object):
         if any(any(not n.get('label') for n in chain) for chain in actions.values()):
             self.status = 'Load live menu state'
 
-    def _read_states(self, reveal, pages=None):
+    def _stop_events(self):
+        if self._events:
+            self._events.close()
+            self._events = None
+        if self._event_refresh:
+            GLib.source_remove(self._event_refresh)
+            self._event_refresh = 0
+
+    def _watch_states(self, menus):
+        self._stop_events()
+        if not self.target or not menus or not self.config['accessibleMenus']:
+            return
+        self._objects, self._containers = {}, set()
+        owner = None
+
+        def index(nodes, tree):
+            nonlocal owner
+            for node, row in zip(nodes, tree):
+                if node.get('separator'):
+                    continue
+                for field in ('_ref', '_parent'):
+                    ref = node.get(field)
+                    if ref and len(ref) == 2:
+                        owner = owner or ref[0]
+                        require(owner == ref[0])
+                        if field == '_ref':
+                            self._objects[ref[1]] = node, row
+                        else:
+                            self._containers.add(ref[1])
+                index(node['children'], row['children'])
+
+        index(menus, self.last_tree)
+        if owner and len(self._objects) <= 2048:
+            token = self.generation
+            try:
+                self._events = state_events.Watch(self.target, owner,
+                    lambda watch, batch: self._apply_events(token, watch, batch))
+            except OSError:
+                self.trace('events_unavailable')
+
+    def _apply_events(self, token, watch, batch):
+        if (watch is not self._events or token != self.generation or
+                self.source_name != 'atspi' or not self.config['accessibleMenus']):
+            return
+        structural = batch['overflow']
+        changed = False
+        for path, field, value in batch['changes']:
+            if field == 'structure':
+                structural |= path in self._containers or path in self._objects
+                continue
+            if path not in self._objects or field not in state_events.BITS:
+                continue
+            node, row = self._objects[path]
+            bit = state_events.BITS[field]
+            state = node.get('_state')
+            if state is None or (bit in state) == value:
+                continue
+            (state.add if value else state.discard)(bit)
+            changed = True
+            if node['role'] == 37 and field == 'selected':
+                structural = True
+            if node.get('control_disabled') and field == 'enabled' and value:
+                structural = True
+            row['enabled'] = bool(node.get('label') and not node.get('control_disabled')
+                                  and (row['children'] or row['key'] in self.shortcut_actions)
+                                  and {accessible.VISIBLE, accessible.ENABLED} <= state
+                                  and ('control_action' not in node or accessible.SHOWING in state))
+            if row['toggleType']:
+                row['toggleState'] = (accessible.SELECTED if node['role'] == 37 else 4) in state
+        if changed:
+            self.last_snapshot = None
+            self.emit_current()
+        if structural and not self._event_refresh:
+            def refresh():
+                if token != self.generation or watch is not self._events:
+                    self._event_refresh = 0
+                    return False
+                if self.access_busy:
+                    return True
+                self._event_refresh = 0
+                try:
+                    self._read_states(False, structural=True)
+                except Refused:
+                    self.status = 'Refresh required'
+                    self.emit_current()
+                return False
+            self._event_refresh = GLib.timeout_add(450, refresh)
+
+    def _read_states(self, reveal, pages=None, structural=False):
         if self.access_busy or not self.config['accessibleMenus']:
             return
         record = Cache(self.data_dir, self.app_id).read()
         require(record and record['status'] == 'Ready')
         self.access_busy = True if reveal else 'passive'
         payload = dict(refresh=record['menus'], reveal=reveal)
+        if structural:
+            payload['structural'] = True
         cached_pages = pages if pages is not None else record.get('pages')
         if cached_pages:
             payload['pages'] = cached_pages
@@ -974,7 +1068,7 @@ class GlobalMenuDaemon(object):
             status = 'Discovery failed' if cache else 'Refresh required'
         replace_surface = bool(not cache and menus and (
             (isinstance(entry, list) and entry and entry[0].get('surface') in ('tabs', 'strip')) or
-            (isinstance(entry, dict) and entry.get('reveal') and
+            (isinstance(entry, dict) and (entry.get('reveal') or entry.get('structural')) and
              any(n.get('surface') for n in entry.get('refresh', [])))))
         GLib.idle_add(self._access_done, token, cache, status, menus, replace_surface)
 
@@ -1028,6 +1122,7 @@ class GlobalMenuDaemon(object):
                         pages[tab_key] = saved
                     c.write('Ready', saved, pages=pages or None)
                 self._show_accessible(menus)
+                self._watch_states(menus)
             elif not cache and self.source_name == 'atspi' and status == 'Ready':
                 self._read_states(False)
         except Exception:
@@ -1064,6 +1159,8 @@ class GlobalMenuDaemon(object):
             return self.resolve_fallthrough()
         if self.reader is not None and not self.reader.empty():
             if self.source_name != self.native_source:
+                self._stop_events()
+                self._cancel_discovery('native_menu')
                 self.generation += 1
                 self.access_busy = False
                 self.status = ''
@@ -1324,6 +1421,7 @@ class GlobalMenuDaemon(object):
         if self._stopping:
             return
         self._stopping = True
+        self._stop_events()
         self._ready = False
         if self._discovery is not None:
             self._emit_discovery('cancelled', self._discovery, stage='cancelled',

@@ -72,10 +72,21 @@ def access(target, learn, entry):
             return session.learn()
         if isinstance(entry, dict) and 'refresh' in entry:
             cached_pages = entry.get('pages') or {}
-            if entry['reveal'] and any(n.get('surface') for n in entry['refresh']):
+            if (entry['reveal'] or entry.get('structural')) and any(n.get('surface') for n in entry['refresh']):
                 # Explicit live-state load discovers the current ribbon page.
                 guard()
                 return session.learn_surfaces(list(session.walk()))
+            if entry.get('structural') and entry['refresh']:
+                head = entry['refresh'][0]
+                if head.get('bar') and not head.get('hidden') and not any(
+                        n.get('lazy') for n in entry['refresh']):
+                    session.check_bar(head)
+                    path = head['bar']
+                    rows = session.rows(*session.bar_rows(session.at(path), path))
+                    menus = [dict(n, bar=path, hidden=False) for n in rows
+                             if n.get('children') and not n.get('lazy')]
+                    require(menus)
+                    return menus
             # On passive warm load with multi-page cache, pick the page matching
             # the live selected ribbon tab if available and valid.
             if not entry['reveal'] and cached_pages and any(n.get('surface') for n in entry['refresh']):
