@@ -37,11 +37,22 @@ STANDARD_CONTROLS = COMMANDS | {'Bold', 'Italic', 'Underline', 'Strikethrough',
     'Align Left', 'Align Center', 'Align Right', 'Justify', 'Increase Indent',
     'Decrease Indent', 'Bullets', 'Numbering', 'Select', 'Recover', 'Info',
     'New Slide', 'Duplicate', 'Delete', 'Group', 'Ungroup', 'Home'}
-TAB_SURFACE_NAME = re.compile(r'^(?:ribbon(?: tabs)?|command tabs|tool tabs)$', re.I)
+TAB_SURFACE_NAME = re.compile(r'^(?:ribbon(?: tabs)?|command tabs|tool tabs|ruban|menüband|cinta de opciones|faixa de opções|リボン|功能区)$', re.I)
 # Only application/window chrome containers; never descend through document,
 # list, text, form, canvas or web content roles to infer command surfaces.
 SURFACE_ANCESTORS = (20, 23, 28, 30, 39, 46, 49, 53, 63, 69, 75, 99)
 NAMED_ACTIONS = ('click', 'activate', 'press')
+DROPDOWN_ACTIONS = ('expand', 'show menu', 'open menu')
+
+
+def control_actions(role, actions):
+    names = [str(action[0]).lower() for action in actions]
+    if role == 11:
+        expand = [name for name in names if name in DROPDOWN_ACTIONS]
+        if expand:
+            return expand
+    return [name for name in names if name in NAMED_ACTIONS]
+
 ZOOM_PAIR = {'Zoom In', 'Zoom Out'}
 ENABLED, FOCUSED, SELECTED, SHOWING, VISIBLE = 8, 12, 23, 25, 30
 
@@ -210,7 +221,8 @@ def valid(node):
         require(node['role'] in CONTROL_ROLES and 'control_action' not in node
                 and not node['children'])
     elif 'control_action' in node:
-        require(node['role'] in CONTROL_ROLES and node['control_action'] in NAMED_ACTIONS
+        require(node['role'] in CONTROL_ROLES and (node['control_action'] in NAMED_ACTIONS or
+                    (node['role'] == 11 and node['control_action'] in DROPDOWN_ACTIONS))
                 and not node['children'])
     else:
         require(node['role'] in ROLES)
@@ -298,7 +310,7 @@ class Session:
         self.app, pid = target[1:3]
         self.work = self.app.lower().replace(' ', '') == WORK
         self.guard, self.keyer = guard, keyer
-        self.end = time.monotonic() + 12
+        self.end = time.monotonic() + (20 if on_progress else 12)
         self.opened = False
         self._progress('connecting', 'Connecting to accessibility bus')
         session = dbus.SessionBus(private=True)
@@ -760,7 +772,7 @@ class Session:
         except IndexError:
             pass
         self.reveal()
-        poll(visible)
+        poll(visible, timeout=1.0)
 
     def expand(self, node, depth=0):
         require(depth < 8, 'Menu too large')
@@ -799,7 +811,12 @@ class Session:
                     return item, path, True
             return None
 
-        parent, route, is_unnamed = poll(locate)
+        # Detached Chromium popups can publish their frame well before
+        # their rows. Retry read-only evidence, never the opening action.
+        def populated():
+            result = locate()
+            return result if result and self.kids(result[0]) else None
+        parent, route, is_unnamed = poll(populated, timeout=1.25 if self.app == NOTION else .35)
         if route != node['route']:
             node['popup'] = route
             if is_unnamed:
@@ -861,6 +878,18 @@ class Session:
         """True if route points to a named group inside a verified ribbon's page panel."""
         if len(route) < 3:
             return False
+        # At most two additional named command-group wrappers, with the
+        # same chrome and owner proof required at every ancestor.
+        for depth in range(min(3, len(route) - 2)):
+            prefix = route[:len(route) - depth]
+            if self._ribbon_parent(prefix):
+                return True
+            ancestor = self.at(prefix[:-1])
+            if self.role(ancestor) not in (39, 46, 99) or not safe_label(self.name(ancestor)):
+                break
+        return False
+
+    def _ribbon_parent(self, route):
         page = self.at(route[:-1])
         if self.role(page) not in (39, 46, 99):
             return False
@@ -1063,8 +1092,7 @@ class Session:
                             actions = self.call(child, 'GetActions', iface=ACTION)
                         except dbus.exceptions.DBusException:
                             continue
-                        names = [str(a[0]).lower() for a in actions
-                                 if str(a[0]).lower() in NAMED_ACTIONS]
+                        names = control_actions(child_role, actions)
                         if len(names) != 1:
                             # Never invent a click for a control with no advertised action.
                             continue
@@ -1092,9 +1120,9 @@ class Session:
         require(self.role(ref) == 34)
         label = self.name(ref) if popup else ''
         for role in (39, 39, 33):
-            if popup and role == 33 and not self.kids(ref):
-                return None
             children = self.kids(ref)
+            if popup and not children:
+                return None
             if not popup and self.role(ref) == 34:
                 if len(children) != 1:
                     return ref, path
@@ -1103,6 +1131,8 @@ class Session:
                     return ref, path
             require(len(children) <= 16 and all(c[0] == self.root[0] for c in children))
             shown = [(i,c) for i,c in enumerate(children) if SHOWING in self.state(c)]
+            if popup and not shown:
+                return None
             require(len(shown) == 1)
             index, ref = shown[0]
             require(self.role(ref) == role and self.name(ref) == (label if role == 33 else ""))
@@ -1133,7 +1163,7 @@ class Session:
                 require(len(found) <= 1, 'No menubar')
                 return found if found and SHOWING in self.state(found[0][0]) else None
 
-            bars = poll(revealed)
+            bars = poll(revealed, timeout=1.0)
         if not bars:
             return self.learn_surfaces(snapshot)
         require(len(bars) == 1, 'No menubar')
@@ -1222,8 +1252,7 @@ class Session:
                                         raise
                                     child['_state'] = set()
                                     continue
-                                names = [str(action[0]).lower() for action in actions
-                                         if str(action[0]).lower() in NAMED_ACTIONS]
+                                names = control_actions(child['role'], actions)
                                 if len(names) == 1:
                                     child['control_action'] = names[0]
                                     child['accel'] = accelerator(self.raw_name(item), actions)
@@ -1275,6 +1304,8 @@ class Session:
                 # An already-selected tab is not a second command dispatch.
                 return
             def verify():
+                if leaf['role'] == 11:
+                    require(10 not in self.state(ref), 'Cancelled')
                 require(self.resolve(leaf) == ref and {ENABLED, SHOWING, VISIBLE} <= self.state(ref))
                 if '_tabs' in head:
                     require(self.live_ribbon_tab([head['_tabs']]) == head['_page'])
@@ -1302,7 +1333,7 @@ class Session:
                     child = chain[level+1]
                     old = parent['popup']
                     require(child['route'][:-1] == old)
-                    _, path = poll(lambda: self.live_popup(parent))
+                    _, path = poll(lambda: self.live_popup(parent), timeout=1.25)
                     require(path[1:] == old[1:])
                     parent['popup'] = path
                     # Descendants within this same frame must follow the
@@ -1322,7 +1353,9 @@ class Session:
         ref = poll(ready)
         state = self.state(ref)
         require({ENABLED, SHOWING, VISIBLE} <= state)
-        accel = {'Zoom Out':'<Ctrl>minus','Actual Size':'<Ctrl>0'}.get(command(leaf['label']))
+        # Electron can accept Ctrl-minus without delivering a menu event.
+        # Zoom Out uses the same verified selection path as Zoom In.
+        accel = '<Ctrl>0' if command(leaf['label']) == 'Actual Size' else None
         if self.app == NOTION and accel and command(head['label']) == 'View' and self.opened:
             if wrapped and 'popup' in head:
                 self.close_level(head, 0)

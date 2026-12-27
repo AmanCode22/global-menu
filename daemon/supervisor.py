@@ -22,7 +22,8 @@ def unpack(node):
 
 def run(request, current, guard=None, on_progress=None):
     payload = json.dumps(request, default=list).encode() + b'\n'
-    deadline = time.monotonic() + (16 if guard else 6)
+    cold = request.get('access', {}).get('learn') is True
+    deadline = time.monotonic() + (24 if cold else 16 if guard else 6)
     script = os.path.join(os.path.dirname(__file__), 'bus_worker.py')
     require(current(), 'Cancelled')
     with subprocess.Popen([sys.executable, '-X', 'faulthandler', script],

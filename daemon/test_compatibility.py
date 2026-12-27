@@ -109,6 +109,25 @@ class Backend(unittest.TestCase):
         self.d.worker.submit.assert_not_called()
         self.assertIsNone(self.cache.read())
 
+    def test_no_ack_expires_without_starting_worker(self):
+        d = self.d
+        d.out = Mock()
+        with patch.object(gmd, 'window_placement', return_value=(1, 'winit')), \
+                patch.object(gmd.GLib, 'timeout_add') as timeout:
+            d._accessible_menu()
+        timeout.call_args.args[1]()
+        self.assertFalse(d.handle_command(dict(cmd='shieldReady', generation=0, output='winit')))
+        d.worker.submit.assert_not_called()
+        self.assertEqual(d.out.line.call_args.args[0]['state'], 'failed')
+
+    def test_publication_failure(self):
+        d = self.d
+        d.out = Mock()
+        d.emit_current.side_effect = OSError
+        d._discovery = dict(generation=0, app='example', appName='Example')
+        d._access_done(0, self.cache, 'Ready', tree())
+        self.assertEqual(d.out.line.call_args.args[0]['state'], 'failed')
+
     def test_failed_commit(self):
         d = self.d
         d.out = Mock()
@@ -444,10 +463,6 @@ class Protocol(unittest.TestCase):
             self.assertFalse(gmd.Keyer().send('<Ctrl>c'))
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class StateEvents(unittest.TestCase):
     def test_coalescing_ownership_and_overflow(self):
         from state_events import Batch
@@ -484,3 +499,7 @@ class StateEvents(unittest.TestCase):
         self.assertTrue(row['toggleState'])
         self.assertFalse(row['enabled'])
         self.assertNotIn(':1.2', json.dumps(a.persistent(menus)))
+
+
+if __name__ == '__main__':
+    unittest.main()
