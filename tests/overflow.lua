@@ -243,6 +243,12 @@ local function findKey(node, key)
         if hit then return hit end
     end
 end
+assert(shieldTree.fill=="secondary/0.24")
+local originalOutputs = sApi.outputs
+sApi.outputs = function() return {{name="winit",width=244,height=224}} end
+shd.render()
+assert(findKey(shieldTree, "shield-card").width==228)
+sApi.outputs = originalOutputs
 local cancelBtn = findKey(shieldTree, "shield-cancel")
 assert(cancelBtn and type(cancelBtn.onClick)=="function", "Cancel button must be clickable")
 -- Click Cancel -> hides shield, marks gen 2 dismissed, posts cancelDiscovery.
@@ -314,6 +320,16 @@ sApi.layer.show = function() error("unavailable") end
 fresh({type="discovery",state="active",generation=3,workspaceId=1,output="winit"})
 assert(not sLayerShown and sSent[#sSent].cmd=="cancelDiscovery")
 sApi.layer.show = show
+fresh({type="discovery",state="active",generation=4,workspaceId=1,output="missing"})
+assert(not sLayerShown and sSent[#sSent].cmd=="cancelDiscovery")
+fresh({type="discovery",state="active",generation=5,workspaceId=1,output="winit"})
+assert(sLayerShown)
+fresh("GLOBAL_MENU_STREAM_EXIT")
+assert(not sLayerShown and sState.port==nil)
+fresh({type="discovery",state="active",generation=6,workspaceId=1,output="winit"})
+assert(not sLayerShown)
+sNow = sNow + 20000
+svc.update()
 -- onExit clears active gen 9.
 sStreams[#sStreams]({type="discovery", state="active", generation=9, app="other", appName="Other", windowId=99, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
 assert(sLayerShown)

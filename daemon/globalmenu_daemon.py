@@ -98,10 +98,7 @@ class StdoutBridge(object):
                   'appName': app_name or '', 'source': source,
                   'windowId': window_id, 'id': self.tree_seq,
                   'status': status}
-        try:
-            body = json.dumps(tree)
-        except (TypeError, ValueError):
-            body = '[]'
+        body = json.dumps(tree)
         if len(body) <= CHUNK_SIZE:
             header['tree'] = tree
             self.line(header)
@@ -592,9 +589,13 @@ class GlobalMenuDaemon(object):
             if cmd == 'shieldReady':
                 if active.get('started') or request.get('output') != active['output']:
                     return False
+                try:
+                    self.pending = self.worker.submit(self._access, requested_gen, self.target,
+                                                      active['cache'], None)
+                except RuntimeError:
+                    self._access_done(requested_gen, active['cache'], 'Discovery failed', None)
+                    return False
                 active['started'] = True
-                self.pending = self.worker.submit(self._access, requested_gen, self.target,
-                                                  active['cache'], None)
                 return True
             self._cancel_discovery('Cancelled')
             return True
@@ -908,6 +909,7 @@ class GlobalMenuDaemon(object):
             self.status = 'Load live menu state'
 
     def _stop_events(self):
+        self._objects, self._containers = {}, set()
         if self._events:
             self._events.close()
             self._events = None
@@ -919,7 +921,6 @@ class GlobalMenuDaemon(object):
         self._stop_events()
         if not self.target or not menus or not self.config['accessibleMenus']:
             return
-        self._objects, self._containers = {}, set()
         owner = None
 
         def index(nodes, tree):
@@ -951,7 +952,9 @@ class GlobalMenuDaemon(object):
         if (watch is not self._events or token != self.generation or
                 self.source_name != 'atspi' or not self.config['accessibleMenus']):
             return
-        structural = batch['overflow']
+        structural = batch['overflow'] and any(
+            path in self._objects or path in self._containers
+            for path, _, _ in batch['changes'])
         changed = False
         for path, field, value in batch['changes']:
             if field == 'structure':

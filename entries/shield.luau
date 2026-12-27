@@ -64,7 +64,8 @@ local function stageTitle(stage)
 end
 
 local function requestCancel(snapshot)
-    if snapshot ~= active then return end
+    if not active or snapshot.epoch ~= active.epoch or
+            snapshot.generation ~= active.generation then return end
     noctalia.state.set("discoveryCancel", {
         epoch = snapshot.epoch, generation = snapshot.generation, t = noctalia.nowMs(),
     })
@@ -75,8 +76,7 @@ local function buildTree()
     local snapshot = active
     local outW, outH = resolveOutputSize()
     if not outW or outW < 160 or outH < 180 then
-        requestCancel(snapshot)
-        return ui.box({ width = 1, height = 1 })
+        return nil
     end
     local compact = outW < 390 or outH < 300
     local width = math.min(380, outW - 16)
@@ -264,12 +264,17 @@ local function buildTree()
 end
 
 local function paint()
-    local tree = buildTree()
+    local built, tree = pcall(buildTree)
+    if not built or tree == nil then
+        if active then requestCancel(active) end
+        return ui.box({ width = 1, height = 1 })
+    end
     local ok, result = pcall(layer.render, tree)
     if active and (not ok or result == false) then
         requestCancel(active)
-    elseif active and acknowledged ~= active.generation then
-        acknowledged = active.generation
+    elseif active and (not acknowledged or acknowledged.epoch ~= active.epoch or
+            acknowledged.generation ~= active.generation) then
+        acknowledged = active
         noctalia.state.set("shieldReady", {
             epoch = active.epoch, generation = active.generation, output = active.output,
         })
@@ -304,6 +309,7 @@ noctalia.state.watch("discovery", function(value)
 end)
 
 function onExit()
+    if active then requestCancel(active) end
     active = nil
     updateAnimTimer()
 end
