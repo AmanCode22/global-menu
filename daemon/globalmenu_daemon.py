@@ -61,7 +61,7 @@ import state_events
 import compatibility
 from concurrent.futures import ThreadPoolExecutor
 import accessible
-from compatibility import REASONS as accessible_reasons, Cache, Refused, require, focus, comm, unique_process_window, matches, window_placement
+from compatibility import REASONS as accessible_reasons, Cache, Refused, require, focus, comm, unique_process_window, matches
 from fallback import FallbackMenu                 # noqa: E402
 from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
@@ -245,6 +245,9 @@ class GlobalMenuDaemon(object):
         self._workspaces = {}
         self._focused_space = None
         self._workspace_watch = 0
+        self._workspace_timeout = self._workspace_retry = 0
+        self._workspace_attempts = 0
+        self._workspace_since = None
         self._empty_workspace = False
         self._discovery = None  # active cold-discovery metadata for the shield
         self._ipc_retries = {}
@@ -406,23 +409,58 @@ class GlobalMenuDaemon(object):
                 self._schedule_resolve()
 
     def _watch_workspaces(self):
+        self._workspace_retry = 0
+        if self._stopping or self._workspace_watch:
+            return False
         try:
             if compatibility.focus_provider() != 'niri':
-                return
+                return False
             sock = self._workspace_socket = socket.socket(socket.AF_UNIX)
             sock.settimeout(.35)
             sock.connect(os.environ['NIRI_SOCKET'])
             sock.sendall(b'"EventStream"\n')
             sock.setblocking(False)
             self._workspace_buffer = bytearray()
-            self._workspace_watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN,
-                                                       self._workspace_events)
+            flags = GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL
+            self._workspace_watch = GLib.io_add_watch(sock.fileno(), flags, self._workspace_events)
+            self._workspace_timeout = GLib.timeout_add(2000, self._snapshot_expired, sock)
         except (OSError, Refused):
-            if self._workspace_socket:
-                self._workspace_socket.close()
+            self._workspace_lost()
+        return False
 
-    def _workspace_events(self, _fd, _condition):
+    def _snapshot_expired(self, sock):
+        if sock is self._workspace_socket and self._workspace_since is None:
+            self._workspace_timeout = 0
+            self._workspace_lost()
+        return False
+
+    def _workspace_lost(self):
+        for source in (self._workspace_watch, self._workspace_timeout):
+            if source:
+                GLib.source_remove(source)
+        self._workspace_watch = self._workspace_timeout = 0
+        if self._workspace_socket:
+            self._workspace_socket.close()
+            self._workspace_socket = None
+        self._workspaces.clear()
+        self._focused_space = None
+        if self._discovery is not None:
+            self._cancel_discovery('workspace_tracking_lost')
+            self.status = 'Interrupted'
+            self.emit_current()
+        # A flapping socket cannot reset its budget just by connecting.
+        if self._workspace_since is not None and time.monotonic() - self._workspace_since >= 30:
+            self._workspace_attempts = 0
+        self._workspace_since = None
+        delays = (500, 2000, 5000)
+        if not self._stopping and not self._workspace_retry and self._workspace_attempts < len(delays):
+            delay = delays[self._workspace_attempts]
+            self._workspace_attempts += 1
+            self._workspace_retry = GLib.timeout_add(delay, self._watch_workspaces)
+
+    def _workspace_events(self, _fd, condition):
         try:
+            require(not condition & (GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL))
             data = self._workspace_socket.recv(65536)
             require(data)
             self._workspace_buffer.extend(data)
@@ -430,12 +468,14 @@ class GlobalMenuDaemon(object):
             while b'\n' in self._workspace_buffer:
                 raw, _, self._workspace_buffer = self._workspace_buffer.partition(b'\n')
                 event = json.loads(raw)
+                require(isinstance(event, dict) and 'Err' not in event)
                 self._workspace_event(event)
             return True
-        except (OSError, ValueError, Refused, KeyError):
-            self._workspace_socket.close()
-            self._workspace_watch = 0
-            self._workspaces.clear()
+        except BlockingIOError:
+            return True
+        except (OSError, ValueError, Refused, KeyError, TypeError, AttributeError):
+            self._workspace_watch = 0  # Returning False removes this source.
+            self._workspace_lost()
             return False
 
     def _workspace_event(self, event):
@@ -443,6 +483,15 @@ class GlobalMenuDaemon(object):
         # not block the UI loop on another compositor round trip per event.
         if 'WorkspacesChanged' in event:
             rows = event['WorkspacesChanged']['workspaces']
+            require(isinstance(rows, list) and all(isinstance(w, dict)
+                    and type(w.get('id')) is int and type(w.get('is_focused')) is bool
+                    and 'active_window_id' in w and 'output' in w for w in rows))
+            require(sum(w['is_focused'] for w in rows) <= 1)
+            if self._workspace_timeout:
+                GLib.source_remove(self._workspace_timeout)
+                self._workspace_timeout = 0
+            if self._workspace_since is None:
+                self._workspace_since = time.monotonic()
             self._workspaces = {w['id']: w for w in rows}
             self._focused_space = next((w['id'] for w in rows if w['is_focused']), None)
         elif 'WorkspaceActiveWindowChanged' in event:
@@ -458,6 +507,7 @@ class GlobalMenuDaemon(object):
             return
         ws = self._workspaces.get(self._focused_space)
         if ws is None:
+            require(self._discovery is None)
             return
         empty = ws['active_window_id'] is None
         moved = self._discovery and (
@@ -467,6 +517,15 @@ class GlobalMenuDaemon(object):
         if empty != self._empty_workspace or moved:
             self._empty_workspace = empty
             self.resolve()
+        elif self.status == 'Shield placement unavailable' and self._tracked_placement(self.target):
+            self._schedule_resolve()
+
+    def _tracked_placement(self, target):
+        ws = self._workspaces.get(self._focused_space)
+        if (self._workspace_watch and target and ws and ws['active_window_id'] == target[0]
+                and isinstance(ws['output'], str) and ws['output']):
+            return ws['id'], ws['output']
+        return None
 
     def _on_wayland_watch(self, _fd, _condition):
         if self.wayland:
@@ -862,14 +921,11 @@ class GlobalMenuDaemon(object):
                 if retries and time.monotonic() < retry_at:
                     self.status = 'ipc_unavailable'
                     return
-                space = self._workspaces.get(self._focused_space)
-                if space and self.target and space['active_window_id'] == self.target[0]:
-                    ws_id, output = space['id'], space['output']
-                else:
-                    ws_id, output = window_placement(self.target)
-                if type(ws_id) is not int or not output:
+                placement = self._tracked_placement(self.target)
+                if not placement:
                     self.status = 'Shield placement unavailable'
                     return
+                ws_id, output = placement
                 cache.write('Interrupted')
                 self.status = 'Setting up'
                 self.access_busy = 'learning'
@@ -1091,16 +1147,7 @@ class GlobalMenuDaemon(object):
         def guard():
             self._guard(token, target)
             if expected_ws is not None:
-                # _guard already proves live focus, PID and process start.
-                # Use the ordered workspace stream when available. Requery
-                # explicitly if no initial snapshot has arrived.
-                ws = self._workspaces.get(self._focused_space)
-                if ws is None:
-                    placement = window_placement(target)
-                else:
-                    require(ws['active_window_id'] == target[0], 'workspace_changed')
-                    placement = ws['id'], ws['output']
-                require(placement == (expected_ws, discovery_meta['output'])
+                require(self._tracked_placement(target) == (expected_ws, discovery_meta['output'])
                         and self._discovery is discovery_meta, 'workspace_changed')
 
         def on_progress(info):
@@ -1519,7 +1566,8 @@ class GlobalMenuDaemon(object):
         self.worker.shutdown(wait=True, cancel_futures=True)
         if self._workspace_socket:
             self._workspace_socket.close()
-        for source in (self._workspace_watch, self._heartbeat_id, self._initial_id, self._watch_id, self._resolve_id):
+        for source in (self._workspace_watch, self._workspace_retry, self._workspace_timeout,
+                       self._heartbeat_id, self._initial_id, self._watch_id, self._resolve_id):
             if source:
                 GLib.source_remove(source)
         if self._death_watch is not None and self.session.get_is_connected():

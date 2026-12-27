@@ -966,7 +966,7 @@ class Platform(unittest.TestCase):
             d.emit_current = Mock()
             d.target = None
             d.worker = Mock()
-            with patch.object(gmd, 'window_placement', return_value=(1, 'winit')):
+            with patch.object(gmd.GlobalMenuDaemon, '_tracked_placement', return_value=(1, 'winit')):
                 d._accessible_menu()
             d.worker.submit.assert_not_called()
             d.handle_command(dict(cmd='shieldReady', generation=0, output='winit'))

@@ -59,14 +59,29 @@ not run locally.
 | Noctalia plugin lint | 0 errors and 0 warnings |
 | Lua overflow, widget, panel, HUD, lifecycle and renderer harness | Passed |
 | Python compileall and standalone daemon checks | Passed |
-| Python unittest discovery | 116 passed in 6.818 s |
+| Python unittest discovery | 120 passed in 9.260 s |
 | Isolated D-Bus stress | 24 ownership cycles, real HTTP click, 80 simulated focus events, 8 AT-SPI sessions, 4 daemon lifetimes, 24 GetLayout calls and 6 heartbeats passed |
 | Whitespace check | Passed |
 
-The stress log includes a read-only transient D-Bus directory warning
-and the expected rejection of a second daemon. All assertions passed.
-The stress harness exercises disposable workers. The listener's burst
-and stale-session coverage comes from unit tests and the desktop checks.
+The stress harness verified that a second daemon was refused.
+
+### Final reliability review
+
+- A private D-Bus fixture sent 128 unrelated document events followed by
+  a menu disable. The isolated listener delivered the disable. Filtering
+  against known menu paths and parents happens before batching, so unrelated
+  traffic neither fills the buffer nor triggers a tree scan.
+- The fixture also forced listener exit. The daemon retires stale actions
+  and rows and allows two passive recovery reads per focus generation.
+  Unit tests cover retry limits and callbacks from obsolete sessions.
+- An isolated socket fixture drove Niri events through GLib. A hangup
+  interrupted discovery and invalidated its generation. Cold discovery
+  requires a live stream and a matching focused workspace snapshot.
+  Each connection has two seconds to supply its initial snapshot. Reconnect
+  delays are 0.5, 2 and 5 seconds, with the budget restored after 30 seconds
+  of healthy tracking.
+- This pass reused the earlier desktop evidence below. The disconnect
+  tests used fixtures without restarting any desktop session.
 
 ## Desktop evidence
 

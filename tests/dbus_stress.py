@@ -254,6 +254,44 @@ def activation(daemon, bridge):
     print('Registered application received Event(clicked) via HTTP, focus guard and reader')
 
 
+def workspace_disconnect(data):
+    import socket
+    from globalmenu_daemon import GlobalMenuDaemon
+    daemon = GlobalMenuDaemon(str(data), '')
+    messages = []
+    daemon.out.line = messages.append
+    daemon.app_id = 'fixture'
+    daemon.target = (17, 'fixture', os.getpid(), 'test')
+    snapshot = dict(WorkspacesChanged=dict(workspaces=[
+        dict(id=1, is_focused=True, output='A', active_window_id=17)]))
+    with socket.socket(socket.AF_UNIX) as server:
+        path = str(data / 'niri-test.sock')
+        server.bind(path)
+        server.listen()
+        server.settimeout(2)
+        os.environ['NIRI_SOCKET'] = path
+        try:
+            daemon._watch_workspaces()
+            for attempt in range(2):
+                with server.accept()[0] as peer:
+                    assert peer.recv(64).strip() == b'"EventStream"'
+                    assert daemon._tracked_placement(daemon.target) is None
+                    peer.sendall((json.dumps(snapshot) + '\n').encode())
+                    until(lambda: daemon._tracked_placement(daemon.target))
+                    if attempt:
+                        assert daemon._discovery is None
+                        break
+                    daemon._accessible_menu()
+                    assert messages[-1]['state'] == 'active'
+                until(lambda: daemon._discovery is None)
+                assert any(m.get('reason') == 'workspace_tracking_lost' for m in messages)
+                until(lambda: daemon._workspace_watch)
+        finally:
+            os.environ.pop('NIRI_SOCKET')
+            daemon.shutdown()
+    print('Niri stream hangup cancelled the shield and reconnect required a fresh snapshot')
+
+
 def focus_changes(data):
     from globalmenu_daemon import GlobalMenuDaemon
     from waybridge import WaylandBridge, Toplevel
@@ -368,6 +406,7 @@ if __name__ == '__main__':
         os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, WAYLAND_DISPLAY='unavailable')
         os.environ.pop('NIRI_SOCKET', None)
         ownership()
+        workspace_disconnect(Path(tmp))
         focus_changes(Path(tmp))
         accessibility()
         lifecycle(Path(tmp))

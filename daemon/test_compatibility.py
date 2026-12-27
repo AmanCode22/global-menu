@@ -104,6 +104,40 @@ class Backend(unittest.TestCase):
         self.assertTrue(d._empty_workspace)
         d.resolve.assert_called_once()
 
+    def test_workspace_loss_cancels_worker_and_rejects_late_completion(self):
+        d = self.d
+        d.out = Mock()
+        d.target = (4, 'example', 1, 'start')
+        d._workspace_watch = 23
+        d._workspace_event(dict(WorkspacesChanged=dict(workspaces=[
+            dict(id=1, output='A', is_focused=True, active_window_id=4)])))
+        d._accessible_menu()
+        self.assertTrue(d.handle_command(dict(cmd='shieldReady', generation=0, output='A')))
+        d._workspace_lost()
+        d.worker.submit.return_value.cancel.assert_called_once()
+        self.assertEqual(d.out.line.call_args.args[0]['state'], 'cancelled')
+        self.assertFalse(d.access_busy)
+        self.assertIsNone(d._tracked_placement(d.target))
+        d._access_done(0, self.cache, 'Ready', tree())
+        self.assertEqual(self.cache.read()['status'], 'Interrupted')
+        self.assertEqual(d.status, 'Interrupted')
+        self.assertFalse(d.handle_command(dict(cmd='shieldReady', generation=0, output='A')))
+
+    def test_workspace_snapshot_deadline_and_bounded_retries(self):
+        d = self.d
+        with patch.object(gmd.GLib, 'timeout_add', return_value=99) as timer:
+            for attempt in range(4):
+                sock = d._workspace_socket = Mock()
+                d._workspace_retry = 0
+                d._workspace_watch = 23
+                d._snapshot_expired(Mock())  # abandoned connection
+                sock.close.assert_not_called()
+                d._snapshot_expired(sock)
+                sock.close.assert_called_once()
+            self.assertEqual([c.args[0] for c in timer.call_args_list], [500, 2000, 5000])
+            d._stopping = True
+            self.assertFalse(d._watch_workspaces())
+
     def test_unknown_output(self):
         self.d.resolve_fallthrough()
         self.d.worker.submit.assert_not_called()
@@ -112,7 +146,7 @@ class Backend(unittest.TestCase):
     def test_no_ack_expires_without_starting_worker(self):
         d = self.d
         d.out = Mock()
-        with patch.object(gmd, 'window_placement', return_value=(1, 'winit')), \
+        with patch.object(gmd.GlobalMenuDaemon, '_tracked_placement', return_value=(1, 'winit')), \
                 patch.object(gmd.GLib, 'timeout_add') as timeout:
             d._accessible_menu()
         timeout.call_args.args[1]()
@@ -137,7 +171,7 @@ class Backend(unittest.TestCase):
         self.assertEqual(d.out.line.call_args.args[0]['state'], 'failed')
 
     def test_once(self):
-        with patch.object(gmd, 'window_placement', return_value=(1, 'winit')):
+        with patch.object(gmd.GlobalMenuDaemon, '_tracked_placement', return_value=(1, 'winit')):
             self.d.resolve_fallthrough()
         self.d.worker.submit.assert_not_called()
         for output in ('wrong', 'winit', 'winit'):
