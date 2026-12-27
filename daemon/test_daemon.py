@@ -183,8 +183,9 @@ probe.wayland = bridge
 probe.out = types.SimpleNamespace(line=sent.append)
 probe._last_window_state = None
 probe._last_desktop = None
-probe._umbriel_desktop = None
+probe._desktop_query_result = None
 bridge.umbriel = False   # the protocol path, whatever this session runs
+bridge.workspace_provider = None
 bridge.has_toplevels = lambda: True
 probe._emit_window_state()
 assert sent[-1]['desktop'] is True, sent
@@ -195,9 +196,8 @@ probe._emit_window_state()
 assert len(sent) == 2, 'unchanged state must not be re-sent'
 print('desktop flag OK')
 
-# Umbriel: desktop = no un-minimized window on the focused workspace, so a
-# shell panel taking the keyboard (window deactivated) is not a desktop
-from waybridge import umbriel_desktop
+# Universal workspace-provider helpers: panel/launcher focus is not an empty desktop
+from waybridge import hyprland_desktop, niri_desktop, sway_desktop, umbriel_desktop, query_workspace_desktop
 ws = [{'id': 'eDP-1:1', 'output': 'eDP-1', 'focused': True},
       {'id': 'eDP-1:2', 'output': 'eDP-1', 'focused': False}]
 foot = {'workspace': 'eDP-1:1', 'output': 'eDP-1', 'minimized': False}
@@ -212,15 +212,38 @@ assert umbriel_desktop([foot], []) is None, 'no focused workspace: no answer'
 assert umbriel_desktop({}, ws) is None
 assert umbriel_desktop([foot], [None]) is None
 assert umbriel_desktop([foot], [ws[0], ws[0]]) is None
-# the daemon prefers Umbriel's answer over "nothing activated"
-probe._last_desktop = None
-probe._umbriel_desktop = False
-bridge.umbriel = True
-win.activated = False
-probe._emit_window_state()
-assert sent[-1]['desktop'] is False, 'panel focus is not a desktop on Umbriel'
+# Niri workspace check
+assert niri_desktop([{'workspace_id': 1}], [{'id': 1, 'is_focused': True}]) is False
+assert niri_desktop([{'workspace_id': 2}], [{'id': 1, 'is_focused': True}]) is True
+assert niri_desktop([{'workspace_id': 1}], []) is None
+# Sway/i3 workspace check
+assert sway_desktop({'type': 'root', 'nodes': [{'type': 'workspace', 'focused': True, 'nodes': [{'type': 'con'}]}]}) is False
+assert sway_desktop({'type': 'root', 'nodes': [{'type': 'workspace', 'focused': True, 'nodes': [], 'floating_nodes': []}]}) is True
+assert sway_desktop({'type': 'root', 'nodes': [{'type': 'workspace', 'focused': False, 'nodes': []}]}) is None
+# Hyprland workspace check
+assert hyprland_desktop({'id': 1}, [{'workspace': {'id': 1}, 'mapped': True, 'hidden': False}]) is False
+assert hyprland_desktop({'id': 1}, [{'workspace': {'id': 1}, 'mapped': True, 'hidden': True}]) is True
+assert hyprland_desktop({'id': 1}, [{'workspace': {'id': 2}, 'mapped': True}]) is True
+assert hyprland_desktop({}, []) is None
+assert query_workspace_desktop('unknown-wm') is None
+# the daemon prefers any active workspace provider's answer over "nothing activated"
+for prov in ('umbriel', 'niri', 'sway', 'hyprland'):
+    probe._last_desktop = None
+    probe._desktop_query_result = False
+    bridge.workspace_provider = prov
+    win.activated = False
+    probe._emit_window_state()
+    assert sent[-1]['desktop'] is False, f'overlay focus is not a desktop on {prov}'
+# transient IPC failures (None) must not wipe a known workspace result
+probe._desktop_query_result = False
+bridge.workspace_provider = 'niri'
+probe._desktop_query_running = False
+probe._desktop_query_again = False
+probe._workspace_desktop_answered(None)
+assert probe._desktop_query_result is False, 'transient None must keep prior workspace answer'
+bridge.workspace_provider = None
 bridge.umbriel = False
-print('umbriel desktop OK')
+print('universal workspace desktop providers OK')
 
 # --- Umbriel: maximize/fullscreen go through its IPC, the rest stay wire ---
 ipc, wire = [], []

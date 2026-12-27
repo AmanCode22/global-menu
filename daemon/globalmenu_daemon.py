@@ -54,7 +54,7 @@ from keyer import Keyer                           # noqa: E402
 from menureader import DbusMenuReader, GtkMenuReader  # noqa: E402
 from resolver import Registrar, GtkProbe          # noqa: E402
 from shortcuts import ShortcutStore               # noqa: E402
-from waybridge import WaylandBridge, query_umbriel_desktop  # noqa: E402
+from waybridge import WaylandBridge, query_workspace_desktop  # noqa: E402
 
 PROTOCOL = 1
 HEARTBEAT_MS = 4000
@@ -216,9 +216,9 @@ class GlobalMenuDaemon(object):
         self._last_window_state = None
         self._last_desktop = None
         self._window_state_id = 0
-        self._umbriel_desktop = None
-        self._umbriel_query_running = False
-        self._umbriel_query_again = False
+        self._desktop_query_result = None
+        self._desktop_query_running = False
+        self._desktop_query_again = False
 
         self.config = {'shortcutMenus': True, 'fallbackMenus': True}
         self._http = None
@@ -385,35 +385,46 @@ class GlobalMenuDaemon(object):
             self._window_state_id = GLib.timeout_add(
                     WINDOW_STATE_COALESCE_MS, self._flush_window_state)
 
+    def _workspace_provider(self):
+        if self.wayland is None:
+            return None
+        provider = getattr(self.wayland, 'workspace_provider', None)
+        if not provider and getattr(self.wayland, 'umbriel', False):
+            return 'umbriel'
+        return provider
+
     def _flush_window_state(self):
         self._window_state_id = 0
-        if self.wayland is not None and self.wayland.umbriel:
-            self._refresh_umbriel_desktop()
+        provider = self._workspace_provider()
+        if provider:
+            self._refresh_workspace_desktop(provider)
         return self._emit_window_state()
 
-    def _refresh_umbriel_desktop(self):
-        """Ask Umbriel off the main loop; one query in flight, rerun once if
-        windows changed meanwhile."""
-        if self._umbriel_query_running:
-            self._umbriel_query_again = True
+    def _refresh_workspace_desktop(self, provider):
+        """Query focused-workspace emptiness off the main loop for any supported WM;
+        keep at most one query in flight and rerun once if windows changed meanwhile."""
+        if self._desktop_query_running:
+            self._desktop_query_again = True
             return
-        self._umbriel_query_running = True
+        self._desktop_query_running = True
 
         def work():
-            result = query_umbriel_desktop()
-            GLib.idle_add(self._umbriel_desktop_answered, result)
+            result = query_workspace_desktop(provider)
+            GLib.idle_add(self._workspace_desktop_answered, result)
 
-        threading.Thread(target=work, name='umbriel-desktop', daemon=True).start()
+        threading.Thread(target=work, name='workspace-desktop', daemon=True).start()
 
-    def _umbriel_desktop_answered(self, result):
-        self._umbriel_query_running = False
-        if self._umbriel_query_again:
+    def _workspace_desktop_answered(self, result):
+        self._desktop_query_running = False
+        if self._desktop_query_again:
             # The workspace may have changed while the query was running.
             # Do not publish a snapshot already known to be superseded.
-            self._umbriel_query_again = False
-            self._refresh_umbriel_desktop()
-        elif result != self._umbriel_desktop:
-            self._umbriel_desktop = result
+            self._desktop_query_again = False
+            provider = self._workspace_provider()
+            if provider:
+                self._refresh_workspace_desktop(provider)
+        elif result is not None and result != self._desktop_query_result:
+            self._desktop_query_result = result
             self._emit_window_state()
         return False
 
@@ -422,15 +433,16 @@ class GlobalMenuDaemon(object):
         if self.wayland is None:
             return False
         state = self.wayland.window_state()
+        provider = self._workspace_provider()
         if not self.wayland.has_toplevels():
             desktop = False
-        elif self.wayland.umbriel and self._umbriel_desktop is not None:
-            # Umbriel answers per workspace, so a shell panel holding the
-            # keyboard no longer reads as an empty desktop
-            desktop = self._umbriel_desktop
+        elif provider and self._desktop_query_result is not None:
+            # Workspace-aware providers answer per workspace, so a shell
+            # panel or launcher holding keyboard focus never reads as empty.
+            desktop = self._desktop_query_result
         else:
-            # no activated toplevel: an empty workspace, or a popup holding
-            # keyboard focus; the widget tells its own popup apart
+            # Universal fallback: no activated toplevel means an empty
+            # workspace or a layer-shell overlay holding keyboard focus.
             desktop = not self.wayland.any_activated()
         if state != self._last_window_state or \
                 desktop != self._last_desktop:

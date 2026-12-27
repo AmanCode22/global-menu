@@ -77,9 +77,219 @@ def query_umbriel_desktop():
         return None
 
 
+def niri_desktop(windows, workspaces):
+    """True when Niri's focused workspace shows no window.
+
+    Layer-shell overlays such as Noctalia's launcher clear toplevel activation
+    without leaving the workspace, so "nothing activated" must not switch the
+    bar to Finder or disable /hud while a window is still on that workspace.
+    """
+    if (not isinstance(windows, list) or not isinstance(workspaces, list) or
+            not all(isinstance(row, dict) for row in windows + workspaces)):
+        return None
+    focused_rows = [w for w in workspaces if w.get('is_focused') is True]
+    focused = focused_rows[0] if len(focused_rows) == 1 else None
+    if focused is None:
+        return None
+    ws_id = focused.get('id')
+    return not any(win.get('workspace_id') == ws_id for win in windows)
+
+
+def _niri_ipc(path, request):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2.0)
+        sock.connect(path)
+        sock.sendall(json.dumps(request).encode('utf-8') + b'\n')
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if b'\n' in chunk:
+                break
+    raw = b''.join(chunks).split(b'\n', 1)[0]
+    reply = json.loads(raw)
+    if not isinstance(reply, dict) or 'Ok' not in reply:
+        return None
+    ok = reply['Ok']
+    if isinstance(ok, dict) and request in ok:
+        return ok[request]
+    return ok
+
+
+def query_niri_desktop():
+    """niri_desktop() from Niri's direct Unix socket IPC; None when unavailable."""
+    path = os.environ.get('NIRI_SOCKET')
+    if not path:
+        return None
+    try:
+        windows = _niri_ipc(path, 'Windows')
+        workspaces = _niri_ipc(path, 'Workspaces')
+        return niri_desktop(windows, workspaces)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def sway_desktop(tree):
+    """True when Sway/i3's focused workspace has no tiled or floating windows."""
+    if not isinstance(tree, dict):
+        return None
+    focused_ws = []
+
+    def walk(node, in_focused_branch=False):
+        if not isinstance(node, dict):
+            return
+        if node.get('type') == 'workspace':
+            if node.get('focused') is True or in_focused_branch:
+                focused_ws.append(node)
+                return
+            for child in (node.get('nodes') or []) + (node.get('floating_nodes') or []):
+                if _node_has_focus(child):
+                    focused_ws.append(node)
+                    return
+            return
+        for child in (node.get('nodes') or []) + (node.get('floating_nodes') or []):
+            walk(child, in_focused_branch)
+
+    def _node_has_focus(node):
+        if not isinstance(node, dict):
+            return False
+        if node.get('focused') is True:
+            return True
+        return any(_node_has_focus(c) for c in (node.get('nodes') or []) + (node.get('floating_nodes') or []))
+
+    walk(tree)
+    if len(focused_ws) != 1:
+        return None
+    ws = focused_ws[0]
+    return not (ws.get('nodes') or ws.get('floating_nodes'))
+
+
+def hyprland_desktop(active_ws, clients):
+    """True when Hyprland's active workspace has no mapped, unhidden clients."""
+    if not isinstance(active_ws, dict) or not isinstance(active_ws.get('id'), int):
+        return None
+    if not isinstance(clients, list) or not all(isinstance(c, dict) for c in clients):
+        return None
+    ws_id = active_ws['id']
+    for client in clients:
+        ws = client.get('workspace')
+        if not isinstance(ws, dict) or ws.get('id') != ws_id:
+            continue
+        if client.get('mapped', True) and not client.get('hidden', False):
+            return False
+    return True
+
+
+def _sway_ipc(path, msg_type):
+    header = b'i3-ipc' + struct.pack('<II', 0, msg_type)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2.0)
+        sock.connect(path)
+        sock.sendall(header)
+        resp_hdr = b''
+        while len(resp_hdr) < 14:
+            chunk = sock.recv(14 - len(resp_hdr))
+            if not chunk:
+                return None
+            resp_hdr += chunk
+        if not resp_hdr.startswith(b'i3-ipc'):
+            return None
+        length = struct.unpack_from('<I', resp_hdr, 6)[0]
+        body = b''
+        while len(body) < length:
+            chunk = sock.recv(min(65536, length - len(body)))
+            if not chunk:
+                return None
+            body += chunk
+    return json.loads(body)
+
+
+def query_sway_desktop():
+    """sway_desktop() from Sway/i3's direct Unix socket IPC; None when unavailable."""
+    path = os.environ.get('SWAYSOCK')
+    if not path:
+        return None
+    try:
+        return sway_desktop(_sway_ipc(path, 4))  # GET_TREE
+    except (OSError, ValueError, TypeError, struct.error):
+        return None
+
+
+def _hyprland_ipc(path, request):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2.0)
+        sock.connect(path)
+        sock.sendall(request.encode('utf-8'))
+        chunks = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return json.loads(b''.join(chunks))
+
+
+def query_hyprland_desktop():
+    """hyprland_desktop() from Hyprland's direct Unix socket IPC; None when unavailable."""
+    sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    if not sig:
+        return None
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    candidates = []
+    if runtime:
+        candidates.append(os.path.join(runtime, 'hypr', sig, '.socket.sock'))
+    candidates.append(os.path.join('/tmp', 'hypr', sig, '.socket.sock'))
+    path = next((p for p in candidates if os.path.exists(p)), None)
+    if not path:
+        return None
+    try:
+        active_ws = _hyprland_ipc(path, 'j/activeworkspace')
+        clients = _hyprland_ipc(path, 'j/clients')
+        return hyprland_desktop(active_ws, clients)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def is_umbriel():
     desktops = os.environ.get('XDG_CURRENT_DESKTOP', '').lower().split(':')
     return 'umbriel' in desktops and shutil.which('umbriel') is not None
+
+
+def detect_workspace_provider():
+    """Return the active compositor's workspace-query backend, or None.
+
+    Works across any Wayland WM: compositors with a direct workspace query
+    can distinguish an empty workspace from a shell overlay/launcher holding
+    keyboard focus; all other WMs fall back seamlessly to the universal
+    wlr-foreign-toplevel activation state.
+    """
+    if os.environ.get('NIRI_SOCKET'):
+        return 'niri'
+    if os.environ.get('SWAYSOCK'):
+        return 'sway'
+    if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return 'hyprland'
+    if is_umbriel():
+        return 'umbriel'
+    return None
+
+
+WORKSPACE_PROVIDERS = {
+    'niri': query_niri_desktop,
+    'sway': query_sway_desktop,
+    'hyprland': query_hyprland_desktop,
+    'umbriel': query_umbriel_desktop,
+}
+
+
+def query_workspace_desktop(provider):
+    """Query empty-workspace state for any supported WM backend; None if unknown."""
+    fn = WORKSPACE_PROVIDERS.get(provider)
+    if fn is None:
+        return None
+    return fn()
 
 MANAGER_IFACE = 'zwlr_foreign_toplevel_manager_v1'
 
@@ -179,6 +389,7 @@ class WaylandBridge(object):
         self.focused_wid = None
         self.manager_id = None
         self.manager_version = 0
+        self.workspace_provider = detect_workspace_provider()
         self.umbriel = is_umbriel()
 
         self._rfd, self._wfd = os.pipe()
