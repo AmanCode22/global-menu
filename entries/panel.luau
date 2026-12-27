@@ -246,7 +246,11 @@ local function buildAppMenu()
             items[#items + 1] = { label = "Load live menu state", action = { cmd = "readMenu" } }
         end
         if status == "Setting up" then
-            items[#items + 1] = { label = "Cancel discovery", action = { cmd = "clearMenu" } }
+            local active = noctalia.state.get("discovery")
+            local cancelAction = (type(active) == "table" and active.generation ~= nil)
+                    and { cmd = "cancelDiscovery", generation = active.generation }
+                    or { cmd = "clearMenu" }
+            items[#items + 1] = { label = "Cancel discovery", action = cancelAction }
         else
             items[#items + 1] = { label = "Retry / refresh accessible menu", action = { cmd = "retryMenu" } }
             items[#items + 1] = { label = "Clear accessible menu", action = { cmd = "clearMenu" } }

@@ -21,6 +21,79 @@ local features = {}
 local port = nil
 local token = nil
 local killed = false
+local activeDiscovery = nil
+local dismissedGens = {}
+local dismissedOrder = {}
+local MAX_DISMISSED = 64
+
+local function log(msg)
+    noctalia.log("[global-menu] " .. msg)
+end
+
+local function markDismissed(gen)
+    if type(gen) ~= "number" then return end
+    if dismissedGens[gen] then return end
+    dismissedGens[gen] = true
+    table.insert(dismissedOrder, gen)
+    if #dismissedOrder > MAX_DISMISSED then
+        local old = table.remove(dismissedOrder, 1)
+        dismissedGens[old] = nil
+    end
+end
+
+local SHIELD_LAYER = "shield"
+local shieldShown = false
+local shieldOutput = nil
+
+local function setShieldVisible(visible, output)
+    if noctalia.layer == nil then
+        return
+    end
+    if visible then
+        local target = (type(output) == "string" and output ~= "") and output or "focused"
+        if not shieldShown or shieldOutput ~= target then
+            local ok, err = pcall(noctalia.layer.configure, SHIELD_LAYER, {
+                output = target,
+                layer = "overlay",
+                keyboard = "none",
+            })
+            if not ok then
+                log("shield layer configure failed: " .. tostring(err))
+                return
+            end
+            local ok2, err2 = pcall(noctalia.layer.show, SHIELD_LAYER)
+            if not ok2 then
+                log("shield layer show failed: " .. tostring(err2))
+                return
+            end
+            shieldShown = true
+            shieldOutput = target
+        end
+    elseif shieldShown then
+        local ok, err = pcall(noctalia.layer.hide, SHIELD_LAYER)
+        if not ok then
+            log("shield layer hide failed: " .. tostring(err))
+        end
+        shieldShown = false
+        shieldOutput = nil
+    end
+end
+
+local function clearDiscovery(reason)
+    if activeDiscovery == nil then
+        setShieldVisible(false)
+        noctalia.state.set("discovery", nil)
+        return
+    end
+    local gen = activeDiscovery.generation
+    markDismissed(gen)
+    activeDiscovery = nil
+    setShieldVisible(false)
+    noctalia.state.set("discovery", nil)
+    if reason ~= nil and reason ~= "" then
+        log("discovery shield cleared (" .. tostring(reason) .. ", gen " .. tostring(gen) .. ")")
+    end
+end
 
 -- a daemon that exits before its hello (a missing python module, a
 -- missing python3) only leaves text on stderr, which the stream now
@@ -34,10 +107,6 @@ local gaveUp = false
 
 local function shq(path)
     return "'" .. tostring(path):gsub("'", "'\\''") .. "'"
-end
-
-local function log(msg)
-    noctalia.log("[global-menu] " .. msg)
 end
 
 -- publish a plain-data snapshot for the other entries
@@ -84,6 +153,15 @@ local function closePanelForMenu(menu)
             nextIdentity ~= lastFocusIdentity
     hasPreviousMenu = true
     lastFocusIdentity = nextIdentity
+    if activeDiscovery ~= nil then
+        local windowMismatch = activeDiscovery.windowId ~= nil and
+                menu.windowId ~= nil and menu.windowId ~= activeDiscovery.windowId
+        local appMismatch = activeDiscovery.app ~= nil and
+                activeDiscovery.app ~= "" and menu.app ~= activeDiscovery.app
+        if focusChanged or windowMismatch or appMismatch or not hasVisibleBarContent(menu) then
+            clearDiscovery("focus_changed")
+        end
+    end
     if (focusChanged or not hasVisibleBarContent(menu)) and
             noctalia.state.get("panelOpen") == true then
         noctalia.log("[global-menu] closing popup after focused window/menu changed")
@@ -187,6 +265,48 @@ local function onLine(line)
             closePanelForMenu(menu)
             publish(menu)
         end
+    elseif kind == "discovery" then
+        lastPingMs = noctalia.nowMs()
+        local gen = tonumber(msg.generation)
+        if gen == nil then return end
+        local dstate = tostring(msg.state or "")
+        if dstate == "active" then
+            if dismissedGens[gen] then return end
+            if activeDiscovery ~= nil and gen < activeDiscovery.generation then return end
+            if noctalia.getConfig("accessible_menus") ~= true then return end
+            local snap = {
+                state = "active",
+                generation = gen,
+                app = tostring(msg.app or ""),
+                appName = tostring(msg.appName or ""),
+                windowId = msg.windowId,
+                workspaceId = msg.workspaceId,
+                output = tostring(msg.output or ""),
+                stage = tostring(msg.stage or "scanning"),
+                detail = tostring(msg.detail or ""),
+                current = tonumber(msg.current),
+                total = tonumber(msg.total),
+            }
+            activeDiscovery = snap
+            noctalia.state.set("discovery", snap)
+            setShieldVisible(true, snap.output)
+        elseif dstate == "done" or dstate == "cancelled" or dstate == "failed" then
+            local wasActive = activeDiscovery ~= nil and activeDiscovery.generation == gen
+            markDismissed(gen)
+            if wasActive then
+                activeDiscovery = nil
+                setShieldVisible(false)
+                noctalia.state.set("discovery", nil)
+            end
+            local label = tostring(msg.appName or msg.app or "Application")
+            if dstate == "done" and wasActive then
+                noctalia.notify("Global Menu", "Menu ready for " .. label .. ".")
+            elseif dstate == "failed" and wasActive then
+                local reason = tostring(msg.reason or msg.detail or "Discovery failed")
+                noctalia.notifyError("Global Menu",
+                    "Could not discover menu for " .. label .. ": " .. reason .. ".")
+            end
+        end
     elseif kind == "ping" then
         lastPingMs = noctalia.nowMs()
     elseif kind == "command-result" then
@@ -229,6 +349,7 @@ local function spawnDaemon()
         shq("amancode22/global-menu"))
     streamId = streamId + 1
     pendingChunks = nil
+    clearDiscovery("daemon_restart")
     local current = streamId
     local ok = noctalia.runStream(cmd, function(line)
         if not killed and current == streamId then onLine(line) end
@@ -298,6 +419,7 @@ function update()
     if nowMs - lastPingMs > 15000 then
         failedStarts = failedStarts + 1
         log("daemon heartbeat lost")
+        clearDiscovery("daemon_lost")
         killDaemon()
         killed = false
         lastPingMs = 0
@@ -319,6 +441,11 @@ function update()
 end
 
 function onConfigChanged()
+    if noctalia.getConfig("accessible_menus") ~= true and activeDiscovery ~= nil then
+        local gen = activeDiscovery.generation
+        clearDiscovery("setting_disabled")
+        postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=gen}))
+    end
     if port == nil then return end
     postCommand(noctalia.json.encode({
         cmd = "config",
@@ -326,6 +453,36 @@ function onConfigChanged()
         fallbackMenus = noctalia.getConfig("fallback_menus") == true,
         accessibleMenus = noctalia.getConfig("accessible_menus") == true,
     }))
+end
+
+noctalia.state.watch("discoveryCancel", function(value)
+    if type(value) ~= "table" then return end
+    local gen = tonumber(value.generation)
+    if gen == nil then return end
+    if activeDiscovery ~= nil and activeDiscovery.generation == gen then
+        clearDiscovery("user_cancelled")
+    else
+        markDismissed(gen)
+    end
+    postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=gen}))
+end)
+
+-- Dismiss immediately if compositor reports workspace switch away from target.
+if noctalia.compositor ~= nil and noctalia.compositor.subscribe ~= nil then
+    local okSub, errSub = pcall(noctalia.compositor.subscribe,
+            { events = { "workspaces" } }, function(ev)
+        if activeDiscovery == nil or type(ev) ~= "table" then return end
+        local ws = ev.workspaceId or ev.workspace_id or ev.id
+        if ws ~= nil and activeDiscovery.workspaceId ~= nil and
+                ws ~= activeDiscovery.workspaceId then
+            local gen = activeDiscovery.generation
+            clearDiscovery("workspace_changed")
+            postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=gen}))
+        end
+    end)
+    if not okSub then
+        log("compositor.subscribe unavailable: " .. tostring(errSub))
+    end
 end
 
 noctalia.state.watch("layoutDebug", function(value)
@@ -349,6 +506,7 @@ function onIpc(event, payload)
 end
 
 function onExit(_signal, reason)
+    clearDiscovery("service_exit")
     if reason == "disable" or reason == "uninstall" or reason == "shutdown" then
         killDaemon()
     elseif reason == "reload" then

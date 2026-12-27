@@ -114,6 +114,17 @@ prefix = "menuhud"
 glyph  = "list-tree"
 include_in_global_search = false
 
+[[layer]]
+id             = "shield"
+entry          = "entries/shield.luau"
+layer          = "overlay"
+anchors        = ["top", "bottom", "left", "right"]
+exclusive_zone = 0
+keyboard       = "none"
+output         = "focused"
+click_through  = false
+visible        = false
+
 [[service]]
 id    = "service"
 entry = "entries/service.luau"
