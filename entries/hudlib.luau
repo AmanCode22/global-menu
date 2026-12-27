@@ -138,34 +138,44 @@ end
 -- always re-reads live host state so cached rows cannot dispatch stale actions.
 local flatCacheKey, flatCacheItems, flatCacheTree = nil, nil, nil
 local watchedMenu, watchedFinder = nil, nil
-local watchReady = false
+local menuWatchOk, finderWatchOk = false, false
 
 local function invalidateFlatCache()
     flatCacheKey, flatCacheItems, flatCacheTree = nil, nil, nil
 end
 
 local function ensureWatches()
-    if watchReady then return end
-    watchReady = true
-    if noctalia ~= nil and noctalia.state ~= nil and noctalia.state.watch ~= nil then
-        pcall(noctalia.state.watch, "menu", function(value)
+    if noctalia == nil or noctalia.state == nil or noctalia.state.watch == nil then
+        menuWatchOk, finderWatchOk = false, false
+        return
+    end
+    if not menuWatchOk then
+        local ok = pcall(noctalia.state.watch, "menu", function(value)
             watchedMenu = value
             invalidateFlatCache()
         end)
-        pcall(noctalia.state.watch, "finder", function(value)
+        if ok then
+            menuWatchOk = true
+            watchedMenu = noctalia.state.get("menu")
+        end
+    end
+    if not finderWatchOk then
+        local ok = pcall(noctalia.state.watch, "finder", function(value)
             watchedFinder = value == true
         end)
-        watchedMenu = noctalia.state.get("menu")
-        watchedFinder = noctalia.state.get("finder") == true
+        if ok then
+            finderWatchOk = true
+            watchedFinder = noctalia.state.get("finder") == true
+        end
     end
 end
 
 -- the focused app's menu snapshot, or nil after showing why there is none
 function M.currentMenu(query)
     ensureWatches()
-    local menu = watchReady and watchedMenu or noctalia.state.get("menu")
-    local finder = watchReady and watchedFinder or (noctalia.state.get("finder") == true)
-    if menu == nil and noctalia.state ~= nil and noctalia.state.get ~= nil then
+    local menu = menuWatchOk and watchedMenu or noctalia.state.get("menu")
+    local finder = finderWatchOk and watchedFinder or (noctalia.state.get("finder") == true)
+    if menuWatchOk and menu == nil and noctalia.state ~= nil and noctalia.state.get ~= nil then
         -- Fallback when a host or test never fired state.watch.
         menu = noctalia.state.get("menu")
         watchedMenu = menu
@@ -187,6 +197,8 @@ function M.invalidateCache()
     invalidateFlatCache()
     watchedMenu = nil
     watchedFinder = nil
+    menuWatchOk = false
+    finderWatchOk = false
 end
 
 local function getFlattened(menu, nodes, basePath, source)

@@ -305,6 +305,58 @@ assert(#posted == sentBefore, "stale windowId row must be rejected")
 set("menu", makeLargeMenu(100, 3002, 99, 2, false))
 hud.activate(staleRev)
 assert(#posted == sentBefore, "stale epoch row must be rejected")
+-- HUD watcher failure must NOT latch watchReady or serve stale frozen state.
+hud.invalidateCache()
+local origWatch = noctalia.state.watch
+local failMenuWatch = true
+local failFinderWatch = false
+noctalia.state.watch = function(key, cb)
+    if key == "menu" and failMenuWatch then error("watch failed") end
+    if key == "finder" and failFinderWatch then error("watch failed") end
+    return origWatch(key, cb)
+end
+set("finder", false)
+set("menu", makeLargeMenu(100, 4001, 23, 1, false))
+assert(hud.currentMenu("q").id == 4001)
+-- Menu changed while menu watcher failed: must read live host state!
+set("menu", makeLargeMenu(100, 4002, 23, 1, false))
+assert(hud.currentMenu("q").id == 4002, "failed menu watch must fall back to live state.get")
+-- Once watch succeeds, caching engages normally.
+failMenuWatch = false
+set("menu", makeLargeMenu(100, 4003, 23, 1, false))
+assert(hud.currentMenu("q").id == 4003)
+noctalia.state.watch = origWatch
+
+-- Service must propagate explicit desktopState and normalize invalid values.
+local svcStream = nil
+local origRunStream = noctalia.runStream
+local origPluginDir = noctalia.pluginDir
+local origDataDir = noctalia.pluginDataDir
+local origReadFile = noctalia.readFile
+local origDecode = noctalia.json.decode
+noctalia.pluginDir = function() return "/plugin" end
+noctalia.pluginDataDir = function() return "/data" end
+noctalia.readFile = function() return nil end
+noctalia.json.decode = function(x) return x end
+noctalia.runStream = function(_, cb) svcStream = cb; return true end
+local svcEnv = setmetatable({ noctalia = noctalia }, { __index = _G })
+assert(loadfile("entries/service.luau", "t", svcEnv))()
+svcStream({ type = "hello", port = 77, token = "tok", features = { toplevels = true } })
+assert(store.desktopState == "unknown")
+svcStream({ type = "window", state = { appId = "a" }, desktop = false, desktopState = "known" })
+assert(store.desktopState == "known" and store.desktop == false)
+svcStream({ type = "window", state = { appId = "a" }, desktop = false, desktopState = "stale" })
+assert(store.desktopState == "stale")
+svcStream({ type = "window", state = nil, desktop = false, desktopState = "bogus" })
+assert(store.desktopState == "unknown")
+svcStream({ type = "window", state = nil, desktop = false, desktopState = "unsupported" })
+assert(store.desktopState == "unsupported" and store.desktop == false)
+noctalia.runStream = origRunStream
+noctalia.pluginDir = origPluginDir
+noctalia.pluginDataDir = origDataDir
+noctalia.readFile = origReadFile
+noctalia.json.decode = origDecode
+
 noctalia.state.get = origGet
 assert(#errors==0,table.concat(errors,"; "))
 print("widget overflow, panel actions, session confirmation, stale rows and HUD guards OK")

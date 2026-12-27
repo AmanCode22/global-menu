@@ -92,6 +92,13 @@ local function closePanelForMenu(menu)
     end
 end
 
+local VALID_DESKTOP_STATES = {
+    known = true,
+    unknown = true,
+    stale = true,
+    unsupported = true,
+}
+
 local function retireMenu()
     pendingChunks = nil
     local empty = { app = "", title = "", source = "none", tree = {}, epoch = menuEpoch }
@@ -99,6 +106,7 @@ local function retireMenu()
     publish(empty)
     noctalia.state.set("window", nil)
     noctalia.state.set("desktop", false)
+    noctalia.state.set("desktopState", "unknown")
 end
 
 -- send a command to the daemon (authenticated with the hello token)
@@ -210,8 +218,14 @@ local function onLine(line)
         -- live state of the focused window (maximized/minimized/fullscreen);
         -- nil when no window is focused
         noctalia.state.set("window", msg.state)
-        -- no toplevel activated: empty workspace or our popup has focus
-        noctalia.state.set("desktop", features.toplevels == true and msg.desktop == true)
+        local dstate = VALID_DESKTOP_STATES[msg.desktopState] and msg.desktopState or "unknown"
+        noctalia.state.set("desktopState", dstate)
+        if dstate == "unsupported" and msg.state == nil and msg.desktop ~= true then
+            -- compositor lost or protocol unavailable: clear unsafe target state
+            noctalia.state.set("desktop", false)
+        else
+            noctalia.state.set("desktop", features.toplevels == true and msg.desktop == true)
+        end
     elseif kind == "fatal" then
         noctalia.notifyError("Global Menu", tostring(msg.error or "daemon failed"))
         log("fatal: " .. tostring(msg.error))
