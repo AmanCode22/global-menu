@@ -41,7 +41,21 @@ UMBRIEL_GEOMETRY_ACTIONS = {
 }
 
 
-def umbriel_desktop(windows, workspaces):
+def _target_result(empty, all_windows, visible_windows, target, identity):
+    """Return occupancy and uniquely matched target membership, if requested.
+
+    Titles and app IDs are only usable together and must match exactly across
+    both protocol views. Ambiguous/missing identity is never authorization.
+    """
+    if target is None or empty is None:
+        return empty
+    if not all(isinstance(value, str) and value for value in target):
+        return empty, False
+    matches = [row for row in all_windows if identity(row) == target]
+    return empty, len(matches) == 1 and any(row is matches[0] for row in visible_windows)
+
+
+def umbriel_desktop(windows, workspaces, target=None):
     """True when the focused workspace shows no window.
 
     Umbriel knows workspaces, which the foreign-toplevel protocol does not:
@@ -57,13 +71,12 @@ def umbriel_desktop(windows, workspaces):
     focused = focused_rows[0] if len(focused_rows) == 1 else None
     if focused is None:
         return None
-    for win in windows:
-        if win.get('minimized') or win.get('scratchpad'):
-            continue
-        if win.get('workspace') == focused.get('id') or (
-                win.get('pinned') and win.get('output') == focused.get('output')):
-            return False
-    return True
+    visible = [win for win in windows
+               if not win.get('minimized') and not win.get('scratchpad')
+               and (win.get('workspace') == focused.get('id') or (
+                   win.get('pinned') and win.get('output') == focused.get('output')))]
+    return _target_result(not visible, windows, visible, target,
+                          lambda row: (row.get('app_id'), row.get('title')))
 
 
 def _remaining(deadline, label):
@@ -73,7 +86,7 @@ def _remaining(deadline, label):
     return left
 
 
-def query_umbriel_desktop():
+def query_umbriel_desktop(target=None):
     """umbriel_desktop() from the live IPC; None when it cannot answer.
     Uses one shared end-to-end deadline across both subprocess queries."""
     deadline = time.monotonic() + IPC_TIMEOUT_SEC
@@ -85,12 +98,12 @@ def query_umbriel_desktop():
                                  check=True).stdout
             data = json.loads(out)
             found.append(data.get('data', data) if isinstance(data, dict) else data)
-        return umbriel_desktop(*found)
+        return umbriel_desktop(*found, target=target)
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
         return None
 
 
-def niri_desktop(windows, workspaces):
+def niri_desktop(windows, workspaces, target=None):
     """True when Niri's focused workspace shows no window.
 
     Layer-shell overlays such as Noctalia's launcher clear toplevel activation
@@ -105,7 +118,9 @@ def niri_desktop(windows, workspaces):
     if focused is None:
         return None
     ws_id = focused.get('id')
-    return not any(win.get('workspace_id') == ws_id for win in windows)
+    visible = [win for win in windows if win.get('workspace_id') == ws_id]
+    return _target_result(not visible, windows, visible, target,
+                          lambda row: (row.get('app_id'), row.get('title')))
 
 
 def _niri_ipc(path, request, deadline=None):
@@ -138,7 +153,7 @@ def _niri_ipc(path, request, deadline=None):
     return ok
 
 
-def query_niri_desktop():
+def query_niri_desktop(target=None):
     """niri_desktop() using one shared end-to-end deadline; None when unavailable."""
     path = os.environ.get('NIRI_SOCKET')
     if not path:
@@ -147,7 +162,7 @@ def query_niri_desktop():
     try:
         windows = _niri_ipc(path, 'Windows', deadline=deadline)
         workspaces = _niri_ipc(path, 'Workspaces', deadline=deadline)
-        return niri_desktop(windows, workspaces)
+        return niri_desktop(windows, workspaces, target=target)
     except (OSError, ValueError, TypeError):
         return None
 
@@ -163,7 +178,7 @@ def _node_children(node):
     return out
 
 
-def sway_desktop(tree):
+def sway_desktop(tree, target=None):
     """True when Sway/i3's focused workspace has no tiled or floating windows."""
     if not isinstance(tree, dict):
         return None
@@ -189,10 +204,23 @@ def sway_desktop(tree):
     walk(tree)
     if len(focused_ws) != 1:
         return None
-    return not _node_children(focused_ws[0])
+    empty = not _node_children(focused_ws[0])
+    if target is None:
+        return empty
+
+    def leaves(node):
+        if not isinstance(node, dict):
+            return []
+        children = _node_children(node)
+        if children:
+            return [leaf for child in children for leaf in leaves(child)]
+        return [node] if node.get('type') in ('con', 'floating_con') else []
+
+    return _target_result(empty, leaves(tree), leaves(focused_ws[0]), target,
+                          lambda row: (row.get('app_id'), row.get('name')))
 
 
-def hyprland_desktop(active_ws, clients):
+def hyprland_desktop(active_ws, clients, target=None):
     """True when Hyprland's active workspace has no mapped, unhidden clients."""
     if not isinstance(active_ws, dict) or not isinstance(active_ws.get('id'), int):
         return None
@@ -200,15 +228,18 @@ def hyprland_desktop(active_ws, clients):
         return None
     ws_id = active_ws['id']
     monitor_id = active_ws.get('monitorID')
+    visible = []
     for client in clients:
         if client.get('mapped', True) is False or client.get('hidden', False) is True:
             continue
         if client.get('pinned') is True and monitor_id is not None and client.get('monitor') == monitor_id:
-            return False
+            visible.append(client)
+            continue
         ws = client.get('workspace')
         if isinstance(ws, dict) and ws.get('id') == ws_id:
-            return False
-    return True
+            visible.append(client)
+    return _target_result(not visible, clients, visible, target,
+                          lambda row: (row.get('class'), row.get('title')))
 
 
 def _sway_ipc(path, msg_type, deadline=None):
@@ -243,13 +274,13 @@ def _sway_ipc(path, msg_type, deadline=None):
     return json.loads(bytes(body))
 
 
-def query_sway_desktop():
+def query_sway_desktop(target=None):
     """sway_desktop() from Sway/i3's direct Unix socket IPC; None when unavailable."""
     path = os.environ.get('SWAYSOCK')
     if not path:
         return None
     try:
-        return sway_desktop(_sway_ipc(path, 4, deadline=time.monotonic() + IPC_TIMEOUT_SEC))
+        return sway_desktop(_sway_ipc(path, 4, deadline=time.monotonic() + IPC_TIMEOUT_SEC), target=target)
     except (OSError, ValueError, TypeError, struct.error):
         return None
 
@@ -277,7 +308,7 @@ def _hyprland_ipc(path, request, deadline=None):
     return json.loads(bytes(buf))
 
 
-def query_hyprland_desktop():
+def query_hyprland_desktop(target=None):
     """hyprland_desktop() using one shared end-to-end deadline; None when unavailable."""
     sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
     if not sig:
@@ -294,7 +325,7 @@ def query_hyprland_desktop():
     try:
         active_ws = _hyprland_ipc(path, 'j/activeworkspace', deadline=deadline)
         clients = _hyprland_ipc(path, 'j/clients', deadline=deadline)
-        return hyprland_desktop(active_ws, clients)
+        return hyprland_desktop(active_ws, clients, target=target)
     except (OSError, ValueError, TypeError):
         return None
 
@@ -350,12 +381,12 @@ WORKSPACE_PROVIDERS = {
 }
 
 
-def query_workspace_desktop(provider):
-    """Query empty-workspace state for any supported optional adapter; None if unknown."""
+def query_workspace_desktop(provider, target=None):
+    """Query occupancy and optionally target membership via an optional adapter."""
     fn = WORKSPACE_PROVIDERS.get(provider)
     if fn is None:
         return None
-    return fn()
+    return fn(target=target)
 
 
 EXT_WORKSPACE_IFACE = 'ext_workspace_manager_v1'

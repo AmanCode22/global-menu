@@ -248,6 +248,20 @@ assert hyprland_desktop({'id': 1}, [{'workspace': {'id': 1}, 'mapped': True, 'hi
 assert hyprland_desktop({'id': 1}, [{'workspace': {'id': 2}, 'mapped': True}]) is True
 assert hyprland_desktop({}, []) is None
 assert query_workspace_desktop('unknown-wm') is None
+# Adapter identity is exact and unique across the entire window listing.
+identity = ('demo', 'Demo')
+a = {'app_id': 'demo', 'title': 'Demo', 'workspace_id': 1}
+b = {'app_id': 'other', 'title': 'Other', 'workspace_id': 2}
+focused1 = [{'id': 1, 'is_focused': True}]
+focused2 = [{'id': 2, 'is_focused': True}]
+assert niri_desktop([a, b], focused1, identity) == (False, True)
+assert niri_desktop([a, b], focused2, identity) == (False, False)
+assert niri_desktop([a, dict(a, workspace_id=2)], focused1, identity) == (False, False)
+assert niri_desktop([a], focused1, ('demo', 'Wrong')) == (False, False)
+assert hyprland_desktop({'id': 1}, [{'class': 'demo', 'title': 'Demo', 'workspace': {'id': 1}}], identity) == (False, True)
+assert umbriel_desktop([dict(foot, app_id='demo', title='Demo')], ws, identity) == (False, True)
+assert sway_desktop({'type': 'workspace', 'focused': True, 'nodes': [
+    {'type': 'con', 'app_id': 'demo', 'name': 'Demo'}]}, identity) == (False, True)
 # the daemon prefers any active workspace provider's answer over "nothing activated"
 for prov in ('umbriel', 'niri', 'sway', 'hyprland'):
     probe._last_desktop = None
@@ -476,15 +490,41 @@ bridge.toplevels = {7: win}
 bridge.focused_wid = 7
 bridge.window_action = lambda act: True
 bridge.has_toplevels = lambda: True
-probe._desktop_query_state = 'known'
-probe._desktop_query_time = _t2.monotonic()
-probe._desktop_query_result = True   # verified empty workspace, retained handle 7
-assert probe.handle_command({'cmd': 'activate', 'windowId': 7, 'menuId': 42, 'key': 'File'}) is False
-assert probe.handle_command({'cmd': 'window', 'windowId': 7, 'action': 'close'}) is False
+bridge.workspace_provider = 'niri'
+win.app_id, win.title = 'demo', 'Demo'
+win.activated = False
+probe._window_state_rev = 20
+probe._desktop_query_gen = 20
+probe._desktop_query_running = False
+probe._desktop_query_again = False
+target = (7, 'demo', 'Demo')
+activation = {'cmd': 'activate', 'windowId': 7, 'menuId': 42, 'key': 'File'}
+close_window = {'cmd': 'window', 'windowId': 7, 'action': 'close'}
+probe._workspace_desktop_answered((True, False), gen=20, rev=20, provider='niri', target=target)
+assert probe.handle_command(activation) is False
+assert probe.handle_command(close_window) is False
 assert probe.handle_command({'cmd': 'window', 'action': 'unminimize_all'}) is True
-probe._desktop_query_result = False  # occupied workspace (launcher/overlay focused)
-assert probe.handle_command({'cmd': 'activate', 'windowId': 7, 'menuId': 42, 'key': 'File'}) is True
-assert probe.handle_command({'cmd': 'window', 'windowId': 7, 'action': 'close'}) is True
+# An occupied workspace is insufficient unless it contains the unique target.
+probe._workspace_desktop_answered((False, False), gen=20, rev=20, provider='niri', target=target)
+assert probe.handle_command(activation) is False
+probe._workspace_desktop_answered((False, True), gen=20, rev=20, provider='niri', target=target)
+assert probe.handle_command(activation) is True
+assert probe.handle_command(close_window) is True
+# Switching workspaces while the new reply is delayed invalidates old evidence.
+probe._window_state_rev += 1
+probe._desktop_query_running = True
+assert probe.handle_command(activation) is False
+assert probe.handle_command(close_window) is False
+probe._workspace_desktop_answered((False, True), gen=20, rev=20, provider='niri', target=target)
+assert not probe._desktop_result_fresh()
+probe._workspace_desktop_answered((True, False), gen=20, rev=21, provider='niri', target=target)
+assert probe.handle_command(activation) is False
+# A currently active window is safe even without an optional adapter.
+bridge.workspace_provider = None
+win.activated = True
+assert probe.handle_command(activation) is True
+win.activated = False
+assert probe.handle_command(activation) is False
 # Confirmed fallback session action works even on empty workspace
 probe.source_name = 'fallback'
 probe.fallback = types.SimpleNamespace(actions={'Session  »  Restart': ('session', 'reboot')}, execute=lambda k, a: True)

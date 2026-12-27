@@ -222,6 +222,7 @@ class GlobalMenuDaemon(object):
         self._window_state_rev = 0
         self._desktop_query_gen = 0
         self._desktop_query_time = 0.0
+        self._desktop_snapshot = None
         self._desktop_retry_id = 0
         self._desktop_query_result = None
         self._desktop_query_state = 'unknown'   # 'known' | 'unknown' | 'stale' | 'unsupported'
@@ -408,6 +409,7 @@ class GlobalMenuDaemon(object):
         self._desktop_query_state = 'unsupported'
         self._desktop_query_failures = 0
         self._desktop_query_time = 0.0
+        self._desktop_snapshot = None
         self._desktop_query_again = False
         if self.reader is not None:
             try:
@@ -450,17 +452,41 @@ class GlobalMenuDaemon(object):
         if getattr(self, '_desktop_query_state', None) != 'known':
             return False
         ts = getattr(self, '_desktop_query_time', 0.0)
-        return ts > 0 and (time.monotonic() - ts) <= DESKTOP_MAX_AGE_SEC
+        snapshot = getattr(self, '_desktop_snapshot', None)
+        return (snapshot is not None and
+                snapshot[:2] == (self._workspace_provider(), getattr(self, '_window_state_rev', 0))
+                and ts > 0 and (time.monotonic() - ts) <= DESKTOP_MAX_AGE_SEC)
 
-    def _desktop_is_verified_empty(self):
-        """True when dispatch must reject window-scoped actions."""
+    def _workspace_target(self):
+        """Capture a unique protocol-side identity; never guess among duplicates."""
+        win = self.wayland.focused_window() if self.wayland else None
+        if win is None or win.minimized:
+            return None
+        app_id, title = getattr(win, 'app_id', None), getattr(win, 'title', None)
+        if not app_id or not title:
+            return None
+        # Copy the values: the Wayland reader owns the mutable window objects.
+        windows = tuple(self.wayland.toplevels.copy().values())
+        if sum((w.app_id, w.title) == (app_id, title) for w in windows) != 1:
+            return None
+        return win.wid, app_id, title
+
+    def _window_target_verified(self):
+        """Active protocol handle or current-revision, unique workspace evidence."""
         if self.wayland is None or not self.wayland.has_toplevels():
+            return False
+        win = self.wayland.focused_window()
+        if win is None or win.minimized:
+            return False
+        fresh = self._desktop_result_fresh()
+        if fresh and self._desktop_query_result is True:
+            return False
+        if win.activated:
             return True
-        if self._desktop_result_fresh():
-            return self._desktop_query_result is True
-        toplevels = getattr(self.wayland, 'toplevels', {})
-        return not (self.wayland.any_activated() or any(
-            not getattr(t, 'minimized', False) for t in toplevels.values()))
+        target = self._workspace_target()
+        snapshot = getattr(self, '_desktop_snapshot', None)
+        return bool(fresh and target is not None and snapshot[2] == target
+                    and snapshot[3] is True)
 
     def _flush_window_state(self):
         self._window_state_id = 0
@@ -480,10 +506,11 @@ class GlobalMenuDaemon(object):
         self._desktop_query_gen = getattr(self, '_desktop_query_gen', 0) + 1
         gen = self._desktop_query_gen
         rev = getattr(self, '_window_state_rev', 0)
+        target = self._workspace_target()
 
         def work():
-            result = query_workspace_desktop(provider)
-            GLib.idle_add(self._workspace_desktop_answered, result, gen, rev, provider)
+            result = query_workspace_desktop(provider, target=target[1:] if target else None)
+            GLib.idle_add(self._workspace_desktop_answered, result, gen, rev, provider, target)
 
         threading.Thread(target=work, name='workspace-desktop', daemon=True).start()
 
@@ -503,7 +530,7 @@ class GlobalMenuDaemon(object):
             self._refresh_workspace_desktop(provider)
         return False
 
-    def _workspace_desktop_answered(self, result, gen=None, rev=None, provider=None):
+    def _workspace_desktop_answered(self, result, gen=None, rev=None, provider=None, target=None):
         self._desktop_query_running = False
         cur_provider = self._workspace_provider()
         # Reject obsolete replies arriving after a newer generation, a newer
@@ -540,9 +567,11 @@ class GlobalMenuDaemon(object):
         self._desktop_query_failures = 0
         self._desktop_query_state = 'known'
         self._desktop_query_time = time.monotonic()
-        if result != self._desktop_query_result or self._last_desktop_state != 'known':
-            self._desktop_query_result = result
-            self._emit_window_state()
+        empty, verified = result if isinstance(result, tuple) else (result, False)
+        self._desktop_snapshot = (cur_provider, getattr(self, '_window_state_rev', 0),
+                                  target, verified is True)
+        self._desktop_query_result = empty
+        self._emit_window_state()
         return False
 
     def _emit_window_state(self):
@@ -653,10 +682,15 @@ class GlobalMenuDaemon(object):
                     self.wayland.focused_wid != wid or
                     self.wayland.focused_window() is None):
                 return False
-            # Reject window-scoped commands (HUD, panel, keyboard shortcuts,
-            # window actions) when the focused workspace is verified empty,
-            # even if the compositor retained the previous window handle.
-            if self._desktop_is_verified_empty():
+            # A retained handle is not proof of focus or workspace membership.
+            # Never dispatch using occupancy from a previous revision or an
+            # unrelated window. An expired snapshot can be refreshed on demand;
+            # the user may retry once evidence is available.
+            if not self._window_target_verified():
+                provider = self._workspace_provider()
+                if (provider and not self._desktop_result_fresh() and
+                        not getattr(self, '_desktop_query_running', False)):
+                    self._refresh_workspace_desktop(provider)
                 return False
         if cmd == 'activate':
             revision = request.get('menuId')
