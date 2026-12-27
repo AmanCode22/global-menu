@@ -23,6 +23,7 @@ local AppMenu = require("./entries/appmenu.luau")
 local Finder = require("./entries/finder.luau")
 local Icons = require("./entries/icons.luau")
 local MenuTree = require("./entries/menutree.luau")
+local SessionMenu = require("./entries/sessionmenu.luau")
 
 local PANEL = "amancode22/global-menu:menu"
 
@@ -120,7 +121,7 @@ end
 -- the root column of every surface, carrying the pop's current frame
 local function popColumn(props, children)
     if popElapsed ~= nil then
-        local t = math.clamp(popElapsed / popDuration, 0, 1)
+        local t = math.max(0, math.min(popElapsed / popDuration, 1))
         local eased = 1 - (1 - t) ^ 3
         props.scale = POP_FROM + (1 - POP_FROM) * eased
         props.opacity = eased
@@ -164,6 +165,13 @@ local function postCommand(body, label)
     commandSeq = commandSeq + 1
     body.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSeq)
     body.label = label or "Menu action"
+    if body.cmd == "activate" or (body.cmd == "window" and body.action ~= "unminimize_all") then
+        if data == nil or data.windowId == nil or noctalia.state.get("finder") == true then
+            return false
+        end
+        body.windowId = data.windowId
+        if body.cmd == "activate" then body.menuId = data.id end
+    end
     local accepted = noctalia.http({
         url = "http://127.0.0.1:" .. tostring(port) .. "/cmd",
         method = "POST",
@@ -260,10 +268,12 @@ local function findQuitKey()
     for _, top in ipairs(data.tree) do
         if type(top) == "table" and top.children ~= nil then
             for _, child in ipairs(top.children) do
-                if type(child) == "table" and child.separator ~= true then
+                if type(child) == "table" and child.separator ~= true and
+                        child.enabled ~= false and not hasRealChildren(child) then
                     local lab = tostring(child.label or ""):lower()
+                    local name = tostring(appName() or ""):lower()
                     if lab == "quit" or lab == "exit" or
-                            lab:sub(1, 5) == "quit " or lab:sub(1, 5) == "exit " then
+                            (name ~= "" and (lab == "quit " .. name or lab == "exit " .. name)) then
                         return child.key or child.label
                     end
                 end
@@ -293,7 +303,7 @@ local function buildAppMenu()
     for _, top in ipairs(MenuTree.visible(data ~= nil and data.tree or nil, availableOnly()) or {}) do
         if AppMenu.isAppMenu(top, data) then
             -- its window controls belong to the Window menu
-            for _, child in ipairs(MenuTree.stripControls(childItems(top))) do
+            for _, child in ipairs(MenuTree.stripControls(childItems(top), data and data.source)) do
                 local isQuit = child.separator ~= true and quitKey ~= nil and
                         (child.key or child.label) == quitKey
                 local dupSeparator = child.separator == true and
@@ -335,9 +345,8 @@ local function buildOverflowMenu()
     return items
 end
 
--- the Apple-menu equivalent, on Noctalia's own commands. Restart, Shut
--- Down and Log Out run on the first click (the IPC asks no confirmation);
--- the "..." in their labels is only the macOS look
+-- Destructive or interrupting session actions require a second explicit
+-- confirmation inside the menu. Never run them from the first click.
 local function session(action)
     return { "noctalia", "msg", "session", action }
 end
@@ -352,12 +361,12 @@ local function buildLogoMenu()
         { label = "System Settings...", glyph = "settings",
           run = { "noctalia", "msg", "settings-open" } },
         { separator = true },
-        { label = "Sleep", glyph = "moon", run = session("suspend") },
-        { label = "Restart...", glyph = "reload", run = session("reboot") },
-        { label = "Shut Down...", glyph = "power", run = session("shutdown") },
+        SessionMenu.confirm({ label = "Sleep", glyph = "moon", run = session("suspend") }),
+        SessionMenu.confirm({ label = "Restart...", glyph = "reload", run = session("reboot") }),
+        SessionMenu.confirm({ label = "Shut Down...", glyph = "power", run = session("shutdown") }),
         { separator = true },
         { label = "Lock Screen", glyph = "lock", run = session("lock") },
-        { label = logOut, glyph = "user", run = session("logout") },
+        SessionMenu.confirm({ label = logOut, glyph = "user", run = session("logout") }),
     }
 end
 
@@ -393,19 +402,8 @@ local function menuTree()
     if noctalia.state.get("finder") == true then
         return Finder.menus
     end
-    local tree = MenuTree.visible(data ~= nil and data.tree or nil, availableOnly())
-    if tree ~= nil and data ~= nil and (data.app or "") ~= "" then
-        -- the window controls, with live checkmarks, in a Window menu
-        local feats, win = features(), windowState()
-        tree = MenuTree.withWindow(tree, {
-            toplevels = feats.toplevels == true,
-            fullscreenSupported = feats.fullscreen == true,
-            maximized = win.maximized == true,
-            minimized = win.minimized == true,
-            fullscreen = win.fullscreen == true,
-        })
-    end
-    return tree
+    local tree = MenuTree.forApp(data, features(), windowState(), availableOnly())
+    return SessionMenu.protectFallback(tree, data and data.source)
 end
 
 -- raw position of a top-level menu in the tree, separators included -
@@ -468,7 +466,7 @@ end
 -- ------------------------------------------------------------- activation
 
 local function activate(item, index)
-    if item == nil or item.separator == true then return end
+    if item == nil or item.separator == true or item.enabled == false then return end
     selIndex = index
     if hasRealChildren(item) then
         -- Enter the submenu. Reset hover state because row indices are local
@@ -480,7 +478,16 @@ local function activate(item, index)
         render()
         return
     end
-    if item.enabled == false then return end
+    if item.back == true then
+        if nav ~= nil and #nav > 0 then
+            table.remove(nav)
+            table.remove(depthLabels)
+            selIndex = 0
+            hoverIndex = nil
+            render()
+        end
+        return
+    end
     if item.view ~= nil then
         -- move to a synthetic surface (the About view)
         noctalia.state.set("openMenu", item.view)
@@ -574,9 +581,13 @@ local function renderRow(item, index, items)
         maxLines = 1,
     }))
 
-    -- push the submenu chevron to the row's right edge
-    if navigable then
+    -- Keep accelerator hints alongside the new menu icons.
+    if navigable or (item.accelLabel ~= nil and item.accelLabel ~= "") then
         table.insert(row, ui.box({ flexGrow = 1 }))
+    end
+    if item.accelLabel ~= nil and item.accelLabel ~= "" then
+        table.insert(row, ui.label({ text = item.accelLabel, color = hintColor,
+                                    fontSize = 11, maxLines = 1 }))
     end
 
     if navigable then
@@ -586,6 +597,10 @@ local function renderRow(item, index, items)
         }))
     end
 
+    local renderedId = data and data.id
+    local renderedWindow = data and data.windowId
+    local renderedFinder = noctalia.state.get("finder") == true
+    local renderedSelection = noctalia.state.get("openMenu")
     return ui.row({
         key = rowKey(index),
         height = ROW_HEIGHT,
@@ -594,7 +609,13 @@ local function renderRow(item, index, items)
         radius = getRadius(ROW_RADIUS),
         fill = fill,
         paddingH = ROW_PAD_H,
-        onClick = function() activate(item, index) end,
+        onClick = function()
+            local live = noctalia.state.get("menu")
+            if renderedId ~= (live and live.id) or renderedWindow ~= (live and live.windowId) or
+                    renderedFinder ~= (noctalia.state.get("finder") == true) or
+                    renderedSelection ~= noctalia.state.get("openMenu") then return end
+            activate(item, index)
+        end,
         onHover = function(state)
             if state == "true" then
                 if enabled then
@@ -1063,8 +1084,11 @@ function onKey(chord, pressed)
         end
         return
     elseif mode == MODE_PCINFO then
-        -- the info view has no selectable rows; Left/Return would land on
-        -- the real menu tree underneath, so swallow everything
+        if chord == "Left" or chord == "BackSpace" then
+            noctalia.state.set("openMenu", "__logo__")
+            syncFromState()
+            render()
+        end
         return
     end
     local items = itemsOrEmpty()
@@ -1072,11 +1096,8 @@ function onKey(chord, pressed)
         moveSelection(1)
     elseif chord == "Up" then
         -- with nothing selected yet, Up starts from the bottom
-        local prev = (selIndex == 0 and #items + 1 or selIndex) - 1
-        while prev >= 1 and items[prev].separator == true do
-            prev = prev - 1
-        end
-        if prev >= 1 then selIndex = prev end
+        local prev = findSelectable(items, (selIndex == 0 and #items + 1 or selIndex) - 1, -1)
+        if prev ~= nil then selIndex = prev end
         render()
     elseif chord == "Return" then
         if selectable(items[selIndex]) then
@@ -1151,7 +1172,7 @@ function syncFromState()
     -- heading) when menus change or a panel is opened.
     local items = currentItems()
     if items ~= nil and selIndex ~= 0 then
-        selIndex = math.clamp(selIndex, 1, math.max(1, #items))
+        selIndex = math.max(1, math.min(selIndex, math.max(1, #items)))
         if not selectable(items[selIndex]) then
             selIndex = findSelectable(items, selIndex, 1)
                     or findSelectable(items, selIndex - 1, -1)

@@ -41,6 +41,16 @@ local function accentRole()
     return "primary"
 end
 
+local function litFill(alpha)
+    if noctalia.getConfig("highlight_style") == "solid" then return accentRole() end
+    return accentRole() .. "/" .. alpha
+end
+
+local function litForeground()
+    if noctalia.getConfig("highlight_style") == "solid" then return "on_" .. accentRole() end
+    return accentRole()
+end
+
 -- reserved openMenu labels the popup panel understands
 local APP_MENU = "__app__"
 local OVERFLOW_MENU = "__overflow__"
@@ -80,7 +90,7 @@ local PILL_PAD_H = 7        -- matches the pill padding below
 -- space between pills; the menu_spacing widget setting, default 8
 local function pillGap()
     local gap = tonumber(noctalia.getConfig("menu_spacing")) or 8
-    return math.clamp(gap, 0, 40)
+    return math.max(0, math.min(gap, 40))
 end
 local CHAR_NARROW = 7.4     -- average px per Latin character
 local CHAR_WIDE = 13.0      -- CJK / fullwidth codepoints
@@ -91,19 +101,16 @@ local lastOverflowKey = nil
 local function visibleMenus()
     -- the decorative Finder menus stay even with "Available menus only" on
     local tree = finderShown and Finder.menus
-            or MenuTree.visible(data ~= nil and data.tree or nil,
-                                noctalia.getConfig("available_menus_only") == true)
+            or MenuTree.forApp(data, noctalia.state.get("features"),
+                               noctalia.state.get("window"),
+                               noctalia.getConfig("available_menus_only") == true)
     if tree == nil then return {} end
     if finderShown then
         local labels = {}
         for _, node in ipairs(tree) do labels[#labels + 1] = node.label end
         return labels
     end
-    if data ~= nil and (data.app or "") ~= "" then
-        -- every focused app gets a Window menu, like on macOS
-        tree = MenuTree.withWindow(tree, {})
-    end
-    local labels = {}
+     local labels = {}
     -- the app's own menu lives under the app-name pill; it stays a bar
     -- label only when that pill is hidden
     local mergeAppMenu = noctalia.getConfig("show_app_name") ~= false
@@ -114,16 +121,7 @@ local function visibleMenus()
             table.insert(labels, node.label)
         end
     end
-    -- 0 (the default) shows every top-level menu; the width budget below
-    -- decides what fits, so labels are only dropped when a cap is set on
-    -- purpose
-    local maxMenus = tonumber(noctalia.getConfig("max_menus")) or 0
-    if maxMenus > 0 then
-        while #labels > maxMenus do
-            table.remove(labels)
-        end
-    end
-    return labels
+     return labels
 end
 
 local function appName()
@@ -151,8 +149,8 @@ end
 -- applied by the shell on top of the logical px returned here
 local LOGO_BASE_SIZE = 16   -- Noctalia's Style::baseGlyphSize
 local function logoSize()
-    local scale = math.clamp(tonumber(noctalia.getConfig("icon_scale")) or 1, 0.1, 2)
-    return math.max(1, math.round(LOGO_BASE_SIZE * scale))
+    local scale = math.max(0.1, math.min(2, tonumber(noctalia.getConfig("icon_scale")) or 1))
+    return math.max(1, math.floor(LOGO_BASE_SIZE * scale + 0.5))
 end
 
 -- the logo_icon widget setting; an empty value hides the logo
@@ -229,9 +227,8 @@ end
 -- split the menus into labels that fit and labels that overflow
 local function layoutLabels()
     local menus = visibleMenus()
-    local budget = barBudget()
-    if budget == nil then return menus, {} end
-
+    local budget = barBudget() or math.huge
+    local cap = math.max(0, math.floor(tonumber(noctalia.getConfig("max_menus")) or 0))
     local used = 0
     if logoIcon() ~= nil or logoImage() ~= nil then
         used = PILL_PAD_H * 2 + logoSize() + pillGap()
@@ -240,18 +237,19 @@ local function layoutLabels()
         used = used + pillWidth(appName(), true) + pillGap()
     end
 
-    local visible = {}
-    local overflow = {}
+    local visible, overflow = {}, {}
+    local total = used
+    for _, label in ipairs(menus) do total = total + pillWidth(label, false) + pillGap() end
+    local needsOverflow = total > budget or (cap > 0 and #menus > cap)
+    if needsOverflow then used = used + 2 * PILL_PAD_H + 14 + pillGap() end
     for index, label in ipairs(menus) do
-        local w = pillWidth(label, false) + pillGap()
-        if #visible > 0 and used + w > budget then
-            for tail = index, #menus do
-                table.insert(overflow, menus[tail])
-            end
+        local width = pillWidth(label, false) + pillGap()
+        if (cap > 0 and #visible >= cap) or used + width > budget then
+            for tail = index, #menus do overflow[#overflow + 1] = menus[tail] end
             break
         end
-        used = used + w
-        table.insert(visible, label)
+        used = used + width
+        visible[#visible + 1] = label
     end
     return visible, overflow
 end
@@ -390,6 +388,7 @@ local function render()
     if logo == nil and logoImg == nil and name == nil and #visibleMenus() == 0 then
         barWidget.setVisible(false)
         pendingReopenSince = nil
+        pendingOpen = nil
         if openMenu ~= APP_MENU then
             openMenu = APP_MENU
             noctalia.state.set("openMenu", APP_MENU)
@@ -450,7 +449,7 @@ local function render()
         table.insert(children, pill("app-name", function() openOrToggle() end, tooltip,
                 ui.label({ text = name, fontWeight = "bold",
                            color = appActive and litForeground() or accentRole() }),
-                appActive, APP_MENU))
+                appActive, finderShown and FINDER_MENU or APP_MENU))
     end
 
     for index, label in ipairs(visible) do
@@ -536,6 +535,9 @@ end)
 noctalia.state.watch("configRev", function(_value)
     render()
 end)
+
+noctalia.state.watch("window", function(_value) render() end)
+noctalia.state.watch("features", function(_value) render() end)
 
 noctalia.state.watch("desktop", function(value)
     local now = value == true

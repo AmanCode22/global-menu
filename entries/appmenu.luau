@@ -11,7 +11,9 @@
 local M = {}
 
 local function norm(text)
-    local out = string.lower(tostring(text or "")):gsub("[^%w]", "")
+    -- Strip mnemonic prefixes and spacing, not arbitrary Unicode bytes or
+    -- punctuation: unrelated names must not collapse to the same identifier.
+    local out = string.lower(tostring(text or "")):gsub("^[_&]", ""):gsub("%s+", " ")
     return out
 end
 

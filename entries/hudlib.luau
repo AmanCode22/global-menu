@@ -8,6 +8,7 @@
 -- formatted (accelLabel), so the HUD and the panel always agree.
 
 local M = {}
+local SessionMenu = require("./entries/sessionmenu.luau")
 
 M.SEP = " › "
 local MAX_RESULTS = 200
@@ -33,8 +34,9 @@ end
 -- a node the HUD can show: not a separator, not disabled, has a label
 -- or children
 function M.usable(node)
+    local menu = noctalia.state.get("menu")
     return type(node) == "table" and node.separator ~= true and
-            node.enabled ~= false
+            node.enabled ~= false and not SessionMenu.isFallbackPower(node.key, menu and menu.source)
 end
 
 function M.hasChildren(node)
@@ -154,7 +156,10 @@ function M.search(query, menu, nodes, basePath, text)
 end
 
 function M.activate(key)
-    if key ~= nil and key ~= "" then
+    local menu = noctalia.state.get("menu")
+    if key ~= nil and key ~= "" and menu ~= nil and
+            noctalia.state.get("finder") ~= true and
+            not SessionMenu.isFallbackPower(key, menu.source) then
         postCommand({ cmd = "activate", key = key })
     end
 end
