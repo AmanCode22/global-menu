@@ -66,14 +66,23 @@ def umbriel_desktop(windows, workspaces):
     return True
 
 
+def _remaining(deadline, label):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError('%s ipc deadline exceeded' % label)
+    return left
+
+
 def query_umbriel_desktop():
     """umbriel_desktop() from the live IPC; None when it cannot answer.
-    Blocking (two short subprocesses): call it off the main loop."""
+    Uses one shared end-to-end deadline across both subprocess queries."""
+    deadline = time.monotonic() + IPC_TIMEOUT_SEC
     try:
         found = []
         for what in ('windows', 'workspaces'):
             out = subprocess.run(['umbriel', what, '--json'], capture_output=True,
-                                 timeout=2, check=True).stdout
+                                 timeout=_remaining(deadline, 'umbriel'),
+                                 check=True).stdout
             data = json.loads(out)
             found.append(data.get('data', data) if isinstance(data, dict) else data)
         return umbriel_desktop(*found)
@@ -99,25 +108,20 @@ def niri_desktop(windows, workspaces):
     return not any(win.get('workspace_id') == ws_id for win in windows)
 
 
-def _niri_ipc(path, request):
-    deadline = time.monotonic() + IPC_TIMEOUT_SEC
+def _niri_ipc(path, request, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + IPC_TIMEOUT_SEC
     buf = bytearray()
 
-    def remaining():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError('niri ipc deadline exceeded')
-        return left
-
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(remaining())
+        sock.settimeout(_remaining(deadline, 'niri'))
         sock.connect(path)
-        sock.settimeout(remaining())
+        sock.settimeout(_remaining(deadline, 'niri'))
         sock.sendall(json.dumps(request).encode('utf-8') + b'\n')
         while b'\n' not in buf:
             if len(buf) >= MAX_IPC_BYTES:
                 raise ValueError('niri ipc response too large')
-            sock.settimeout(remaining())
+            sock.settimeout(_remaining(deadline, 'niri'))
             chunk = sock.recv(min(65536, MAX_IPC_BYTES - len(buf)))
             if not chunk:
                 break
@@ -135,13 +139,14 @@ def _niri_ipc(path, request):
 
 
 def query_niri_desktop():
-    """niri_desktop() from Niri's direct Unix socket IPC; None when unavailable."""
+    """niri_desktop() using one shared end-to-end deadline; None when unavailable."""
     path = os.environ.get('NIRI_SOCKET')
     if not path:
         return None
+    deadline = time.monotonic() + IPC_TIMEOUT_SEC
     try:
-        windows = _niri_ipc(path, 'Windows')
-        workspaces = _niri_ipc(path, 'Workspaces')
+        windows = _niri_ipc(path, 'Windows', deadline=deadline)
+        workspaces = _niri_ipc(path, 'Workspaces', deadline=deadline)
         return niri_desktop(windows, workspaces)
     except (OSError, ValueError, TypeError):
         return None
@@ -206,24 +211,19 @@ def hyprland_desktop(active_ws, clients):
     return True
 
 
-def _sway_ipc(path, msg_type):
-    deadline = time.monotonic() + IPC_TIMEOUT_SEC
+def _sway_ipc(path, msg_type, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + IPC_TIMEOUT_SEC
     header = b'i3-ipc' + struct.pack('<II', 0, msg_type)
 
-    def remaining():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError('sway ipc deadline exceeded')
-        return left
-
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(remaining())
+        sock.settimeout(_remaining(deadline, 'sway'))
         sock.connect(path)
-        sock.settimeout(remaining())
+        sock.settimeout(_remaining(deadline, 'sway'))
         sock.sendall(header)
         resp_hdr = bytearray()
         while len(resp_hdr) < 14:
-            sock.settimeout(remaining())
+            sock.settimeout(_remaining(deadline, 'sway'))
             chunk = sock.recv(14 - len(resp_hdr))
             if not chunk:
                 return None
@@ -235,7 +235,7 @@ def _sway_ipc(path, msg_type):
             raise ValueError('sway ipc response too large')
         body = bytearray()
         while len(body) < length:
-            sock.settimeout(remaining())
+            sock.settimeout(_remaining(deadline, 'sway'))
             chunk = sock.recv(min(65536, length - len(body)))
             if not chunk:
                 return None
@@ -249,30 +249,25 @@ def query_sway_desktop():
     if not path:
         return None
     try:
-        return sway_desktop(_sway_ipc(path, 4))  # GET_TREE
+        return sway_desktop(_sway_ipc(path, 4, deadline=time.monotonic() + IPC_TIMEOUT_SEC))
     except (OSError, ValueError, TypeError, struct.error):
         return None
 
 
-def _hyprland_ipc(path, request):
-    deadline = time.monotonic() + IPC_TIMEOUT_SEC
+def _hyprland_ipc(path, request, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + IPC_TIMEOUT_SEC
     buf = bytearray()
 
-    def remaining():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError('hyprland ipc deadline exceeded')
-        return left
-
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(remaining())
+        sock.settimeout(_remaining(deadline, 'hyprland'))
         sock.connect(path)
-        sock.settimeout(remaining())
+        sock.settimeout(_remaining(deadline, 'hyprland'))
         sock.sendall(request.encode('utf-8'))
         while True:
             if len(buf) >= MAX_IPC_BYTES:
                 raise ValueError('hyprland ipc response too large')
-            sock.settimeout(remaining())
+            sock.settimeout(_remaining(deadline, 'hyprland'))
             chunk = sock.recv(min(65536, MAX_IPC_BYTES - len(buf)))
             if not chunk:
                 break
@@ -283,7 +278,7 @@ def _hyprland_ipc(path, request):
 
 
 def query_hyprland_desktop():
-    """hyprland_desktop() from Hyprland's direct Unix socket IPC; None when unavailable."""
+    """hyprland_desktop() using one shared end-to-end deadline; None when unavailable."""
     sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
     if not sig:
         return None
@@ -295,9 +290,10 @@ def query_hyprland_desktop():
     path = next((p for p in candidates if os.path.exists(p)), None)
     if not path:
         return None
+    deadline = time.monotonic() + IPC_TIMEOUT_SEC
     try:
-        active_ws = _hyprland_ipc(path, 'j/activeworkspace')
-        clients = _hyprland_ipc(path, 'j/clients')
+        active_ws = _hyprland_ipc(path, 'j/activeworkspace', deadline=deadline)
+        clients = _hyprland_ipc(path, 'j/clients', deadline=deadline)
         return hyprland_desktop(active_ws, clients)
     except (OSError, ValueError, TypeError):
         return None
@@ -447,9 +443,10 @@ class WaylandBridge(object):
     reader thread never touches shared state directly.
     """
 
-    def __init__(self, on_focus=None, on_update=None, log=None):
+    def __init__(self, on_focus=None, on_update=None, log=None, on_disconnect=None):
         self.on_focus = on_focus          # cb(app_id, title)
         self.on_update = on_update        # cb() any toplevel list change
+        self.on_disconnect = on_disconnect  # cb() compositor socket died
         self._log = log or (lambda msg: None)
 
         self._sock = None
@@ -496,16 +493,25 @@ class WaylandBridge(object):
 
         focus_changed = False
         changed = False
+        disconnected = False
         for kind, payload in events:
             if kind == 'focus':
                 focus_changed = True
             elif kind == 'update':
                 changed = True
             elif kind == 'lost':
-                # compositor socket died: nothing focused
+                # compositor socket died: immediately drop unsafe targets
+                # and stale advertised capabilities
+                disconnected = True
+                self.protocols.clear()
+                self.manager_id = None
+                self.manager_version = 0
+                self.toplevels.clear()
                 if self.focused_wid is not None:
                     self.focused_wid = None
                     focus_changed = True
+        if disconnected and self.on_disconnect:
+            self.on_disconnect()
         if focus_changed and self.on_focus:
             self.on_focus(*self.focused_summary())
         if changed and self.on_update:

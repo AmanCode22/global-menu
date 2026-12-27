@@ -365,7 +365,160 @@ with _tf.TemporaryDirectory() as _d:
 
 bridge.workspace_provider = None
 bridge.umbriel = False
-print('universal workspace desktop providers OK')
+# --- Review pass: freshness, bounded retries, gen/rev binding, shared deadline,
+# --- activation safety on empty workspace, and disconnect invalidation --------
+import time as _t2
+timers = []
+orig_timeout_add = gmd.GLib.timeout_add
+orig_source_remove = gmd.GLib.source_remove
+gmd.GLib.timeout_add = lambda ms, fn, *a: (timers.append((ms, fn, a)) or len(timers))
+gmd.GLib.source_remove = lambda tid: True
+try:
+    probe._desktop_query_result = False
+    probe._desktop_query_state = 'known'
+    probe._desktop_query_time = _t2.monotonic()
+    probe._desktop_query_failures = 0
+    probe._desktop_retry_id = 0
+    probe._desktop_query_gen = 5
+    probe._window_state_rev = 10
+    probe._desktop_query_running = False
+    probe._desktop_query_again = False
+    probe._last_desktop = False
+    probe._last_desktop_state = 'known'
+    bridge.workspace_provider = 'niri'
+    bridge.toplevels = {7: win}
+    bridge.focused_wid = 7
+    win.activated = False
+    win.minimized = False
+    timers.clear()
+    # 1) Bounded failure retries scheduled at 200ms then 600ms, stale on 3rd
+    probe._workspace_desktop_answered(None, gen=5, rev=10, provider='niri')
+    assert len(timers) == 1 and timers[0][0] == 200 and probe._desktop_query_state == 'known'
+    probe._desktop_retry_id = 0
+    probe._workspace_desktop_answered(None, gen=5, rev=10, provider='niri')
+    assert len(timers) == 2 and timers[1][0] == 600 and probe._desktop_query_state == 'known'
+    probe._desktop_retry_id = 0
+    probe._workspace_desktop_answered(None, gen=5, rev=10, provider='niri')
+    assert probe._desktop_query_state == 'stale' and probe._desktop_query_result is None
+    assert len(timers) == 2, 'no more retries after marking stale'
+    # 2) Time-based freshness expiration without any failure event
+    probe._desktop_query_failures = 0
+    probe._desktop_query_result = False
+    probe._desktop_query_state = 'known'
+    probe._desktop_query_time = _t2.monotonic() - (gmd.DESKTOP_MAX_AGE_SEC + 1.0)
+    probe._emit_window_state()
+    assert probe._desktop_query_state == 'stale' and probe._desktop_query_result is None
+    # 3) Delayed/obsolete (gen, rev, provider) replies are rejected
+    probe._desktop_query_gen = 8
+    probe._window_state_rev = 14
+    probe._desktop_query_state = 'unknown'
+    probe._workspace_desktop_answered(True, gen=7, rev=14, provider='niri')
+    assert probe._desktop_query_result is None, 'stale gen rejected'
+    probe._workspace_desktop_answered(True, gen=8, rev=13, provider='niri')
+    assert probe._desktop_query_result is None, 'stale rev rejected (pre-coalesce event)'
+    probe._workspace_desktop_answered(True, gen=8, rev=14, provider='sway')
+    assert probe._desktop_query_result is None, 'mismatched provider rejected'
+    probe._workspace_desktop_answered(True, gen=8, rev=14, provider='niri')
+    assert probe._desktop_query_result is True and probe._desktop_query_state == 'known'
+finally:
+    gmd.GLib.timeout_add = orig_timeout_add
+    gmd.GLib.source_remove = orig_source_remove
+
+# 4) Shared end-to-end deadline across multi-request queries
+from waybridge import query_niri_desktop, query_hyprland_desktop, query_umbriel_desktop
+import waybridge as _wb
+seen_deadlines = []
+orig_niri = _wb._niri_ipc
+orig_hypr = _wb._hyprland_ipc
+orig_sub = _wb.subprocess.run
+orig_exists = _wb.os.path.exists
+try:
+    os.environ['NIRI_SOCKET'] = '/fake/niri.sock'
+    def _fake_niri(path, req, deadline=None):
+        seen_deadlines.append(deadline)
+        return []
+    _wb._niri_ipc = _fake_niri
+    query_niri_desktop()
+    assert len(seen_deadlines) == 2 and seen_deadlines[0] is not None and seen_deadlines[0] == seen_deadlines[1]
+    seen_deadlines.clear()
+    os.environ['HYPRLAND_INSTANCE_SIGNATURE'] = 'sig'
+    os.environ['XDG_RUNTIME_DIR'] = '/fake'
+    _wb.os.path.exists = lambda p: True
+    def _fake_hypr(path, req, deadline=None):
+        seen_deadlines.append(deadline)
+        return {'id': 1} if req == 'j/activeworkspace' else []
+    _wb._hyprland_ipc = _fake_hypr
+    query_hyprland_desktop()
+    assert len(seen_deadlines) == 2 and seen_deadlines[0] is not None and seen_deadlines[0] == seen_deadlines[1]
+    sub_timeouts = []
+    def _fake_run(argv, capture_output=True, timeout=None, check=True):
+        sub_timeouts.append(timeout)
+        _t2.sleep(0.05)
+        return types.SimpleNamespace(stdout=b'[]')
+    _wb.subprocess.run = _fake_run
+    query_umbriel_desktop()
+    assert len(sub_timeouts) == 2 and sub_timeouts[1] < sub_timeouts[0], sub_timeouts
+finally:
+    _wb._niri_ipc = orig_niri
+    _wb._hyprland_ipc = orig_hypr
+    _wb.subprocess.run = orig_sub
+    _wb.os.path.exists = orig_exists
+    os.environ.pop('NIRI_SOCKET', None)
+    os.environ.pop('HYPRLAND_INSTANCE_SIGNATURE', None)
+
+# 5) Daemon dispatch rejects stale window/HUD/panel/shortcut actions on empty workspace
+#    while still allowing them behind a Noctalia overlay on an occupied workspace
+probe.out = types.SimpleNamespace(tree_seq=42, line=sent.append)
+probe.source_name = 'shortcut'
+probe.activate = lambda key, req_id=None, label=None: True
+probe.wayland = bridge
+bridge.toplevels = {7: win}
+bridge.focused_wid = 7
+bridge.window_action = lambda act: True
+bridge.has_toplevels = lambda: True
+probe._desktop_query_state = 'known'
+probe._desktop_query_time = _t2.monotonic()
+probe._desktop_query_result = True   # verified empty workspace, retained handle 7
+assert probe.handle_command({'cmd': 'activate', 'windowId': 7, 'menuId': 42, 'key': 'File'}) is False
+assert probe.handle_command({'cmd': 'window', 'windowId': 7, 'action': 'close'}) is False
+assert probe.handle_command({'cmd': 'window', 'action': 'unminimize_all'}) is True
+probe._desktop_query_result = False  # occupied workspace (launcher/overlay focused)
+assert probe.handle_command({'cmd': 'activate', 'windowId': 7, 'menuId': 42, 'key': 'File'}) is True
+assert probe.handle_command({'cmd': 'window', 'windowId': 7, 'action': 'close'}) is True
+# Confirmed fallback session action works even on empty workspace
+probe.source_name = 'fallback'
+probe.fallback = types.SimpleNamespace(actions={'Session  »  Restart': ('session', 'reboot')}, execute=lambda k, a: True)
+probe._desktop_query_result = True
+assert probe.handle_command({'cmd': 'activate', 'windowId': 7, 'menuId': 42, 'key': 'Session  »  Restart', 'confirmed': False}) is False
+assert probe.handle_command({'cmd': 'activate', 'windowId': 7, 'menuId': 42, 'key': 'Session  »  Restart', 'confirmed': True}) is True
+
+# 6) Disconnect immediately clears capabilities, targets, and menu state
+disconn_calls = []
+probe.reader = types.SimpleNamespace(stop=lambda: disconn_calls.append('reader_stop'))
+probe.app_id = 'demo'
+probe.app_title = 'Demo'
+probe.app_name = 'Demo'
+probe.source_name = 'dbusmenu'
+probe.last_tree = [{'label': 'File'}]
+probe.emit_current = lambda: disconn_calls.append('emit_current')
+bridge.has_toplevels = types.MethodType(WaylandBridge.has_toplevels, bridge)
+bridge.protocols = {'zwlr_foreign_toplevel_manager_v1': 2, 'ext_workspace_manager_v1': 1}
+bridge.manager_id = 5
+bridge.manager_version = 2
+bridge.on_disconnect = probe._on_wayland_disconnected
+bridge._enqueue('lost', None)
+bridge.drain()
+assert bridge.protocols == {} and bridge.manager_id is None and bridge.manager_version == 0
+assert bridge.toplevels == {} and bridge.focused_wid is None
+assert probe.source_name == 'none' and probe.last_tree == [] and probe.reader is None
+assert 'reader_stop' in disconn_calls and 'emit_current' in disconn_calls
+assert sent[-1]['desktopState'] == 'unsupported' and sent[-1]['state'] is None
+# Restore shared bridge fixture for the remaining standalone tests below.
+bridge.toplevels = {7: win}
+bridge.focused_wid = 7
+bridge.on_disconnect = None
+bridge.window_action = types.MethodType(WaylandBridge.window_action, bridge)
+print('freshness, deadlines, generations, empty-workspace dispatch guard and disconnect OK')
 
 # --- Umbriel: maximize/fullscreen go through its IPC, the rest stay wire ---
 ipc, wire = [], []
@@ -407,8 +560,14 @@ guarded = object.__new__(gmd.GlobalMenuDaemon)
 guarded.out = types.SimpleNamespace(tree_seq=8)
 guarded.source_name = 'shortcut'
 dispatched = []
+guarded_win = types.SimpleNamespace(wid=23, activated=True, minimized=False)
 guarded.wayland = types.SimpleNamespace(
-    focused_wid=23, window_action=lambda action: (dispatched.append(action) or True))
+    focused_wid=23,
+    toplevels={23: guarded_win},
+    has_toplevels=lambda: True,
+    focused_window=lambda: guarded_win,
+    any_activated=lambda: True,
+    window_action=lambda action: (dispatched.append(action) or True))
 guarded.activate = lambda key, *args: (dispatched.append(key) or True)
 request = {'cmd': 'activate', 'key': 'save', 'windowId': 23, 'menuId': 8}
 assert guarded.handle_command(request) is True

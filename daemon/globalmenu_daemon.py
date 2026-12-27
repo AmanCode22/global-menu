@@ -61,6 +61,8 @@ HEARTBEAT_MS = 4000
 CHUNK_SIZE = 48000
 RESEND_AFTER_ACTIVATE_MS = 300
 WINDOW_STATE_COALESCE_MS = 30
+DESKTOP_MAX_AGE_SEC = 10.0
+DESKTOP_RETRY_DELAYS_MS = (200, 600)
 
 
 class StdoutBridge(object):
@@ -217,6 +219,10 @@ class GlobalMenuDaemon(object):
         self._last_desktop = None
         self._last_desktop_state = None
         self._window_state_id = 0
+        self._window_state_rev = 0
+        self._desktop_query_gen = 0
+        self._desktop_query_time = 0.0
+        self._desktop_retry_id = 0
         self._desktop_query_result = None
         self._desktop_query_state = 'unknown'   # 'known' | 'unknown' | 'stale' | 'unsupported'
         self._desktop_query_failures = 0
@@ -312,6 +318,7 @@ class GlobalMenuDaemon(object):
 
         self.wayland = WaylandBridge(on_focus=self._on_focus_changed,
                                      on_update=self._on_windows_changed,
+                                     on_disconnect=self._on_wayland_disconnected,
                                      log=self.log)
         if not self.wayland.start():
             self.wayland = None
@@ -383,70 +390,156 @@ class GlobalMenuDaemon(object):
             self.wayland.drain()
         return True
 
+    def _cancel_desktop_retry(self):
+        retry_id = getattr(self, '_desktop_retry_id', 0)
+        if retry_id:
+            try:
+                GLib.source_remove(retry_id)
+            except Exception:
+                pass
+            self._desktop_retry_id = 0
+
+    def _on_wayland_disconnected(self):
+        """Immediately invalidate unsafe targets and stale workspace state."""
+        self._cancel_desktop_retry()
+        self._window_state_rev = getattr(self, '_window_state_rev', 0) + 1
+        self._desktop_query_gen = getattr(self, '_desktop_query_gen', 0) + 1
+        self._desktop_query_result = None
+        self._desktop_query_state = 'unsupported'
+        self._desktop_query_failures = 0
+        self._desktop_query_time = 0.0
+        self._desktop_query_again = False
+        if self.reader is not None:
+            try:
+                self.reader.stop()
+            except Exception:
+                pass
+            self.reader = None
+        self.app_id = None
+        self.app_title = None
+        self.app_name = ''
+        self.source_name = 'none'
+        self.last_tree = []
+        self.shortcut_actions = {}
+        self._emit_window_state()
+        self.emit_current()
+
     def _on_focus_changed(self, app_id, title):
+        self._window_state_rev = getattr(self, '_window_state_rev', 0) + 1
         self.resolve()
 
     def _on_windows_changed(self):
-        # coalesce a burst: a focus switch deactivates the old window and
-        # activates the new one, and split socket reads must not emit the
-        # "nothing activated" moment in between
+        # Bump revision immediately so any in-flight workspace query started
+        # before this event is recognized as obsolete before the coalesce fires.
+        self._window_state_rev = getattr(self, '_window_state_rev', 0) + 1
         if not self._window_state_id:
             self._window_state_id = GLib.timeout_add(
                     WINDOW_STATE_COALESCE_MS, self._flush_window_state)
 
     def _workspace_provider(self):
-        if self.wayland is None:
+        if self.wayland is None or not self.wayland.has_toplevels():
             return None
         provider = getattr(self.wayland, 'workspace_provider', None)
         if not provider and getattr(self.wayland, 'umbriel', False):
             return 'umbriel'
         return provider
 
+    def _desktop_result_fresh(self):
+        if getattr(self, '_desktop_query_result', None) is None:
+            return False
+        if getattr(self, '_desktop_query_state', None) != 'known':
+            return False
+        ts = getattr(self, '_desktop_query_time', 0.0)
+        return ts > 0 and (time.monotonic() - ts) <= DESKTOP_MAX_AGE_SEC
+
+    def _desktop_is_verified_empty(self):
+        """True when dispatch must reject window-scoped actions."""
+        if self.wayland is None or not self.wayland.has_toplevels():
+            return True
+        if self._desktop_result_fresh():
+            return self._desktop_query_result is True
+        toplevels = getattr(self.wayland, 'toplevels', {})
+        return not (self.wayland.any_activated() or any(
+            not getattr(t, 'minimized', False) for t in toplevels.values()))
+
     def _flush_window_state(self):
         self._window_state_id = 0
+        self._cancel_desktop_retry()
         provider = self._workspace_provider()
         if provider:
             self._refresh_workspace_desktop(provider)
         return self._emit_window_state()
 
     def _refresh_workspace_desktop(self, provider):
-        """Query focused-workspace emptiness off the main loop for any supported WM;
-        keep at most one query in flight and rerun once if windows changed meanwhile."""
+        """Query focused-workspace emptiness off the main loop, bound to the
+        active provider generation and window-state revision."""
         if self._desktop_query_running:
             self._desktop_query_again = True
             return
         self._desktop_query_running = True
+        self._desktop_query_gen = getattr(self, '_desktop_query_gen', 0) + 1
+        gen = self._desktop_query_gen
+        rev = getattr(self, '_window_state_rev', 0)
 
         def work():
             result = query_workspace_desktop(provider)
-            GLib.idle_add(self._workspace_desktop_answered, result)
+            GLib.idle_add(self._workspace_desktop_answered, result, gen, rev, provider)
 
         threading.Thread(target=work, name='workspace-desktop', daemon=True).start()
 
-    def _workspace_desktop_answered(self, result):
+    def _schedule_desktop_retry(self):
+        failures = getattr(self, '_desktop_query_failures', 0)
+        if failures <= 0 or failures > len(DESKTOP_RETRY_DELAYS_MS):
+            return
+        if getattr(self, '_desktop_retry_id', 0):
+            return
+        delay = DESKTOP_RETRY_DELAYS_MS[failures - 1]
+        self._desktop_retry_id = GLib.timeout_add(delay, self._run_desktop_retry)
+
+    def _run_desktop_retry(self):
+        self._desktop_retry_id = 0
+        provider = self._workspace_provider()
+        if provider and getattr(self, '_desktop_query_failures', 0) < 3:
+            self._refresh_workspace_desktop(provider)
+        return False
+
+    def _workspace_desktop_answered(self, result, gen=None, rev=None, provider=None):
         self._desktop_query_running = False
+        cur_provider = self._workspace_provider()
+        # Reject obsolete replies arriving after a newer generation, a newer
+        # window-state revision (including before coalescing runs), or a
+        # provider change/disconnect.
+        if (gen is not None and gen != getattr(self, '_desktop_query_gen', 0)) or (
+                rev is not None and rev != getattr(self, '_window_state_rev', 0)) or (
+                provider is not None and provider != cur_provider):
+            if self._desktop_query_again and cur_provider:
+                self._desktop_query_again = False
+                self._refresh_workspace_desktop(cur_provider)
+            return False
         if self._desktop_query_again:
-            # The workspace may have changed while the query was running.
-            # Do not publish a snapshot already known to be superseded.
             self._desktop_query_again = False
-            provider = self._workspace_provider()
-            if provider:
-                self._refresh_workspace_desktop(provider)
+            if cur_provider:
+                self._refresh_workspace_desktop(cur_provider)
             return False
         if result is None:
-            # Retain the last known state across transient glitches, but mark
-            # it explicitly 'stale' after repeated failures so a restarted or
-            # disconnected compositor cannot freeze workspace state forever.
+            # Bounded failure retries (200ms, 600ms) without continuous polling;
+            # mark explicitly 'stale' on the 3rd consecutive failure.
             self._desktop_query_failures = getattr(self, '_desktop_query_failures', 0) + 1
-            if self._desktop_query_failures >= 3 and (
-                    self._desktop_query_result is not None or
-                    getattr(self, '_desktop_query_state', None) != 'stale'):
-                self._desktop_query_result = None
-                self._desktop_query_state = 'stale'
-                self._emit_window_state()
+            if self._desktop_query_failures >= 3:
+                self._cancel_desktop_retry()
+                if (self._desktop_query_result is not None or
+                        getattr(self, '_desktop_query_state', None) != 'stale'):
+                    self._desktop_query_result = None
+                    self._desktop_query_state = 'stale'
+                    self._desktop_query_time = 0.0
+                    self._emit_window_state()
+            else:
+                self._schedule_desktop_retry()
             return False
+        self._cancel_desktop_retry()
         self._desktop_query_failures = 0
         self._desktop_query_state = 'known'
+        self._desktop_query_time = time.monotonic()
         if result != self._desktop_query_result or self._last_desktop_state != 'known':
             self._desktop_query_result = result
             self._emit_window_state()
@@ -461,11 +554,17 @@ class GlobalMenuDaemon(object):
         if not self.wayland.has_toplevels():
             desktop = False
             desktop_state = 'unsupported'
-        elif provider and self._desktop_query_result is not None:
-            # Verified optional workspace-occupancy adapter.
+        elif provider and self._desktop_result_fresh():
+            # Fresh verified optional workspace-occupancy adapter.
             desktop = self._desktop_query_result
             desktop_state = 'known'
         else:
+            # Expire stale adapter result if its freshness window elapsed.
+            if (getattr(self, '_desktop_query_state', None) == 'known' and
+                    self._desktop_query_result is not None):
+                self._desktop_query_result = None
+                self._desktop_query_state = 'stale'
+                self._desktop_query_time = 0.0
             # Protocol-only fallback: never infer an empty workspace solely
             # because no window holds STATE_ACTIVATED (shell overlays and
             # launchers clear activation on every compositor). Only treat the
@@ -543,10 +642,21 @@ class GlobalMenuDaemon(object):
 
     def handle_command(self, request):
         cmd = request.get('cmd')
-        if cmd == 'activate' or (cmd == 'window' and request.get('action') != 'unminimize_all'):
+        is_window_scoped = (cmd == 'window' and request.get('action') != 'unminimize_all')
+        is_session_fallback = (
+            cmd == 'activate' and self.source_name == 'fallback' and
+            str(request.get('key', '')).startswith('Session  »  '))
+        if (cmd == 'activate' and not is_session_fallback) or is_window_scoped:
             wid = request.get('windowId')
             if (type(wid) is not int or self.wayland is None or
-                    self.wayland.focused_wid != wid):
+                    not self.wayland.has_toplevels() or
+                    self.wayland.focused_wid != wid or
+                    self.wayland.focused_window() is None):
+                return False
+            # Reject window-scoped commands (HUD, panel, keyboard shortcuts,
+            # window actions) when the focused workspace is verified empty,
+            # even if the compositor retained the previous window handle.
+            if self._desktop_is_verified_empty():
                 return False
         if cmd == 'activate':
             revision = request.get('menuId')
@@ -845,6 +955,7 @@ class GlobalMenuDaemon(object):
             self.shutdown()
 
     def shutdown(self):
+        self._cancel_desktop_retry()
         if self._window_state_id:
             GLib.source_remove(self._window_state_id)
             self._window_state_id = 0
