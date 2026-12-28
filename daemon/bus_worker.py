@@ -137,15 +137,13 @@ def access(target, learn, entry):
                             if tab_selected():
                                 break
                             time.sleep(.08)
-                        else:
-                            return None
-                        # Give the newly selected page a layout turn before
-                        # recording the groups. The live routes are rechecked
-                        # independently on warm reads and at dispatch.
-                        time.sleep(.12)
-                    else:
-                        guard()
-                        time.sleep(.12)
+                        # Selection and layout are separate events. Let the
+                        # daemon's normal post-action passive read verify the
+                        # selected page in a fresh session with the page cache.
+                        # Never overwrite a good page with a transient tab strip.
+                        return None
+                    guard()
+                    time.sleep(.12)
                     guard()
                     return session.learn_surfaces(list(session.walk()))
                 except (Refused, dbus.exceptions.DBusException, IndexError):

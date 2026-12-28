@@ -505,6 +505,24 @@ class Wire(unittest.TestCase):
         self.assertEqual(b.events, ['combo'])
         self.assertNotIn('Taille', json.dumps(a.persistent(menus)))
 
+    def test_tab_action_defers_layout_to_fresh_passive_read(self):
+        import bus_worker
+        session = Mock()
+        session.state.return_value = {a.SELECTED}
+        chain = [{'surface': 'tabs'}, {'label':'Home'}]
+        with patch.object(bus_worker.accessible, 'Session', return_value=session), patch.object(
+                bus_worker, 'guard'):
+            self.assertIsNone(bus_worker.access(None, False, chain))
+        session.activate.assert_called_once_with(chain)
+        session.learn_surfaces.assert_not_called()
+        session.cleanup.assert_called_once()
+        d = gmd.GlobalMenuDaemon('/unused','')
+        d.source_name = 'atspi'
+        d._read_states = Mock()
+        d.emit_current = Mock()
+        d._access_done(0, None, 'Ready', None)
+        d._read_states.assert_called_once_with(False)
+
     def test_warm_page_with_previous_tabs_groups(self):
         import bus_worker
         b = self.b
