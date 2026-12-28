@@ -960,7 +960,7 @@ class Platform(unittest.TestCase):
     def test_same_id_native_dispatch(self):
         d = gmd.GlobalMenuDaemon('/unused','')
         d.app_id = 'example'
-        d.wayland = Mock(toplevels={1:Mock(app_id='example'),2:Mock(app_id='example')})
+        d.wayland = Mock(spec=['toplevels'], toplevels={1:Mock(app_id='example'),2:Mock(app_id='example')})
         d.target = (2,'example',40,'123')
         d.source_name = 'dbusmenu'
         d.reader = Mock(sender=':1.77',actions={'Print':34},targets={})

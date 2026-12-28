@@ -705,6 +705,10 @@ class WaylandBridge(object):
             'health': self._health_state.value,
         }
 
+    def _current_revision(self, epoch, revision):
+        return (self.has_toplevels() and self._health_state is EvidenceState.KNOWN
+                and self._epochs.epoch == epoch and self._epochs.revision == revision)
+
     def evidence_snapshot(self, now=None):
         """Build an immutable EvidenceSnapshot for wlr-foreign-toplevel only.
 
@@ -792,7 +796,10 @@ class WaylandBridge(object):
             )
         win = self.focused_window()
         auth_revs = []
-        if win is not None and win.activated:
+        if any(other.activated and other is not win for other in self.toplevels.copy().values()):
+            active = ActiveWindowEvidence(EvidenceState.CONFLICT, provider, epoch, revision,
+                                          health_ts, reason='focus_conflict')
+        elif win is not None and win.activated:
             act_ts = win.activation_ts or win.observed_ts or health_ts
             act_rev = win.activation_rev if win.activation_rev > 0 else revision
             active = ActiveWindowEvidence(
@@ -863,6 +870,7 @@ class WaylandBridge(object):
             windows=records,
             source_health=((provider.name, epoch, health),),
             authoritative_revisions=tuple(auth_revs),
+            live_revision=self._current_revision,
         )
 
     def _read_loop(self):

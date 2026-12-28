@@ -1010,6 +1010,7 @@ class GlobalMenuDaemon(object):
                     return False
                 try:
                     self._guard(token, target)
+                    self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT, action)
                     if action in ('minimize', 'maximize'):
                         require(self.wayland.window_action(action, expected=window), 'window_changed')
                     else:
@@ -1236,7 +1237,7 @@ class GlobalMenuDaemon(object):
         ws = bridge.workspace_topology() if (bridge is not None and hasattr(bridge, 'workspace_topology')) else None
         return reconcile_all(wlr, toplevel_list=tl, workspace_topology=ws, now=now)
 
-    def _authorize_reconciled(self, operation):
+    def _authorize_reconciled(self, operation, action=None):
         """Additional reconciled authorization check alongside live _guard().
 
         Never weakens or replaces _guard(). Applies when the bridge provides
@@ -1246,19 +1247,19 @@ class GlobalMenuDaemon(object):
         if bridge is None or not hasattr(bridge, 'evidence_snapshot'):
             return
         snap = bridge.evidence_snapshot()
-        if not isinstance(snap, EvidenceSnapshot) or snap.provider.kind != 'wayland-protocol':
-            return
+        require(isinstance(snap, EvidenceSnapshot) and snap.provider.name == 'wlr-foreign-toplevel'
+                and snap.provider.kind == 'wayland-protocol', 'unsupported_provider')
         win_life = getattr(self.window, 'lifetime', None)
-        if operation in (OperationKind.NATIVE_DBUSMENU, OperationKind.GTK_ACTION):
-            # Preserve legitimate native actions when Noctalia overlays
-            # temporarily deactivate the handle; live _guard() verifies
-            # independent compositor PID identity immediately afterward.
-            require(snap.health.connected and snap.health.state is EvidenceState.KNOWN,
-                    snap.health.reason or 'provider_unhealthy')
-            require(snap.active_window.state is not EvidenceState.CONFLICT, 'focus_conflict')
-            if snap.active_window.state is EvidenceState.KNOWN:
-                perm = authorize_operation(operation, snap, expected_lifetime=win_life)
-                require(perm.allowed, perm.reason or 'unauthorized')
+        require(win_life is not None, 'handle_changed')
+        if action is not None:
+            require(action in snap.window_management.supported_actions, 'unsupported_action')
+        # A native menu popup may deactivate the retained handle. Only the
+        # independent process check in _guard permits that specific exception.
+        if (operation in (OperationKind.NATIVE_DBUSMENU, OperationKind.GTK_ACTION)
+                and snap.active_window.reason == 'inactive' and self.target
+                and self.source_name in ('dbusmenu', 'gtk')):
+            require(snap.is_fresh() and snap.active_window.lifetime is not None
+                    and win_life.matches(snap.active_window.lifetime), 'handle_changed')
             return
         perm = authorize_operation(
             operation,
@@ -1680,6 +1681,7 @@ class GlobalMenuDaemon(object):
 
         def guard():
             self._guard(token, target)
+            self._authorize_reconciled(OperationKind.ACCESSIBILITY_ACTION)
             if expected_ws is not None:
                 require(self._tracked_placement(target) == (expected_ws, discovery_meta['output'])
                         and self._discovery is discovery_meta, 'workspace_changed')
@@ -1945,6 +1947,7 @@ class GlobalMenuDaemon(object):
                         require(requested_window is not None and self.window is requested_window,
                                 'window_changed')
                         require(requested_window.activated, 'inactive')
+                        self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT, action[1])
                         require(self.wayland.window_action(action[1], expected=requested_window),
                                 'window_changed')
                         return False
@@ -2002,10 +2005,10 @@ class GlobalMenuDaemon(object):
             require(old is not None, 'missing_native_action')
             require(enabled_key(self.tree_payload(reader), key), 'native_disabled')
             self.trace('action_resolved')
+            self._guard(self.generation, self.target, native_dispatch=True)
             self._authorize_reconciled(
                 OperationKind.NATIVE_DBUSMENU if source == 'dbusmenu' else OperationKind.GTK_ACTION
             )
-            self._guard(self.generation, self.target, native_dispatch=True)
             accepted = reader.activate(key)
             self.trace('native_request', accepted=bool(accepted),
                        error=None if accepted else getattr(reader, 'dispatch_error', 'rejected'))
@@ -2018,16 +2021,18 @@ class GlobalMenuDaemon(object):
             self.trace('action_resolved')
             token, target = self.generation, self.target
 
+            operation = (OperationKind.ACCESSIBILITY_ACTION if source == 'atspi' or 'accesskit' in entry
+                         else OperationKind.GTK_ACTION if entry.get('action') and '.' in self.app_id
+                         else OperationKind.KEYBOARD_SHORTCUT)
+
             def before_input():
                 require(target == self.target, 'window_changed')
                 self._guard(token, target)
+                self._authorize_reconciled(operation)
 
             if source == 'atspi':
                 require(enabled_key(self.last_tree, key))
-            self._authorize_reconciled(
-                OperationKind.ACCESSIBILITY_ACTION if (source == 'atspi' or 'accesskit' in entry)
-                else OperationKind.KEYBOARD_SHORTCUT
-            )
+            self._authorize_reconciled(operation)
             if source == 'atspi' or 'accesskit' in entry:
                 require(self.config['accessibleMenus'], 'accessibility_disabled')
                 if self.access_busy:
@@ -2053,7 +2058,7 @@ class GlobalMenuDaemon(object):
             action = self.fallback.actions.get(key)
             if action:
                 if action[0] == 'window':
-                    self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT)
+                    self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT, action[1])
                     require(self.wayland.window_action(action[1], pinned=self.window), 'window_changed')
                 else:
                     self.fallback.execute(*action)

@@ -389,10 +389,16 @@ class ProtocolCombinationTests(unittest.TestCase):
             self.assertEqual(snap2.active_window.timestamp, act_ts1)
             self.assertEqual(snap2.active_window.revision, act_rev1)
             self.assertGreater(snap2.health.revision, act_rev1)
-            # Attested unchanged focus stays valid while fresh, and expires
-            # strictly on its OWN original activation timestamp!
-            self.assertTrue(p.dispatch_permission(snap2, now=act_ts1 + 1.0, max_age=5.0).allowed)
-            self.assertFalse(p.dispatch_permission(snap2, now=act_ts1 + 6.0, max_age=5.0).allowed)
+            # Only the latest committed snapshot has a live attestation.
+            self.assertFalse(p.dispatch_permission(snap1, now=act_ts1 + 1).allowed)
+            for op in (p.OperationKind.KEYBOARD_SHORTCUT, p.OperationKind.ACCESSIBILITY_ACTION,
+                       p.OperationKind.GTK_ACTION, p.OperationKind.NATIVE_DBUSMENU,
+                       p.OperationKind.WINDOW_MANAGEMENT):
+                self.assertTrue(p.authorize_operation(
+                    op, snap2, expected_lifetime=snap1.active_window.lifetime,
+                    now=act_ts1 + 600, max_age=5).allowed)
+            b._dispatch(50, wb.H_CLOSED, b'')
+            self.assertFalse(p.dispatch_permission(snap2, now=act_ts1 + 1).allowed)
         finally:
             b.stop()
 

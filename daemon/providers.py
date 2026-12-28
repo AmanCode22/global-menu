@@ -13,6 +13,7 @@ Output placement (OutputPlacementEvidence), window management
 modeled separately with explicit unknown states. No compositor adapter is
 required; generic Wayland protocol evidence is preferred when sufficient.
 """
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -574,12 +575,26 @@ class EvidenceSnapshot:
     source_health: tuple = ()  # tuple[(provider_name, epoch, ConnectionHealth), ...]
     authoritative_revisions: tuple = ()  # tuple[(provider_name, epoch, kind, valid_since_rev), ...]
 
+    # Only a live reader can attest that this exact revision is still current.
+    # Detached snapshots and one-shot IPC observations retain their age limit.
+    live_revision: Callable[[int, int], bool] | None = field(default=None, repr=False, compare=False)
+
     def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
         if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
             return False
         current = time.monotonic() if now is None else float(now)
         age = current - self.timestamp
+        if self.live_revision is not None:
+            return (self.timestamp > 0 and age >= -0.001
+                    and self.live_revision(self.epoch, self.revision))
         return age >= -0.001 and age <= max_age
+
+    def component_fresh(self, ev, now, max_age):
+        if (self.live_revision is not None and ev.provider.name == 'wlr-foreign-toplevel'
+                and ev.provider.kind == 'wayland-protocol' and ev.epoch == self.epoch):
+            return (ev.state is EvidenceState.KNOWN and 0 < ev.timestamp <= now + .001
+                    and self.live_revision(self.epoch, self.revision))
+        return _evidence_fresh(ev, now, max_age)
 
     def matches_epoch(self, epoch, revision=None):
         if self.epoch != epoch:
@@ -805,7 +820,7 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
     # Active window: prefer fresh generic protocol evidence; detect conflict.
     p_act = protocol_snapshot.active_window
     a_act = adapter_snapshot.active_window if adap_ok else None
-    p_act_known = proto_ok and _evidence_fresh(p_act, current, max_age)
+    p_act_known = proto_ok and protocol_snapshot.component_fresh(p_act, current, max_age)
     a_act_known = a_act is not None and _evidence_fresh(a_act, current, max_age)
     if p_act_known and a_act_known:
         if p_act.app_id and a_act.app_id and p_act.app_id != a_act.app_id:
@@ -909,7 +924,7 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
     # Window management: strictly from a protocol/provider that actually supports it.
     p_wm = protocol_snapshot.window_management
     a_wm = adapter_snapshot.window_management if adap_ok else None
-    if proto_ok and _evidence_fresh(p_wm, current, max_age):
+    if proto_ok and protocol_snapshot.component_fresh(p_wm, current, max_age):
         window_management = p_wm
     elif a_wm is not None and _evidence_fresh(a_wm, current, max_age):
         window_management = a_wm
@@ -963,6 +978,7 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
         association_method=association_method,
         source_health=tuple(source_health),
         authoritative_revisions=auth_revs,
+        live_revision=protocol_snapshot.live_revision if proto_ok else None,
     )
 
 
@@ -1062,8 +1078,9 @@ def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None
         return deny(EvidenceState.UNKNOWN, 'empty_workspace')
 
     # Component-level checks.
-    act_ok = (act.state is EvidenceState.KNOWN
-              and _evidence_fresh(act, current, max_age)
+    act_ok = (Capability.ACTIVE_WINDOW in snapshot.capabilities
+              and act.state is EvidenceState.KNOWN
+              and snapshot.component_fresh(act, current, max_age)
               and _source_healthy(snapshot, act, 'active_window'))
     pid_ok = (pid_ev.state is EvidenceState.KNOWN
               and pid_ev.as_target() is not None
@@ -1077,9 +1094,10 @@ def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None
               and _source_healthy(snapshot, plc, 'output_placement')
               and (expected_adapter_epoch is None or plc.epoch == expected_adapter_epoch)
               and (expected_adapter_revision is None or plc.revision == expected_adapter_revision))
-    wm_ok = (wm.state is EvidenceState.KNOWN
+    wm_ok = (Capability.WINDOW_MANAGEMENT in snapshot.capabilities
+             and wm.state is EvidenceState.KNOWN
              and bool(wm.supported_actions)
-             and _evidence_fresh(wm, current, max_age)
+             and snapshot.component_fresh(wm, current, max_age)
              and _source_healthy(snapshot, wm, 'window_management'))
 
     if expected_lifetime is not None:
