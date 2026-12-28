@@ -289,12 +289,13 @@ class ToplevelListSnapshot:
     timestamp: float
     health: ConnectionHealth
     toplevels: tuple = ()
+    initial_complete: bool = False
     reason: str = ''
 
     def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
         if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
             return False
-        if self.timestamp <= 0:
+        if not self.initial_complete or self.timestamp <= 0:
             return False
         current = time.monotonic() if now is None else float(now)
         age = current - self.timestamp
@@ -303,7 +304,7 @@ class ToplevelListSnapshot:
     @classmethod
     def unknown(cls, provider=NONE_PROVIDER, epoch=0, revision=0, *,
                 health_state=EvidenceState.UNKNOWN, connected=False,
-                reason='', timestamp=None):
+                reason='', timestamp=None, initial_complete=False):
         ts = 0.0 if timestamp is None else float(timestamp)
         return cls(
             provider=provider,
@@ -312,6 +313,7 @@ class ToplevelListSnapshot:
             timestamp=ts,
             health=ConnectionHealth(provider, epoch, revision, connected, health_state, ts, reason),
             toplevels=(),
+            initial_complete=initial_complete,
             reason=reason,
         )
 
@@ -484,6 +486,71 @@ class DispatchPermission:
     can_manage_window: bool = False
 
 
+class OperationKind(str, Enum):
+    NATIVE_DBUSMENU = 'native_dbusmenu'
+    GTK_ACTION = 'gtk_action'
+    KEYBOARD_SHORTCUT = 'keyboard_shortcut'
+    ACCESSIBILITY_ACTION = 'accessibility_action'
+    WINDOW_MANAGEMENT = 'window_management'
+    COLD_DISCOVERY = 'cold_discovery'
+
+
+COMPOSITOR_ASSOCIATION_MATRIX = {
+    'wlr-foreign-toplevel': {
+        'protocol_identifier': False,
+        'cross_protocol_join': 'unknown',
+        'window_to_workspace': 'unknown',
+        'pid_proof': False,
+        'window_management': True,
+    },
+    'ext-foreign-toplevel-list': {
+        'protocol_identifier': True,
+        'cross_protocol_join': 'unknown',
+        'window_to_workspace': 'unknown',
+        'pid_proof': False,
+        'window_management': False,
+    },
+    'ext-workspace': {
+        'protocol_identifier': False,
+        'cross_protocol_join': 'unknown',
+        'window_to_workspace': 'unknown',
+        'pid_proof': False,
+        'window_management': False,
+    },
+    'niri': {
+        'protocol_identifier': False,
+        'cross_protocol_join': 'unknown',
+        'adapter_internal_join': 'compositor_window_id',
+        'window_to_workspace': 'adapter_ipc',
+        'pid_proof': True,
+        'output_placement': True,
+    },
+    'hyprland': {
+        'protocol_identifier': False,
+        'cross_protocol_join': 'unknown',
+        'adapter_internal_join': 'compositor_window_id',
+        'window_to_workspace': 'adapter_ipc',
+        'pid_proof': True,
+        'output_placement': False,
+    },
+    'sway': {
+        'protocol_identifier': False,
+        'cross_protocol_join': 'unknown',
+        'adapter_internal_join': 'compositor_window_id',
+        'window_to_workspace': 'adapter_ipc',
+        'pid_proof': True,
+        'output_placement': False,
+    },
+    'umbriel': {
+        'protocol_identifier': False,
+        'cross_protocol_join': 'unknown',
+        'window_to_workspace': 'occupancy_only',
+        'pid_proof': False,
+        'output_placement': False,
+    },
+}
+
+
 @dataclass(frozen=True)
 class EvidenceSnapshot:
     """Immutable, epoch- and revision-bound provider evidence snapshot."""
@@ -505,6 +572,7 @@ class EvidenceSnapshot:
     association_state: EvidenceState = EvidenceState.UNKNOWN
     association_method: str = ''
     source_health: tuple = ()  # tuple[(provider_name, epoch, ConnectionHealth), ...]
+    authoritative_revisions: tuple = ()  # tuple[(provider_name, epoch, kind, valid_since_rev), ...]
 
     def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
         if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
@@ -715,6 +783,9 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
     source_health = [(protocol_snapshot.provider.name, protocol_snapshot.epoch, protocol_snapshot.health)]
     if adapter_snapshot is not None:
         source_health.append((adapter_snapshot.provider.name, adapter_snapshot.epoch, adapter_snapshot.health))
+    auth_revs = tuple(protocol_snapshot.authoritative_revisions) + (
+        tuple(adapter_snapshot.authoritative_revisions) if adapter_snapshot is not None else ()
+    )
 
     if not proto_ok and not adap_ok:
         state = (EvidenceState.DISCONNECTED
@@ -891,14 +962,28 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
         association_state=association_state,
         association_method=association_method,
         source_health=tuple(source_health),
+        authoritative_revisions=auth_revs,
     )
 
 
-def _source_healthy(snapshot, ev):
+def _revision_authoritative(snapshot, ev, health, kind):
+    if ev.revision == health.revision:
+        return True
+    if ev.revision > health.revision:
+        return False
+    for prov_name, prov_epoch, comp_kind, valid_since in snapshot.authoritative_revisions:
+        if (prov_name == ev.provider.name and prov_epoch == ev.epoch
+                and comp_kind == kind and valid_since <= ev.revision):
+            return True
+    return False
+
+
+def _source_healthy(snapshot, ev, kind=''):
     """Fail closed if a component lacks a matching healthy provider record.
 
-    Also verifies component epoch matches its authoritative record and its
-    revision does not exceed the provider's committed revision.
+    Also verifies component epoch matches its authoritative record and rejects
+    stale or future revisions unless an explicit authoritative_revisions entry
+    attests the component remained unchanged at health.revision.
     """
     reconciled = snapshot.provider.kind == 'reconciled'
     if not snapshot.source_health:
@@ -906,12 +991,14 @@ def _source_healthy(snapshot, ev):
             return False
         if ev.provider.name != snapshot.provider.name or ev.epoch != snapshot.epoch:
             return False
-        if ev.revision > snapshot.health.revision:
+        if not _revision_authoritative(snapshot, ev, snapshot.health, kind):
             return False
         return snapshot.health.connected and snapshot.health.state is EvidenceState.KNOWN
     for prov_name, prov_epoch, health in snapshot.source_health:
         if prov_name == ev.provider.name and prov_epoch == ev.epoch:
-            if health.epoch != ev.epoch or ev.revision > health.revision:
+            if health.epoch != ev.epoch:
+                return False
+            if not _revision_authoritative(snapshot, ev, health, kind):
                 return False
             return health.connected and health.state is EvidenceState.KNOWN
     return False
@@ -977,23 +1064,23 @@ def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None
     # Component-level checks.
     act_ok = (act.state is EvidenceState.KNOWN
               and _evidence_fresh(act, current, max_age)
-              and _source_healthy(snapshot, act))
+              and _source_healthy(snapshot, act, 'active_window'))
     pid_ok = (pid_ev.state is EvidenceState.KNOWN
               and pid_ev.as_target() is not None
               and _evidence_fresh(pid_ev, current, max_age)
-              and _source_healthy(snapshot, pid_ev)
+              and _source_healthy(snapshot, pid_ev, 'process_identity')
               and (expected_adapter_epoch is None or pid_ev.epoch == expected_adapter_epoch)
               and (expected_adapter_revision is None or pid_ev.revision == expected_adapter_revision))
     plc_ok = (plc.state is EvidenceState.KNOWN
               and plc.as_tuple() is not None
               and _evidence_fresh(plc, current, max_age)
-              and _source_healthy(snapshot, plc)
+              and _source_healthy(snapshot, plc, 'output_placement')
               and (expected_adapter_epoch is None or plc.epoch == expected_adapter_epoch)
               and (expected_adapter_revision is None or plc.revision == expected_adapter_revision))
     wm_ok = (wm.state is EvidenceState.KNOWN
              and bool(wm.supported_actions)
              and _evidence_fresh(wm, current, max_age)
-             and _source_healthy(snapshot, wm))
+             and _source_healthy(snapshot, wm, 'window_management'))
 
     if expected_lifetime is not None:
         if not act_ok or act.lifetime is None or not act.lifetime.matches(expected_lifetime):
@@ -1040,6 +1127,115 @@ def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None
         can_send_input=can_input,
         can_discover_cold=can_cold,
         can_manage_window=can_manage,
+    )
+
+
+@dataclass(frozen=True)
+class ReconciledProviderView:
+    """Unified immutable view preserving every provider's independent state.
+
+    Never joins wlr-foreign-toplevel, ext-foreign-toplevel-list, ext-workspace,
+    or compositor adapters on app_id, title, order, numeric ID, or geometry.
+    """
+    evidence: EvidenceSnapshot
+    toplevel_list: ToplevelListSnapshot | None
+    workspace_topology: WorkspaceTopologySnapshot | None
+    association_state: EvidenceState
+    association_method: str
+    timestamp: float
+    capabilities: frozenset
+    source_health: tuple = ()
+
+
+def reconcile_all(wlr_snapshot=None, *, toplevel_list=None, workspace_topology=None,
+                  adapter_snapshot=None, binding=None, now=None,
+                  max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+    """Combine independent protocol and adapter snapshots without heuristic joins."""
+    current = time.monotonic() if now is None else float(now)
+    evidence = reconcile_evidence(
+        wlr_snapshot, adapter_snapshot, binding=binding, now=current, max_age=max_age,
+    )
+    caps = set(evidence.capabilities)
+    health_entries = list(evidence.source_health)
+
+    if toplevel_list is not None:
+        health_entries.append(
+            (toplevel_list.provider.name, toplevel_list.epoch, toplevel_list.health))
+        if toplevel_list.is_fresh(current, max_age):
+            caps.update((
+                Capability.WINDOW_ENUMERATION,
+                Capability.TOPLEVEL_LIST,
+                Capability.CONNECTION_HEALTH,
+            ))
+
+    if workspace_topology is not None:
+        health_entries.append(
+            (workspace_topology.provider.name, workspace_topology.epoch, workspace_topology.health))
+        if workspace_topology.is_fresh(current, max_age):
+            caps.update((
+                Capability.WORKSPACE_TOPOLOGY,
+                Capability.WORKSPACE_EVENTS,
+                Capability.CONNECTION_HEALTH,
+            ))
+
+    snap_ts = _oldest_timestamp(
+        evidence.timestamp,
+        toplevel_list.timestamp if (toplevel_list and toplevel_list.is_fresh(current, max_age)) else 0.0,
+        workspace_topology.timestamp if (workspace_topology and workspace_topology.is_fresh(current, max_age)) else 0.0,
+    )
+    return ReconciledProviderView(
+        evidence=evidence,
+        toplevel_list=toplevel_list,
+        workspace_topology=workspace_topology,
+        association_state=evidence.association_state,
+        association_method=evidence.association_method,
+        timestamp=snap_ts,
+        capabilities=frozenset(caps),
+        source_health=tuple(health_entries),
+    )
+
+
+def authorize_operation(operation, snapshot, *, expected_epoch=None,
+                        expected_revision=None, expected_lifetime=None,
+                        expected_target=None, expected_adapter_epoch=None,
+                        expected_adapter_revision=None, now=None,
+                        max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+    """Per-operation authorization check built on strict dispatch_permission()."""
+    op = OperationKind(operation)
+    allow_stale = op in (OperationKind.NATIVE_DBUSMENU, OperationKind.GTK_ACTION)
+    perm = dispatch_permission(
+        snapshot,
+        expected_epoch=expected_epoch,
+        expected_revision=expected_revision,
+        expected_lifetime=expected_lifetime,
+        expected_target=expected_target,
+        expected_adapter_epoch=expected_adapter_epoch,
+        expected_adapter_revision=expected_adapter_revision,
+        allow_native_stale_activation=allow_stale,
+        now=now,
+        max_age=max_age,
+    )
+    if not perm.allowed:
+        return perm
+    if op in (OperationKind.NATIVE_DBUSMENU, OperationKind.GTK_ACTION):
+        ok = perm.can_activate_native
+        reason = '' if ok else 'native_action_unauthorized'
+    elif op in (OperationKind.KEYBOARD_SHORTCUT, OperationKind.ACCESSIBILITY_ACTION):
+        ok = perm.can_send_input
+        reason = '' if ok else 'input_injection_unauthorized'
+    elif op is OperationKind.WINDOW_MANAGEMENT:
+        ok = perm.can_manage_window
+        reason = '' if ok else 'window_management_unauthorized'
+    elif op is OperationKind.COLD_DISCOVERY:
+        ok = perm.can_discover_cold
+        reason = '' if ok else 'cold_discovery_unauthorized'
+    else:
+        ok, reason = False, 'unknown_operation'
+    if ok:
+        return perm
+    return DispatchPermission(
+        allowed=False, state=EvidenceState.UNKNOWN, reason=reason,
+        epoch=perm.epoch, revision=perm.revision, timestamp=perm.timestamp,
     )
 
 

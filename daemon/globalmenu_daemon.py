@@ -69,12 +69,15 @@ from providers import (
     EvidenceSnapshot,
     EvidenceState,
     NONE_PROVIDER,
+    OperationKind,
     OutputPlacementEvidence,
     ProcessIdentityEvidence,
     ProviderId,
     WindowManagementEvidence,
     WorkspaceOccupancyEvidence,
+    authorize_operation,
     dispatch_permission,
+    reconcile_all,
     reconcile_evidence,
 )
 from hudsearch import HudIndex                       # noqa: E402
@@ -458,6 +461,7 @@ class GlobalMenuDaemon(object):
                 'extWorkspace': bool(caps.get('extWorkspace')),
                 'extToplevelList': bool(caps.get('extToplevelList')),
                 'toplevelList': bool(caps.get('toplevelList')),
+                'toplevelListInitialComplete': bool(caps.get('toplevelListInitialComplete')),
                 'toplevelListHealth': caps.get('toplevelListHealth', EvidenceState.UNKNOWN.value),
                 'toplevelListEpoch': caps.get('toplevelListEpoch', 0),
                 'workspaceTopology': bool(caps.get('workspaceTopology')),
@@ -1224,6 +1228,45 @@ class GlobalMenuDaemon(object):
         )
         return reconcile_evidence(proto, adap, now=now)
 
+    def reconciled_view(self, now=None):
+        """Return the unified immutable ReconciledProviderView across all sources."""
+        bridge = self.wayland
+        wlr = self.evidence_snapshot(now=now)
+        tl = bridge.toplevel_list() if (bridge is not None and hasattr(bridge, 'toplevel_list')) else None
+        ws = bridge.workspace_topology() if (bridge is not None and hasattr(bridge, 'workspace_topology')) else None
+        return reconcile_all(wlr, toplevel_list=tl, workspace_topology=ws, now=now)
+
+    def _authorize_reconciled(self, operation):
+        """Additional reconciled authorization check alongside live _guard().
+
+        Never weakens or replaces _guard(). Applies when the bridge provides
+        a real protocol EvidenceSnapshot.
+        """
+        bridge = self.wayland
+        if bridge is None or not hasattr(bridge, 'evidence_snapshot'):
+            return
+        snap = bridge.evidence_snapshot()
+        if not isinstance(snap, EvidenceSnapshot) or snap.provider.kind != 'wayland-protocol':
+            return
+        win_life = getattr(self.window, 'lifetime', None)
+        if operation in (OperationKind.NATIVE_DBUSMENU, OperationKind.GTK_ACTION):
+            # Preserve legitimate native actions when Noctalia overlays
+            # temporarily deactivate the handle; live _guard() verifies
+            # independent compositor PID identity immediately afterward.
+            require(snap.health.connected and snap.health.state is EvidenceState.KNOWN,
+                    snap.health.reason or 'provider_unhealthy')
+            require(snap.active_window.state is not EvidenceState.CONFLICT, 'focus_conflict')
+            if snap.active_window.state is EvidenceState.KNOWN:
+                perm = authorize_operation(operation, snap, expected_lifetime=win_life)
+                require(perm.allowed, perm.reason or 'unauthorized')
+            return
+        perm = authorize_operation(
+            operation,
+            snap,
+            expected_lifetime=win_life,
+        )
+        require(perm.allowed, perm.reason or 'unauthorized')
+
     def resolve(self):
         self._cancel_probe_timer()
         self._stop_events()
@@ -1959,6 +2002,9 @@ class GlobalMenuDaemon(object):
             require(old is not None, 'missing_native_action')
             require(enabled_key(self.tree_payload(reader), key), 'native_disabled')
             self.trace('action_resolved')
+            self._authorize_reconciled(
+                OperationKind.NATIVE_DBUSMENU if source == 'dbusmenu' else OperationKind.GTK_ACTION
+            )
             self._guard(self.generation, self.target, native_dispatch=True)
             accepted = reader.activate(key)
             self.trace('native_request', accepted=bool(accepted),
@@ -1978,6 +2024,10 @@ class GlobalMenuDaemon(object):
 
             if source == 'atspi':
                 require(enabled_key(self.last_tree, key))
+            self._authorize_reconciled(
+                OperationKind.ACCESSIBILITY_ACTION if (source == 'atspi' or 'accesskit' in entry)
+                else OperationKind.KEYBOARD_SHORTCUT
+            )
             if source == 'atspi' or 'accesskit' in entry:
                 require(self.config['accessibleMenus'], 'accessibility_disabled')
                 if self.access_busy:
@@ -2003,6 +2053,7 @@ class GlobalMenuDaemon(object):
             action = self.fallback.actions.get(key)
             if action:
                 if action[0] == 'window':
+                    self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT)
                     require(self.wayland.window_action(action[1], pinned=self.window), 'window_changed')
                 else:
                     self.fallback.execute(*action)
