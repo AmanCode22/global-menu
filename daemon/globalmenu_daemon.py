@@ -286,6 +286,8 @@ class GlobalMenuDaemon(object):
         self._workspace_since = None
         self._workspace_epoch = 1
         self._workspace_rev = 0
+        self._workspace_observed_at = 0.0
+        self._target_observed_at = 0.0
         self._empty_workspace = False
         self._discovery = None  # active cold-discovery metadata for the shield
         self._ipc_retries = {}
@@ -388,6 +390,7 @@ class GlobalMenuDaemon(object):
         self.wayland = WaylandBridge(on_focus=self._on_focus_changed,
                                      on_update=self._on_windows_changed,
                                      on_disconnect=self._on_wayland_disconnected,
+                                     on_topology=self._on_workspace_topology,
                                      log=self.log)
         if not self.wayland.start():
             self.wayland.stop()
@@ -452,6 +455,9 @@ class GlobalMenuDaemon(object):
                                self.wayland.manager_version >= 2),
                 'extWorkspace': bool(caps.get('extWorkspace')),
                 'extToplevelList': bool(caps.get('extToplevelList')),
+                'workspaceTopology': bool(caps.get('workspaceTopology')),
+                'workspaceTopologyHealth': caps.get('workspaceTopologyHealth', EvidenceState.UNKNOWN.value),
+                'workspaceTopologyEpoch': caps.get('workspaceTopologyEpoch', 0),
                 'workspaceAdapter': caps.get('workspaceAdapter'),
                 'capabilitySet': list(caps.get('capabilitySet', ())),
                 'providerEpoch': caps.get('epoch', 0),
@@ -525,6 +531,7 @@ class GlobalMenuDaemon(object):
         self._focused_space = None
         self._workspace_epoch = getattr(self, '_workspace_epoch', 0) + 1
         self._workspace_rev = 0
+        self._workspace_observed_at = 0.0
         self._workspace_sample = None
         self._workspace_sample_rev += 1
         self._emit_window_state()
@@ -595,6 +602,7 @@ class GlobalMenuDaemon(object):
             require(self._discovery is None)
             return
         self._workspace_rev = getattr(self, '_workspace_rev', 0) + 1
+        self._workspace_observed_at = time.monotonic()
         self._workspace_sample = None
         self._workspace_sample_rev += 1
         self._cancel_workspace_sample_timer()
@@ -670,6 +678,55 @@ class GlobalMenuDaemon(object):
             return None
         return getattr(bridge, 'workspace_provider', None)
 
+    def _has_workspace_topology(self):
+        bridge = self.wayland
+        if bridge is None or not hasattr(bridge, 'workspace_topology'):
+            return False
+        topo = bridge.workspace_topology()
+        return (topo is not None and topo.health.connected
+                and topo.health.state is EvidenceState.KNOWN)
+
+    def _on_workspace_topology(self, snapshot, delta):
+        """React to committed ext-workspace-v1 topology updates and loss.
+
+        Never infer window membership, emptiness, focused seat, PID, or shield
+        placement from topology alone. Use transitions to invalidate obsolete
+        permissions immediately (including silent switches while a launcher
+        holds focus) and reduce redundant occupancy polling.
+        """
+        if not self._ready or self._stopping:
+            return
+        ws_stream = self._workspace_event_snapshot() is not None
+        if delta.disconnected:
+            self._workspace_sample_rev += 1
+            self._workspace_sample = None
+            if not ws_stream and (self.target is not None or self.revisions or self._discovery is not None):
+                self.resolve()
+            self._emit_window_state()
+            return
+        if delta.initial:
+            # First committed snapshot suppresses periodic polling without
+            # causing a duplicate startup resolve().
+            if self._has_workspace_topology():
+                self._cancel_workspace_sample_timer()
+            return
+        if delta.active_set_changed or delta.outputs_changed:
+            self._workspace_sample_rev += 1
+            self._workspace_sample = None
+            if ws_stream:
+                # Ordered compositor stream handles active-window proof; only
+                # cancel cold discovery if its output vanished from topology.
+                if self._discovery is not None and delta.outputs_changed:
+                    output_names = {o.name for o in snapshot.outputs if o.name}
+                    if self._discovery.get('output') and self._discovery['output'] not in output_names:
+                        self._cancel_discovery('output_removed')
+                return
+            # Without an ordered compositor stream, immediately invalidate
+            # obsolete permissions even when a launcher holds keyboard focus.
+            self.resolve()
+            self._refresh_workspace_sample()
+            self._emit_window_state()
+
     def _refresh_workspace_sample(self):
         # Phase 6's ordered workspace event stream wins when available.
         # Optional occupancy queries supplement other compositors without
@@ -681,7 +738,7 @@ class GlobalMenuDaemon(object):
             self._cancel_workspace_sample_timer()
             return
         win = self.wayland.focused_window()
-        if win is not None and not win.activated:
+        if win is not None and not win.activated and not self._has_workspace_topology():
             if not self._workspace_sample_timer:
                 self._workspace_sample_timer = GLib.timeout_add(750, self._workspace_sample_tick)
         else:
@@ -1015,13 +1072,16 @@ class GlobalMenuDaemon(object):
         return False
 
     def evidence_snapshot(self, now=None):
-        """Return the current reconciled immutable EvidenceSnapshot."""
-        ts = time.monotonic() if now is None else float(now)
+        """Return the current reconciled immutable EvidenceSnapshot.
+
+        Preserves original observation timestamps and never marks adapter
+        health KNOWN solely because previously collected target data exists.
+        """
         bridge = self.wayland
         if bridge is not None and hasattr(bridge, 'evidence_snapshot'):
-            proto = bridge.evidence_snapshot(now=ts)
+            proto = bridge.evidence_snapshot(now=now)
         else:
-            proto = EvidenceSnapshot.unknown(NONE_PROVIDER, epoch=0, revision=0, timestamp=ts)
+            proto = EvidenceSnapshot.unknown(NONE_PROVIDER, epoch=0, revision=0, timestamp=0.0)
 
         ws_event = self._workspace_event_snapshot()
         sample = getattr(self, '_workspace_sample', None)
@@ -1030,85 +1090,114 @@ class GlobalMenuDaemon(object):
         if not has_adapter:
             return proto
 
+        live_stream = bool(ws_event is not None and getattr(self, '_workspace_watch', 0)
+                           and getattr(self, '_workspace_since', None) is not None)
         a_name = 'niri' if ws_event is not None else (adapter_name or 'adapter')
         a_provider = ProviderId(a_name, 'compositor-adapter', 1)
         a_epoch = getattr(self, '_workspace_epoch', 1)
         a_rev = getattr(self, '_workspace_rev', 0)
         a_caps = set()
 
+        target_ts = float(getattr(self, '_target_observed_at', 0.0) or 0.0)
+        ws_ts = float(getattr(self, '_workspace_observed_at', 0.0) or 0.0)
+        sample_ts = float(sample[3]) if (sample is not None and len(sample) >= 4) else 0.0
+        now_ts = time.monotonic() if now is None else float(now)
+
         if self.target and len(self.target) == 4 and self.target[3]:
             a_caps.add(Capability.PROCESS_IDENTITY)
             pid_ev = ProcessIdentityEvidence(
-                EvidenceState.KNOWN, a_provider, a_epoch, a_rev, ts,
+                EvidenceState.KNOWN if target_ts > 0 else EvidenceState.STALE,
+                a_provider, a_epoch, a_rev, target_ts,
                 window_id=self.target[0], app_id=self.target[1],
                 pid=self.target[2], start_time=self.target[3],
+                reason='' if target_ts > 0 else 'missing_observation_timestamp',
             )
         else:
             pid_ev = ProcessIdentityEvidence(
-                EvidenceState.UNKNOWN, a_provider, a_epoch, a_rev, ts,
+                EvidenceState.UNKNOWN, a_provider, a_epoch, a_rev, target_ts,
                 reason='process_identity_unavailable',
             )
 
-        if ws_event is not None:
+        if live_stream:
             a_caps.update((Capability.WORKSPACE_OCCUPANCY, Capability.WORKSPACE_EVENTS))
             occ_ev = WorkspaceOccupancyEvidence(
-                EvidenceState.KNOWN, a_provider, a_epoch, a_rev, ts,
+                EvidenceState.KNOWN if ws_ts > 0 else EvidenceState.STALE,
+                a_provider, a_epoch, a_rev, ws_ts,
                 empty=ws_event['active_window_id'] is None,
                 workspace_id=ws_event.get('id'),
                 output=ws_event.get('output') or None,
+                reason='' if ws_ts > 0 else 'missing_observation_timestamp',
             )
             placement_tuple = self._tracked_placement(self.target)
-            if placement_tuple:
+            if placement_tuple and self.target and len(self.target) == 4:
                 a_caps.add(Capability.OUTPUT_PLACEMENT)
                 plc_ev = OutputPlacementEvidence(
-                    EvidenceState.KNOWN, a_provider, a_epoch, a_rev, ts,
+                    EvidenceState.KNOWN if (ws_ts > 0 and target_ts > 0) else EvidenceState.STALE,
+                    a_provider, a_epoch, a_rev, min(ws_ts, target_ts) if (ws_ts > 0 and target_ts > 0) else 0.0,
                     workspace_id=placement_tuple[0], output=placement_tuple[1],
-                    window_id=self.target[0] if self.target else None,
+                    window_id=self.target[0],
+                    pid=self.target[2],
+                    start_time=self.target[3],
+                    app_id=self.target[1],
                 )
             else:
                 plc_ev = OutputPlacementEvidence(
-                    EvidenceState.UNKNOWN, a_provider, a_epoch, a_rev, ts,
+                    EvidenceState.UNKNOWN, a_provider, a_epoch, a_rev, ws_ts,
                     reason='placement_unavailable',
                 )
         elif (sample is not None and sample[:2] == (adapter_name, self._workspace_sample_rev)
-              and type(sample[2]) is bool and ts - sample[3] <= 10):
+              and type(sample[2]) is bool and sample_ts > 0 and now_ts - sample_ts <= 10):
             a_caps.add(Capability.WORKSPACE_OCCUPANCY)
             occ_ev = WorkspaceOccupancyEvidence(
-                EvidenceState.KNOWN, a_provider, a_epoch, a_rev, sample[3],
+                EvidenceState.KNOWN, a_provider, a_epoch, a_rev, sample_ts,
                 empty=sample[2],
             )
             plc_ev = OutputPlacementEvidence(
-                EvidenceState.UNSUPPORTED, a_provider, a_epoch, a_rev, ts,
+                EvidenceState.UNSUPPORTED, a_provider, a_epoch, a_rev, sample_ts,
                 reason='placement_unavailable',
             )
         else:
             occ_ev = WorkspaceOccupancyEvidence(
                 EvidenceState.STALE if sample else EvidenceState.UNKNOWN,
-                a_provider, a_epoch, a_rev, ts,
+                a_provider, a_epoch, a_rev, sample_ts or ws_ts,
                 reason='stale_occupancy' if sample else 'occupancy_unknown',
             )
             plc_ev = OutputPlacementEvidence(
-                EvidenceState.UNSUPPORTED, a_provider, a_epoch, a_rev, ts,
+                EvidenceState.UNSUPPORTED, a_provider, a_epoch, a_rev, ws_ts,
                 reason='placement_unavailable',
             )
 
-        a_caps.add(Capability.CONNECTION_HEALTH)
+        if live_stream:
+            a_caps.add(Capability.CONNECTION_HEALTH)
+            adap_health = ConnectionHealth(a_provider, a_epoch, a_rev, True, EvidenceState.KNOWN, ws_ts)
+            adap_ts = ws_ts
+        else:
+            # Do NOT mark adapter health KNOWN merely because cached target
+            # or polled sample data exists without an active stream.
+            adap_health = ConnectionHealth(
+                a_provider, a_epoch, a_rev, False, EvidenceState.UNKNOWN,
+                target_ts or sample_ts,
+                reason='polled_sample_only' if sample is not None else 'no_live_adapter_stream',
+            )
+            adap_ts = target_ts or sample_ts
+
         adap = EvidenceSnapshot(
             provider=a_provider,
             epoch=a_epoch,
             revision=a_rev,
-            timestamp=ts,
+            timestamp=adap_ts,
             seat=None,
             serial=None,
             capabilities=frozenset(a_caps),
-            health=ConnectionHealth(a_provider, a_epoch, a_rev, True, EvidenceState.KNOWN, ts),
-            active_window=ActiveWindowEvidence(EvidenceState.UNKNOWN, a_provider, a_epoch, a_rev, ts),
+            health=adap_health,
+            active_window=ActiveWindowEvidence(EvidenceState.UNKNOWN, a_provider, a_epoch, a_rev, adap_ts),
             process_identity=pid_ev,
             workspace_occupancy=occ_ev,
             output_placement=plc_ev,
-            window_management=WindowManagementEvidence(EvidenceState.UNSUPPORTED, a_provider, a_epoch, a_rev, ts),
+            window_management=WindowManagementEvidence(EvidenceState.UNSUPPORTED, a_provider, a_epoch, a_rev, adap_ts),
+            source_health=((a_provider.name, a_epoch, adap_health),),
         )
-        return reconcile_evidence(proto, adap, now=ts)
+        return reconcile_evidence(proto, adap, now=now)
 
     def resolve(self):
         self._cancel_probe_timer()
@@ -1130,6 +1219,7 @@ class GlobalMenuDaemon(object):
             self.reader.stop()
         self.reader = None
         self.target = None
+        self._target_observed_at = 0.0
         self.status = ''
         self.app_id, self.app_title = (self.wayland.focused_summary()
                                        if self.wayland and not empty else (None, None))
@@ -1185,6 +1275,7 @@ class GlobalMenuDaemon(object):
     def _bind_focus(self, token, target):
         if token == self.generation and target and target[1] == self.app_id:
             self.target = target
+            self._target_observed_at = time.monotonic()
         return False
 
     def _cache_probe(self, token, caches):
@@ -1206,8 +1297,10 @@ class GlobalMenuDaemon(object):
             gtk = None
         self.trace('probe_complete', compositor_pid=bool(target), registered_or_exported=bool(match), gtk=bool(gtk))
         self.target = target
+        self._target_observed_at = time.monotonic() if target else 0.0
         if target and target[1] != self.app_id:
             self.target = None
+            self._target_observed_at = 0.0
             return self.resolve_fallthrough()
         reader = None
         if match:
