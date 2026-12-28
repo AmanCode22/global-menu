@@ -1,0 +1,1207 @@
+"""Compositor-independent capability model, immutable evidence snapshots,
+unified optional-adapter selection, and bounded Unix socket IPC.
+
+Phase 7C.1 keeps five concerns strictly independent:
+  * window enumeration      (WindowRecord)
+  * active-window evidence  (ActiveWindowEvidence)
+  * process identity proof  (ProcessIdentityEvidence)
+  * workspace occupancy     (WorkspaceOccupancyEvidence)
+  * dispatch permission     (DispatchPermission)
+
+Output placement (OutputPlacementEvidence), window management
+(WindowManagementEvidence), and connection health (ConnectionHealth) are
+modeled separately with explicit unknown states. No compositor adapter is
+required; generic Wayland protocol evidence is preferred when sufficient.
+"""
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+MAX_IPC_BYTES = 4 * 1024 * 1024
+IPC_TIMEOUT_SEC = 2.0
+MAIN_THREAD_IPC_TIMEOUT_SEC = 0.35
+WORKER_IPC_TIMEOUT_SEC = 3.0
+DEFAULT_SNAPSHOT_MAX_AGE_SEC = 10.0
+
+PROVIDER_OVERRIDE_ENV = 'GLOBAL_MENU_FOCUS_PROVIDER'
+
+_WORKER_PROCESS = False
+_DEADLINE_LOCAL = threading.local()
+
+
+class Refused(Exception):
+    """Only fixed, non-sensitive reason strings belong here."""
+
+
+def require(condition, reason='Refresh required'):
+    if not condition:
+        raise Refused(reason)
+
+
+def set_worker_process(enabled=True):
+    """Mark a dedicated helper subprocess as allowed the worker IPC budget."""
+    global _WORKER_PROCESS
+    _WORKER_PROCESS = bool(enabled)
+
+
+def is_worker_process():
+    return _WORKER_PROCESS
+
+
+def ipc_timeout(worker_process=None):
+    worker = _WORKER_PROCESS if worker_process is None else bool(worker_process)
+    if worker or threading.current_thread() is not threading.main_thread():
+        return WORKER_IPC_TIMEOUT_SEC
+    return MAIN_THREAD_IPC_TIMEOUT_SEC
+
+
+@contextmanager
+def deadline_scope(timeout_sec):
+    """Share one monotonic deadline across nested IPC calls on the same thread."""
+    proposed = time.monotonic() + float(timeout_sec)
+    prev = getattr(_DEADLINE_LOCAL, 'deadline', None)
+    _DEADLINE_LOCAL.deadline = proposed if prev is None else min(prev, proposed)
+    try:
+        yield _DEADLINE_LOCAL.deadline
+    finally:
+        _DEADLINE_LOCAL.deadline = prev
+
+
+def current_deadline(timeout_sec=None):
+    scoped = getattr(_DEADLINE_LOCAL, 'deadline', None)
+    if scoped is not None:
+        return scoped
+    span = ipc_timeout() if timeout_sec is None else float(timeout_sec)
+    return time.monotonic() + span
+
+
+def remaining_timeout(deadline, label='ipc'):
+    left = deadline - time.monotonic()
+    require(left > 0, 'ipc_unavailable')
+    return left
+
+
+# ----------------------------------------------------------------- taxonomy
+
+
+class EvidenceState(str, Enum):
+    KNOWN = 'known'
+    UNKNOWN = 'unknown'
+    UNSUPPORTED = 'unsupported'
+    STALE = 'stale'
+    CONFLICT = 'conflict'
+    DISCONNECTED = 'disconnected'
+
+
+class Capability(str, Enum):
+    WINDOW_ENUMERATION = 'window_enumeration'
+    ACTIVE_WINDOW = 'active_window'
+    PROCESS_IDENTITY = 'process_identity'
+    WORKSPACE_OCCUPANCY = 'workspace_occupancy'
+    OUTPUT_PLACEMENT = 'output_placement'
+    WINDOW_MANAGEMENT = 'window_management'
+    FULLSCREEN = 'fullscreen'
+    WORKSPACE_EVENTS = 'workspace_events'
+    TOPLEVEL_LIST = 'toplevel_list'
+    CONNECTION_HEALTH = 'connection_health'
+
+
+# -------------------------------------------------------- immutable records
+
+
+@dataclass(frozen=True)
+class ProviderId:
+    name: str
+    kind: str  # 'wayland-protocol' | 'compositor-adapter' | 'reconciled' | 'none'
+    version: int = 0
+
+
+NONE_PROVIDER = ProviderId('none', 'none', 0)
+
+
+@dataclass(frozen=True)
+class ObjectLifetime:
+    """Monotonic identity distinguishing recycled numeric compositor handles."""
+    provider: str
+    epoch: int
+    handle: int
+    generation: int
+
+    def matches(self, other):
+        return (isinstance(other, ObjectLifetime)
+                and self.provider == other.provider
+                and self.epoch == other.epoch
+                and self.handle == other.handle
+                and self.generation == other.generation)
+
+
+@dataclass(frozen=True)
+class ConnectionHealth:
+    provider: ProviderId
+    epoch: int
+    revision: int
+    connected: bool
+    state: EvidenceState
+    timestamp: float
+    reason: str = ''
+
+
+@dataclass(frozen=True)
+class WindowRecord:
+    """Enumerated window entry. Grants no focus, PID, workspace, or action rights."""
+    lifetime: ObjectLifetime
+    provider: ProviderId
+    app_id: str | None = None
+    title: str | None = field(default=None, repr=False)
+    activated: bool | None = None
+    maximized: bool | None = None
+    minimized: bool | None = None
+    fullscreen: bool | None = None
+    outputs: frozenset = frozenset()
+    output_state: EvidenceState = EvidenceState.UNKNOWN
+    timestamp: float = 0.0
+
+
+@dataclass(frozen=True)
+class ActiveWindowEvidence:
+    """Active-window evidence alone never proves PID or grants dispatch."""
+    state: EvidenceState
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    lifetime: ObjectLifetime | None = None
+    app_id: str | None = None
+    title: str | None = field(default=None, repr=False)
+    seat: str | None = None
+    serial: int | None = None
+    reason: str = ''
+
+
+@dataclass(frozen=True)
+class ProcessIdentityEvidence:
+    """Verified host PID + /proc/<pid>/stat start-time proof from an adapter."""
+    state: EvidenceState
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    window_id: int | None = None
+    app_id: str | None = None
+    pid: int | None = None
+    start_time: str = ''
+    lifetime: ObjectLifetime | None = None
+    unique_window: bool | None = None
+    reason: str = ''
+
+    def as_target(self):
+        if (self.state is not EvidenceState.KNOWN
+                or type(self.window_id) is not int or self.window_id <= 0
+                or not isinstance(self.app_id, str) or not self.app_id.strip()
+                or type(self.pid) is not int or self.pid <= 0
+                or not isinstance(self.start_time, str) or not self.start_time):
+            return None
+        return (self.window_id, self.app_id, self.pid, self.start_time)
+
+
+@dataclass(frozen=True)
+class WorkspaceOccupancyEvidence:
+    """Occupancy never grants focus, process identity, or action permission."""
+    state: EvidenceState
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    empty: bool | None = None
+    target_present: bool | None = None
+    workspace_id: str | int | None = None
+    output: str | None = None
+    group_id: str | None = None
+    reason: str = ''
+
+
+@dataclass(frozen=True)
+class OutputPlacementEvidence:
+    """Verified workspace + output placement required for mandatory shields."""
+    state: EvidenceState
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    workspace_id: str | int | None = None
+    output: str | None = None
+    window_id: int | None = None
+    reason: str = ''
+
+    def as_tuple(self):
+        if (self.state is not EvidenceState.KNOWN
+                or self.workspace_id is None
+                or not isinstance(self.output, str) or not self.output):
+            return None
+        return (self.workspace_id, self.output)
+
+
+@dataclass(frozen=True)
+class WindowManagementEvidence:
+    """Explicit actions advertised by a window-management provider."""
+    state: EvidenceState
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    lifetime: ObjectLifetime | None = None
+    supported_actions: frozenset = frozenset()
+    reason: str = ''
+
+
+@dataclass(frozen=True)
+class DispatchPermission:
+    """Derived authorization decision, kept strictly separate from evidence."""
+    allowed: bool
+    state: EvidenceState
+    reason: str
+    epoch: int
+    revision: int
+    timestamp: float
+    can_activate_native: bool = False
+    can_send_input: bool = False
+    can_discover_cold: bool = False
+    can_manage_window: bool = False
+
+
+@dataclass(frozen=True)
+class EvidenceSnapshot:
+    """Immutable, epoch- and revision-bound provider evidence snapshot."""
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    seat: str | None
+    serial: int | None
+    capabilities: frozenset
+    health: ConnectionHealth
+    active_window: ActiveWindowEvidence
+    process_identity: ProcessIdentityEvidence
+    workspace_occupancy: WorkspaceOccupancyEvidence
+    output_placement: OutputPlacementEvidence
+    window_management: WindowManagementEvidence
+    windows: tuple = ()
+    reason: str = ''
+
+    def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+        if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        age = current - self.timestamp
+        return 0 <= age <= max_age if age >= -0.001 else False
+
+    def matches_epoch(self, epoch, revision=None):
+        if self.epoch != epoch:
+            return False
+        if revision is not None and self.revision != revision:
+            return False
+        return True
+
+    @classmethod
+    def unknown(cls, provider=NONE_PROVIDER, epoch=0, revision=0, *,
+                health_state=EvidenceState.UNKNOWN, connected=False,
+                capabilities=frozenset(), reason='', timestamp=None):
+        ts = time.monotonic() if timestamp is None else float(timestamp)
+        ev_state = (EvidenceState.DISCONNECTED if health_state is EvidenceState.DISCONNECTED
+                    else EvidenceState.UNKNOWN)
+        return cls(
+            provider=provider,
+            epoch=epoch,
+            revision=revision,
+            timestamp=ts,
+            seat=None,
+            serial=None,
+            capabilities=frozenset(capabilities),
+            health=ConnectionHealth(provider, epoch, revision, connected, health_state, ts, reason),
+            active_window=ActiveWindowEvidence(ev_state, provider, epoch, revision, ts, reason=reason),
+            process_identity=ProcessIdentityEvidence(EvidenceState.UNSUPPORTED, provider, epoch, revision, ts, reason=reason),
+            workspace_occupancy=WorkspaceOccupancyEvidence(EvidenceState.UNSUPPORTED, provider, epoch, revision, ts, reason=reason),
+            output_placement=OutputPlacementEvidence(EvidenceState.UNSUPPORTED, provider, epoch, revision, ts, reason=reason),
+            window_management=WindowManagementEvidence(EvidenceState.UNSUPPORTED, provider, epoch, revision, ts, reason=reason),
+            windows=(),
+            reason=reason,
+        )
+
+
+# ---------------------------------------------- epoch and lifetime tracking
+
+
+class EpochTracker:
+    """Thread-safe connection epoch and snapshot revision counter."""
+
+    def __init__(self, initial_epoch=1):
+        self._lock = threading.Lock()
+        self._epoch = int(initial_epoch)
+        self._revision = 0
+
+    @property
+    def epoch(self):
+        with self._lock:
+            return self._epoch
+
+    @property
+    def revision(self):
+        with self._lock:
+            return self._revision
+
+    def next_revision(self):
+        with self._lock:
+            self._revision += 1
+            return self._epoch, self._revision
+
+    def next_epoch(self):
+        with self._lock:
+            self._epoch += 1
+            self._revision = 0
+            return self._epoch
+
+
+class LifetimeTable:
+    """Tracks live ObjectLifetime records so recycled numeric IDs never alias."""
+
+    def __init__(self, provider, epoch=1):
+        self._lock = threading.Lock()
+        self._provider = provider
+        self._epoch = int(epoch)
+        self._seq = 0
+        self._live = {}
+
+    def reset(self, epoch):
+        with self._lock:
+            self._epoch = int(epoch)
+            self._live.clear()
+
+    def register(self, handle):
+        with self._lock:
+            self._seq += 1
+            lifetime = ObjectLifetime(self._provider, self._epoch, int(handle), self._seq)
+            self._live[int(handle)] = lifetime
+            return lifetime
+
+    def get(self, handle):
+        with self._lock:
+            return self._live.get(int(handle))
+
+    def retire(self, handle):
+        with self._lock:
+            return self._live.pop(int(handle), None)
+
+    def is_live(self, lifetime):
+        if not isinstance(lifetime, ObjectLifetime):
+            return False
+        with self._lock:
+            if lifetime.provider != self._provider or lifetime.epoch != self._epoch:
+                return False
+            current = self._live.get(lifetime.handle)
+            return current is not None and current.matches(lifetime)
+
+
+# -------------------------------------- conservative reconciliation & guard
+
+
+def _evidence_fresh(ev, now, max_age):
+    if ev.state is not EvidenceState.KNOWN:
+        return False
+    age = now - ev.timestamp
+    return age >= -0.001 and age <= max_age
+
+
+def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
+                       now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+    """Conservatively combine independent protocol and optional-adapter evidence.
+
+    Rules:
+      * Prefer fresh, KNOWN generic protocol evidence for every supported fact.
+      * Never join records solely on matching (app_id, title).
+      * Detect and surface conflicting focus or app/process mismatches instead
+        of guessing a winner.
+      * Never inflate capabilities beyond what live, healthy sources provide.
+    """
+    current = time.monotonic() if now is None else float(now)
+    if protocol_snapshot is None:
+        return (adapter_snapshot if adapter_snapshot is not None
+                else EvidenceSnapshot.unknown(reason='no_provider'))
+
+    proto_ok = protocol_snapshot.is_fresh(current, max_age)
+    adap_ok = (adapter_snapshot is not None
+               and adapter_snapshot.is_fresh(current, max_age))
+    epoch = protocol_snapshot.epoch
+    revision = protocol_snapshot.revision
+
+    if not proto_ok and not adap_ok:
+        state = (EvidenceState.DISCONNECTED
+                 if protocol_snapshot.health.state is EvidenceState.DISCONNECTED
+                 else EvidenceState.STALE)
+        return EvidenceSnapshot.unknown(
+            provider=protocol_snapshot.provider,
+            epoch=epoch,
+            revision=revision,
+            health_state=state,
+            connected=protocol_snapshot.health.connected,
+            capabilities=frozenset(),
+            reason=protocol_snapshot.reason or 'stale_snapshot',
+            timestamp=current,
+        )
+
+    # Active window: prefer fresh generic protocol evidence; detect conflict.
+    p_act = protocol_snapshot.active_window
+    a_act = adapter_snapshot.active_window if adap_ok else None
+    p_act_known = proto_ok and _evidence_fresh(p_act, current, max_age)
+    a_act_known = a_act is not None and _evidence_fresh(a_act, current, max_age)
+    if p_act_known and a_act_known:
+        if p_act.app_id and a_act.app_id and p_act.app_id != a_act.app_id:
+            active_window = ActiveWindowEvidence(
+                EvidenceState.CONFLICT,
+                ProviderId('reconciled', 'reconciled', 1),
+                epoch, revision, current,
+                reason='focus_conflict',
+            )
+        else:
+            active_window = p_act
+    elif p_act_known:
+        active_window = p_act
+    elif a_act_known and p_act.state in (EvidenceState.UNKNOWN, EvidenceState.UNSUPPORTED, EvidenceState.STALE):
+        # Supplementary adapter focus does not fabricate protocol lifetime/seat.
+        active_window = a_act
+    else:
+        active_window = p_act if proto_ok else ActiveWindowEvidence(
+            EvidenceState.STALE, protocol_snapshot.provider, epoch, revision, current, reason='stale_snapshot')
+
+    # Process identity: generic protocols do not supply PIDs. Require adapter
+    # proof that agrees with any known active-window app_id.
+    a_pid = adapter_snapshot.process_identity if adap_ok else None
+    if a_pid is not None and _evidence_fresh(a_pid, current, max_age):
+        if (active_window.state is EvidenceState.KNOWN and active_window.app_id
+                and a_pid.app_id and active_window.app_id != a_pid.app_id):
+            process_identity = ProcessIdentityEvidence(
+                EvidenceState.CONFLICT, a_pid.provider, a_pid.epoch, a_pid.revision,
+                current, reason='process_app_mismatch',
+            )
+        elif active_window.state is EvidenceState.CONFLICT:
+            process_identity = ProcessIdentityEvidence(
+                EvidenceState.CONFLICT, a_pid.provider, a_pid.epoch, a_pid.revision,
+                current, reason='focus_conflict',
+            )
+        else:
+            process_identity = a_pid
+    elif a_pid is not None:
+        process_identity = a_pid
+    else:
+        process_identity = protocol_snapshot.process_identity
+
+    # Workspace occupancy: prefer fresh protocol evidence, then fresh adapter.
+    p_occ = protocol_snapshot.workspace_occupancy
+    a_occ = adapter_snapshot.workspace_occupancy if adap_ok else None
+    if proto_ok and _evidence_fresh(p_occ, current, max_age):
+        occupancy = p_occ
+    elif a_occ is not None and _evidence_fresh(a_occ, current, max_age):
+        occupancy = a_occ
+    elif a_occ is not None and a_occ.state in (EvidenceState.STALE, EvidenceState.CONFLICT, EvidenceState.UNKNOWN):
+        occupancy = a_occ
+    else:
+        occupancy = p_occ
+
+    # Output placement: prefer fresh protocol placement, else fresh adapter.
+    p_plc = protocol_snapshot.output_placement
+    a_plc = adapter_snapshot.output_placement if adap_ok else None
+    if proto_ok and _evidence_fresh(p_plc, current, max_age) and p_plc.as_tuple() is not None:
+        placement = p_plc
+    elif a_plc is not None and _evidence_fresh(a_plc, current, max_age) and a_plc.as_tuple() is not None:
+        placement = a_plc
+    elif a_plc is not None and a_plc.state in (EvidenceState.CONFLICT, EvidenceState.STALE, EvidenceState.UNKNOWN):
+        placement = a_plc
+    else:
+        placement = p_plc
+
+    # Window management: strictly from a protocol/provider that actually supports it.
+    p_wm = protocol_snapshot.window_management
+    a_wm = adapter_snapshot.window_management if adap_ok else None
+    if proto_ok and _evidence_fresh(p_wm, current, max_age):
+        window_management = p_wm
+    elif a_wm is not None and _evidence_fresh(a_wm, current, max_age):
+        window_management = a_wm
+    else:
+        window_management = p_wm
+
+    caps = set()
+    if proto_ok:
+        caps.update(protocol_snapshot.capabilities)
+    if adap_ok:
+        caps.update(adapter_snapshot.capabilities)
+    if process_identity.state is not EvidenceState.KNOWN:
+        caps.discard(Capability.PROCESS_IDENTITY)
+    if placement.state is not EvidenceState.KNOWN or placement.as_tuple() is None:
+        caps.discard(Capability.OUTPUT_PLACEMENT)
+    if window_management.state is not EvidenceState.KNOWN or not window_management.supported_actions:
+        caps.discard(Capability.WINDOW_MANAGEMENT)
+
+    health = (protocol_snapshot.health if proto_ok
+              else adapter_snapshot.health)
+
+    return EvidenceSnapshot(
+        provider=ProviderId('reconciled', 'reconciled', 1) if adap_ok else protocol_snapshot.provider,
+        epoch=epoch,
+        revision=revision,
+        timestamp=current,
+        seat=active_window.seat,
+        serial=active_window.serial,
+        capabilities=frozenset(caps),
+        health=health,
+        active_window=active_window,
+        process_identity=process_identity,
+        workspace_occupancy=occupancy,
+        output_placement=placement,
+        window_management=window_management,
+        windows=protocol_snapshot.windows if proto_ok else (),
+        reason=active_window.reason or process_identity.reason or '',
+    )
+
+
+def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None,
+                        expected_lifetime=None, expected_target=None,
+                        allow_native_stale_activation=False,
+                        now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+    """Derive explicit dispatch permissions from an immutable EvidenceSnapshot."""
+    current = time.monotonic() if now is None else float(now)
+
+    def deny(state, reason):
+        return DispatchPermission(
+            allowed=False, state=state, reason=reason,
+            epoch=snapshot.epoch if snapshot else 0,
+            revision=snapshot.revision if snapshot else 0,
+            timestamp=current,
+        )
+
+    if snapshot is None:
+        return deny(EvidenceState.UNKNOWN, 'no_provider')
+    if not snapshot.health.connected or snapshot.health.state is EvidenceState.DISCONNECTED:
+        return deny(EvidenceState.DISCONNECTED, 'provider_disconnected')
+    if snapshot.health.state is not EvidenceState.KNOWN:
+        return deny(snapshot.health.state, snapshot.health.reason or 'provider_unhealthy')
+    if expected_epoch is not None and snapshot.epoch != expected_epoch:
+        return deny(EvidenceState.STALE, 'epoch_changed')
+    if expected_revision is not None and snapshot.revision != expected_revision:
+        return deny(EvidenceState.STALE, 'revision_changed')
+    if not snapshot.is_fresh(current, max_age):
+        return deny(EvidenceState.STALE, 'stale_snapshot')
+
+    act = snapshot.active_window
+    pid_ev = snapshot.process_identity
+    occ = snapshot.workspace_occupancy
+    plc = snapshot.output_placement
+    wm = snapshot.window_management
+
+    if act.state is EvidenceState.CONFLICT:
+        return deny(EvidenceState.CONFLICT, act.reason or 'focus_conflict')
+    if pid_ev.state is EvidenceState.CONFLICT:
+        return deny(EvidenceState.CONFLICT, pid_ev.reason or 'process_conflict')
+    if occ.state is EvidenceState.KNOWN and occ.empty is True:
+        return deny(EvidenceState.UNKNOWN, 'empty_workspace')
+
+    if expected_lifetime is not None:
+        if act.lifetime is None or not act.lifetime.matches(expected_lifetime):
+            return deny(EvidenceState.STALE, 'handle_changed')
+
+    target_ok = True
+    if expected_target is not None:
+        live_target = pid_ev.as_target()
+        if live_target is None:
+            return deny(EvidenceState.UNKNOWN, 'process_identity_unavailable')
+        if tuple(live_target) != tuple(expected_target):
+            return deny(EvidenceState.CONFLICT, 'target_changed')
+        target_ok = True
+
+    active_ok = act.state is EvidenceState.KNOWN
+    can_native = target_ok and (active_ok or (
+        allow_native_stale_activation and pid_ev.as_target() is not None))
+    can_input = active_ok and (expected_target is None or target_ok)
+    can_cold = (active_ok and pid_ev.as_target() is not None
+                and pid_ev.unique_window is True
+                and plc.state is EvidenceState.KNOWN and plc.as_tuple() is not None)
+    can_manage = (wm.state is EvidenceState.KNOWN and bool(wm.supported_actions)
+                  and (expected_lifetime is None
+                       or (wm.lifetime is not None and wm.lifetime.matches(expected_lifetime))))
+
+    allowed = can_native or can_input or can_cold or can_manage
+    if not allowed:
+        return deny(EvidenceState.UNKNOWN, act.reason or 'inactive')
+    return DispatchPermission(
+        allowed=True,
+        state=EvidenceState.KNOWN,
+        reason='',
+        epoch=snapshot.epoch,
+        revision=snapshot.revision,
+        timestamp=current,
+        can_activate_native=can_native,
+        can_send_input=can_input,
+        can_discover_cold=can_cold,
+        can_manage_window=can_manage,
+    )
+
+
+# -------------------------------------------- bounded Unix socket IPC layer
+
+
+def _decode_json(raw):
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise Refused('ipc_unavailable')
+
+
+def unix_request_line(path, payload, *, deadline=None, limit=MAX_IPC_BYTES,
+                      require_newline=True):
+    """Send one JSON-line request over a Unix socket with bounded time and size."""
+    dl = current_deadline() if deadline is None else deadline
+    raw_req = (json.dumps(payload) + '\n').encode('utf-8')
+    reply = bytearray()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(remaining_timeout(dl, 'unix-line'))
+        client.connect(path)
+        client.settimeout(remaining_timeout(dl, 'unix-line'))
+        client.sendall(raw_req)
+        while b'\n' not in reply:
+            require(len(reply) < limit, 'ipc_unavailable')
+            client.settimeout(remaining_timeout(dl, 'unix-line'))
+            chunk = client.recv(min(65536, limit - len(reply)))
+            if not chunk:
+                require(not require_newline and reply, 'ipc_unavailable')
+                break
+            reply.extend(chunk)
+    line = bytes(reply).split(b'\n', 1)[0]
+    require(bool(line), 'ipc_unavailable')
+    return _decode_json(line)
+
+
+def unix_request_i3(path, msg_type, *, deadline=None, limit=MAX_IPC_BYTES):
+    """Sway/i3 binary framed IPC request with strict header and size checks."""
+    dl = current_deadline() if deadline is None else deadline
+    header = b'i3-ipc' + struct.pack('<II', 0, int(msg_type))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(remaining_timeout(dl, 'sway'))
+        client.connect(path)
+        client.settimeout(remaining_timeout(dl, 'sway'))
+        client.sendall(header)
+        resp_hdr = bytearray()
+        while len(resp_hdr) < 14:
+            client.settimeout(remaining_timeout(dl, 'sway'))
+            chunk = client.recv(14 - len(resp_hdr))
+            require(chunk, 'ipc_unavailable')
+            resp_hdr.extend(chunk)
+        require(bytes(resp_hdr).startswith(b'i3-ipc'), 'ipc_unavailable')
+        length, _resp_type = struct.unpack_from('<II', resp_hdr, 6)
+        require(length <= limit, 'ipc_unavailable')
+        body = bytearray()
+        while len(body) < length:
+            client.settimeout(remaining_timeout(dl, 'sway'))
+            chunk = client.recv(min(65536, length - len(body)))
+            require(chunk, 'ipc_unavailable')
+            body.extend(chunk)
+    return _decode_json(bytes(body))
+
+
+def unix_request_eof(path, payload, *, deadline=None, limit=MAX_IPC_BYTES):
+    """Send a UTF-8 command and read a bounded JSON response until EOF."""
+    dl = current_deadline() if deadline is None else deadline
+    buf = bytearray()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(remaining_timeout(dl, 'hyprland'))
+        client.connect(path)
+        client.settimeout(remaining_timeout(dl, 'hyprland'))
+        client.sendall(payload.encode('utf-8'))
+        while True:
+            require(len(buf) < limit, 'ipc_unavailable')
+            client.settimeout(remaining_timeout(dl, 'hyprland'))
+            chunk = client.recv(min(65536, limit - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    require(bool(buf), 'ipc_unavailable')
+    return _decode_json(bytes(buf))
+
+
+def parse_niri_reply(value, request, *, strict=True):
+    """Validate a Niri IPC JSON envelope and return the requested Ok payload."""
+    require(isinstance(value, dict) and 'Err' not in value, 'ipc_unavailable')
+    ok = value.get('Ok')
+    if strict:
+        require(isinstance(ok, dict) and request in ok, 'ipc_unavailable')
+        return ok[request]
+    require('Ok' in value, 'ipc_unavailable')
+    if isinstance(ok, dict) and request in ok:
+        return ok[request]
+    return ok
+
+
+def niri_ipc_request(path, request, *, deadline=None, worker_process=None,
+                     strict=True, limit=MAX_IPC_BYTES):
+    dl = current_deadline(ipc_timeout(worker_process)) if deadline is None else deadline
+    value = unix_request_line(path, request, deadline=dl, limit=limit,
+                              require_newline=True)
+    return parse_niri_reply(value, request, strict=strict)
+
+
+def sway_ipc_request(path, msg_type, *, deadline=None, limit=MAX_IPC_BYTES):
+    dl = current_deadline(IPC_TIMEOUT_SEC) if deadline is None else deadline
+    return unix_request_i3(path, msg_type, deadline=dl, limit=limit)
+
+
+def hyprland_ipc_request(path, request, *, deadline=None, limit=MAX_IPC_BYTES):
+    dl = current_deadline(IPC_TIMEOUT_SEC) if deadline is None else deadline
+    return unix_request_eof(path, request, deadline=dl, limit=limit)
+
+
+def hyprland_address(row):
+    try:
+        address = row.get('address', '') if isinstance(row, dict) else ''
+        return int(address, 16) if isinstance(address, str) and address.startswith('0x') else None
+    except ValueError:
+        return None
+
+
+def sway_nodes(tree):
+    require(isinstance(tree, dict), 'ipc_unavailable')
+    stack = [tree]
+    seen = 0
+    while stack:
+        row = stack.pop()
+        require(isinstance(row, dict), 'ipc_unavailable')
+        seen += 1
+        require(seen <= 10000, 'ipc_unavailable')
+        yield row
+        for field_name in ('nodes', 'floating_nodes'):
+            children = row.get(field_name, [])
+            require(isinstance(children, list), 'ipc_unavailable')
+            stack.extend(children)
+
+
+def _node_children(node):
+    nodes = node.get('nodes')
+    floating = node.get('floating_nodes')
+    out = []
+    if isinstance(nodes, list):
+        out.extend(nodes)
+    if isinstance(floating, list):
+        out.extend(floating)
+    return out
+
+
+# ----------------------------------------- occupancy pure evaluator helpers
+
+
+def _target_result(empty, all_windows, visible_windows, target, identity):
+    """Return occupancy and uniquely matched target membership, if requested.
+
+    Titles and app IDs are only usable together and must match exactly across
+    both protocol views. Ambiguous/missing identity is never authorization.
+    """
+    if target is None or empty is None:
+        return empty
+    if not all(isinstance(value, str) and value for value in target):
+        return empty, False
+    matches = [row for row in all_windows if identity(row) == target]
+    return empty, len(matches) == 1 and any(row is matches[0] for row in visible_windows)
+
+
+def umbriel_desktop(windows, workspaces, target=None):
+    if (not isinstance(windows, list) or not isinstance(workspaces, list) or
+            not all(isinstance(row, dict) for row in windows + workspaces)):
+        return None
+    focused_rows = [w for w in workspaces if w.get('focused') is True]
+    focused = focused_rows[0] if len(focused_rows) == 1 else None
+    if focused is None:
+        return None
+    visible = [win for win in windows
+               if not win.get('minimized') and not win.get('scratchpad')
+               and (win.get('workspace') == focused.get('id') or (
+                   win.get('pinned') and win.get('output') == focused.get('output')))]
+    return _target_result(not visible, windows, visible, target,
+                          lambda row: (row.get('app_id'), row.get('title')))
+
+
+def niri_desktop(windows, workspaces, target=None):
+    if (not isinstance(windows, list) or not isinstance(workspaces, list) or
+            not all(isinstance(row, dict) for row in windows + workspaces)):
+        return None
+    focused_rows = [w for w in workspaces if w.get('is_focused') is True]
+    focused = focused_rows[0] if len(focused_rows) == 1 else None
+    if focused is None:
+        return None
+    ws_id = focused.get('id')
+    visible = [win for win in windows if win.get('workspace_id') == ws_id]
+    return _target_result(not visible, windows, visible, target,
+                          lambda row: (row.get('app_id'), row.get('title')))
+
+
+def sway_desktop(tree, target=None):
+    if not isinstance(tree, dict):
+        return None
+    focused_ws = []
+
+    def _node_has_focus(node):
+        if not isinstance(node, dict):
+            return False
+        if node.get('focused') is True:
+            return True
+        return any(_node_has_focus(c) for c in _node_children(node))
+
+    def walk(node):
+        if not isinstance(node, dict):
+            return
+        if node.get('type') == 'workspace':
+            if node.get('focused') is True or any(_node_has_focus(c) for c in _node_children(node)):
+                focused_ws.append(node)
+            return
+        for child in _node_children(node):
+            walk(child)
+
+    walk(tree)
+    if len(focused_ws) != 1:
+        return None
+    empty = not _node_children(focused_ws[0])
+    if target is None:
+        return empty
+
+    def leaves(node):
+        if not isinstance(node, dict):
+            return []
+        children = _node_children(node)
+        if children:
+            return [leaf for child in children for leaf in leaves(child)]
+        return [node] if node.get('type') in ('con', 'floating_con') else []
+
+    return _target_result(empty, leaves(tree), leaves(focused_ws[0]), target,
+                          lambda row: (row.get('app_id'), row.get('name')))
+
+
+def hyprland_desktop(active_ws, clients, target=None):
+    if not isinstance(active_ws, dict) or not isinstance(active_ws.get('id'), int):
+        return None
+    if not isinstance(clients, list) or not all(isinstance(c, dict) for c in clients):
+        return None
+    ws_id = active_ws['id']
+    monitor_id = active_ws.get('monitorID')
+    visible = []
+    for client in clients:
+        if client.get('mapped', True) is False or client.get('hidden', False) is True:
+            continue
+        if client.get('pinned') is True and monitor_id is not None and client.get('monitor') == monitor_id:
+            visible.append(client)
+            continue
+        ws = client.get('workspace')
+        if isinstance(ws, dict) and ws.get('id') == ws_id:
+            visible.append(client)
+    return _target_result(not visible, clients, visible, target,
+                          lambda row: (row.get('class'), row.get('title')))
+
+
+# ------------------------------------ unified adapter registry & selection
+
+
+@dataclass(frozen=True)
+class AdapterSpec:
+    name: str
+    env_var: str | None
+    capabilities: frozenset
+    desktop_name: str | None = None
+    cli_binary: str | None = None
+
+
+ADAPTER_SPECS = {
+    'niri': AdapterSpec(
+        name='niri',
+        env_var='NIRI_SOCKET',
+        capabilities=frozenset({
+            Capability.WINDOW_ENUMERATION,
+            Capability.ACTIVE_WINDOW,
+            Capability.PROCESS_IDENTITY,
+            Capability.WORKSPACE_OCCUPANCY,
+            Capability.OUTPUT_PLACEMENT,
+            Capability.WORKSPACE_EVENTS,
+            Capability.CONNECTION_HEALTH,
+        }),
+    ),
+    'hyprland': AdapterSpec(
+        name='hyprland',
+        env_var='HYPRLAND_INSTANCE_SIGNATURE',
+        capabilities=frozenset({
+            Capability.WINDOW_ENUMERATION,
+            Capability.ACTIVE_WINDOW,
+            Capability.PROCESS_IDENTITY,
+            Capability.WORKSPACE_OCCUPANCY,
+            Capability.CONNECTION_HEALTH,
+        }),
+    ),
+    'sway': AdapterSpec(
+        name='sway',
+        env_var='SWAYSOCK',
+        capabilities=frozenset({
+            Capability.WINDOW_ENUMERATION,
+            Capability.ACTIVE_WINDOW,
+            Capability.PROCESS_IDENTITY,
+            Capability.WORKSPACE_OCCUPANCY,
+            Capability.CONNECTION_HEALTH,
+        }),
+    ),
+    'umbriel': AdapterSpec(
+        name='umbriel',
+        env_var=None,
+        desktop_name='umbriel',
+        cli_binary='umbriel',
+        capabilities=frozenset({
+            Capability.WORKSPACE_OCCUPANCY,
+            Capability.WINDOW_MANAGEMENT,
+        }),
+    ),
+}
+
+FOCUS_ADAPTER_ENV = {
+    name: spec.env_var
+    for name, spec in ADAPTER_SPECS.items()
+    if Capability.PROCESS_IDENTITY in spec.capabilities and spec.env_var
+}
+
+
+def hyprland_socket_path(sig=None, env=None, exists=os.path.exists):
+    environ = os.environ if env is None else env
+    instance = environ.get('HYPRLAND_INSTANCE_SIGNATURE') if sig is None else sig
+    if not instance:
+        return None
+    runtime = environ.get('XDG_RUNTIME_DIR')
+    candidates = []
+    if runtime:
+        candidates.append(os.path.join(runtime, 'hypr', instance, '.socket.sock'))
+    candidates.append(os.path.join('/tmp', 'hypr', instance, '.socket.sock'))
+    return next((p for p in candidates if exists(p)), None)
+
+
+def is_umbriel(env=None, which=None):
+    environ = os.environ if env is None else env
+    finder = shutil.which if which is None else which
+    desktops = environ.get('XDG_CURRENT_DESKTOP', '').lower().split(':')
+    return 'umbriel' in desktops and finder('umbriel') is not None
+
+
+def _adapter_present(spec, environ, exists, require_exists, which):
+    if spec.name == 'umbriel':
+        return is_umbriel(env=environ, which=which)
+    raw = environ.get(spec.env_var) if spec.env_var else None
+    if not raw:
+        return False
+    if not require_exists:
+        return True
+    if spec.name == 'hyprland':
+        return hyprland_socket_path(raw, env=environ, exists=exists) is not None
+    return bool(exists(raw))
+
+
+def select_adapter(capability=None, *, env=None, exists=os.path.exists,
+                   require_exists=False, strict=False, which=None,
+                   require_present_on_override=None):
+    """Select the single unambiguous optional adapter for the requested capability.
+
+    When strict=True (used by process-identity/focus proof), ambiguous live
+    providers or an invalid explicit override raise Refused('ipc_unavailable').
+    When strict=False (used by supplementary occupancy queries), they return
+    None so callers degrade cleanly to universal protocol evidence.
+    """
+    environ = os.environ if env is None else env
+    candidates = [
+        spec for spec in ADAPTER_SPECS.values()
+        if capability is None or capability in spec.capabilities
+    ]
+    by_name = {spec.name: spec for spec in candidates}
+    must_exist_override = strict if require_present_on_override is None else bool(require_present_on_override)
+
+    requested = environ.get(PROVIDER_OVERRIDE_ENV)
+    if requested:
+        spec = by_name.get(requested)
+        if spec is None:
+            if strict:
+                raise Refused('ipc_unavailable')
+            return None
+        if must_exist_override and not _adapter_present(spec, environ, exists, require_exists, which):
+            if strict:
+                raise Refused('ipc_unavailable')
+            return None
+        return spec.name
+
+    active = [
+        spec.name for spec in candidates
+        if _adapter_present(spec, environ, exists, require_exists, which)
+    ]
+    if len(active) > 1:
+        if strict:
+            raise Refused('ipc_unavailable')
+        return None
+    return active[0] if active else None
+
+
+# ----------------------------------------- capability-based adapter classes
+
+
+class CompositorAdapter:
+    """Common interface for optional compositor-specific evidence adapters.
+
+    Subclasses advertise only verified capabilities and return explicit
+    unknown/unsupported states for anything they cannot prove.
+    """
+    spec = AdapterSpec('none', None, frozenset())
+
+    def __init__(self, env=None, exists=os.path.exists):
+        self._env = env
+        self._exists = exists
+
+    @property
+    def name(self):
+        return self.spec.name
+
+    @property
+    def provider_id(self):
+        return ProviderId(self.spec.name, 'compositor-adapter', 1)
+
+    def capabilities(self):
+        return self.spec.capabilities
+
+    def supports(self, capability):
+        return capability in self.spec.capabilities
+
+    def _environ(self):
+        return os.environ if self._env is None else self._env
+
+    def query_occupancy(self, target=None, deadline=None):
+        return None
+
+    def query_placement(self, target, deadline=None):
+        return None, ''
+
+
+class NiriAdapter(CompositorAdapter):
+    spec = ADAPTER_SPECS['niri']
+
+    def query_occupancy(self, target=None, deadline=None):
+        path = self._environ().get('NIRI_SOCKET')
+        if not path:
+            return None
+        dl = time.monotonic() + IPC_TIMEOUT_SEC if deadline is None else deadline
+        try:
+            windows = niri_ipc_request(path, 'Windows', deadline=dl, strict=False)
+            workspaces = niri_ipc_request(path, 'Workspaces', deadline=dl, strict=False)
+            return niri_desktop(windows, workspaces, target=target)
+        except (Refused, OSError, ValueError, TypeError):
+            return None
+
+    def query_placement(self, target, deadline=None):
+        if not target:
+            return None, ''
+        path = self._environ().get('NIRI_SOCKET')
+        if not path:
+            return None, ''
+        try:
+            dl = current_deadline() if deadline is None else deadline
+            wins = niri_ipc_request(path, 'Windows', deadline=dl, strict=True)
+            if not isinstance(wins, list):
+                return None, ''
+            win = next((w for w in wins if isinstance(w, dict) and w.get('id') == target[0]), None)
+            if not win or win.get('is_focused') is not True or (
+                    win.get('app_id'), win.get('pid')) != tuple(target[1:3]):
+                return None, ''
+            ws_id = win.get('workspace_id')
+            output = ''
+            if type(ws_id) is int:
+                workspaces = niri_ipc_request(path, 'Workspaces', deadline=dl, strict=True)
+                if isinstance(workspaces, list):
+                    ws = next((w for w in workspaces if isinstance(w, dict) and w.get('id') == ws_id), None)
+                    if ws and ws.get('is_focused') is True and isinstance(ws.get('output'), str):
+                        output = ws['output']
+            return (ws_id if type(ws_id) is int else None), output
+        except (Refused, OSError, ValueError, TypeError):
+            return None, ''
+
+
+class SwayAdapter(CompositorAdapter):
+    spec = ADAPTER_SPECS['sway']
+
+    def query_occupancy(self, target=None, deadline=None):
+        path = self._environ().get('SWAYSOCK')
+        if not path:
+            return None
+        dl = time.monotonic() + IPC_TIMEOUT_SEC if deadline is None else deadline
+        try:
+            return sway_desktop(sway_ipc_request(path, 4, deadline=dl), target=target)
+        except (Refused, OSError, ValueError, TypeError, struct.error):
+            return None
+
+
+class HyprlandAdapter(CompositorAdapter):
+    spec = ADAPTER_SPECS['hyprland']
+
+    def query_occupancy(self, target=None, deadline=None):
+        environ = self._environ()
+        path = hyprland_socket_path(env=environ, exists=self._exists)
+        if not path:
+            return None
+        dl = time.monotonic() + IPC_TIMEOUT_SEC if deadline is None else deadline
+        try:
+            active_ws = hyprland_ipc_request(path, 'j/activeworkspace', deadline=dl)
+            clients = hyprland_ipc_request(path, 'j/clients', deadline=dl)
+            return hyprland_desktop(active_ws, clients, target=target)
+        except (Refused, OSError, ValueError, TypeError):
+            return None
+
+
+class UmbrielAdapter(CompositorAdapter):
+    spec = ADAPTER_SPECS['umbriel']
+
+    def query_occupancy(self, target=None, deadline=None):
+        dl = time.monotonic() + IPC_TIMEOUT_SEC if deadline is None else deadline
+        try:
+            found = []
+            for what in ('windows', 'workspaces'):
+                out = subprocess.run(
+                    ['umbriel', what, '--json'],
+                    capture_output=True,
+                    timeout=remaining_timeout(dl, 'umbriel'),
+                    check=True,
+                ).stdout
+                data = json.loads(out)
+                found.append(data.get('data', data) if isinstance(data, dict) else data)
+            return umbriel_desktop(*found, target=target)
+        except (Refused, OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            return None
+
+
+ADAPTER_CLASSES = {
+    'niri': NiriAdapter,
+    'sway': SwayAdapter,
+    'hyprland': HyprlandAdapter,
+    'umbriel': UmbrielAdapter,
+}
+
+
+def get_adapter(name, env=None, exists=os.path.exists):
+    cls = ADAPTER_CLASSES.get(name)
+    if cls is None:
+        return None
+    return cls(env=env, exists=exists)
+
+
+def query_workspace_desktop(provider, target=None):
+    """Query occupancy and optionally target membership via an optional adapter."""
+    adapter = get_adapter(provider)
+    if adapter is None or not adapter.supports(Capability.WORKSPACE_OCCUPANCY):
+        return None
+    return adapter.query_occupancy(target=target)
