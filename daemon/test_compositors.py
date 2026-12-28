@@ -120,7 +120,11 @@ class ImportedRegressions(unittest.TestCase):
 class HandleGuard(unittest.TestCase):
     def test_window_request_pinned_to_live_active_handle(self):
         from waybridge import WaylandBridge, Toplevel
-        bridge = Mock()
+        bridge = WaylandBridge()
+        self.addCleanup(bridge.stop)
+        bridge.manager_id = 5
+        bridge._send = Mock()
+        bridge.focused_window = Mock()
         win = Toplevel(42)
         bridge.toplevels = {42: win}
         bridge.focused_window.return_value = win

@@ -299,7 +299,7 @@ class ExtWorkspaceTracker:
         """Handle wl_registry.global_remove(name). Returns (snapshot, delta) or None."""
         gname = int(global_name)
         if self.manager_global is not None and gname == self.manager_global:
-            return self.disconnect('global_removed')
+            return self.disconnect('global_removed', keep_outputs=True)
         oid = self._output_globals.pop(gname, None)
         if oid is None:
             return None
@@ -322,7 +322,7 @@ class ExtWorkspaceTracker:
             self._stopped = True
             self._send(self.manager_id, WS_MGR_REQ_STOP, b'')
 
-    def disconnect(self, reason='disconnected'):
+    def disconnect(self, reason='disconnected', *, keep_outputs=False):
         """Immediately retire all live objects, bump epoch, and publish DISCONNECTED."""
         self.manager_global = None
         self.manager_id = None
@@ -330,12 +330,16 @@ class ExtWorkspaceTracker:
         self._stopped = False
         self._groups.clear()
         self._workspaces.clear()
-        self._outputs.clear()
-        self._output_globals.clear()
+        # wl_output is a separate registry global. Keep its binding on
+        # manager-only loss so rebind does not leak duplicate output objects.
+        if not keep_outputs:
+            self._outputs.clear()
+            self._output_globals.clear()
         new_epoch = self._epochs.next_epoch()
         self._group_lifetimes.reset(new_epoch)
         self._ws_lifetimes.reset(new_epoch)
-        self._out_lifetimes.reset(new_epoch)
+        if not keep_outputs:
+            self._out_lifetimes.reset(new_epoch)
         self._health_state = EvidenceState.DISCONNECTED
         self._health_reason = str(reason or 'disconnected')
         ts = float(self._clock())
@@ -422,7 +426,7 @@ class ExtWorkspaceTracker:
         if opcode == WS_MGR_DONE:
             return self._commit()
         if opcode == WS_MGR_FINISHED:
-            return self.disconnect('manager_finished')
+            return self.disconnect('manager_finished', keep_outputs=True)
         return None
 
     def _dispatch_group(self, group, opcode, payload):

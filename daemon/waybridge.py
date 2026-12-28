@@ -18,6 +18,8 @@ Wire protocol notes:
 """
 
 import os
+import random
+import select
 import socket
 import struct
 import subprocess
@@ -210,8 +212,8 @@ class Toplevel(object):
 class WaylandBridge(object):
     """Tracks toplevels and the focused window over wlr-foreign-toplevel.
 
-    Events are marshalled onto the GLib main loop with a self-pipe so the
-    reader thread never touches shared state directly.
+    One reader owns the transport across retries. It commits protocol state
+    before waking GLib through a self-pipe. No reconnect work runs on GLib.
     """
 
     def __init__(self, on_focus=None, on_update=None, log=None, on_disconnect=None,
@@ -224,8 +226,18 @@ class WaylandBridge(object):
         self._log = log or (lambda msg: None)
 
         self._sock = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self.state = 'disconnected'
+        self.connection_epoch = 0
+        self._ready_since = None
+        self._globals = {}
+        self._recover = {}
+        self._wlr_sync_id = None
+        self._sync_deadline = None
+        self._manager_deadline = None
         self._next_id = 2
+        self._initial_sync_id = None
         self._registry_id = None
         self._list_sync_id = None
         self._running = False
@@ -288,156 +300,96 @@ class WaylandBridge(object):
         with self._queue_lock:
             events, self._queue = self._queue, []
 
-        focus_changed = False
-        changed = False
-        disconnected = False
-        topology_events = []
-        list_events = []
-        for kind, payload in events:
-            if kind == 'focus':
-                focus_changed = True
-            elif kind == 'update':
-                changed = True
-            elif kind == 'topology':
-                snap, delta = payload
-                self._topology_snapshot = snap
-                topology_events.append((snap, delta))
-            elif kind == 'toplevel_list':
-                snap, delta = payload
-                self._toplevel_list_snapshot = snap
-                list_events.append((snap, delta))
-            elif kind == 'wlr_lost':
-                # Only the wlr manager failed; do not disconnect unrelated
-                # healthy ext-workspace or ext-foreign-toplevel-list managers.
-                disconnected = True
-                new_epoch = self._epochs.next_epoch()
-                self._lifetimes.reset(new_epoch)
-                self._pending.clear()
-                self._health_state = EvidenceState.DISCONNECTED
-                self._health_reason = str(payload or 'manager_finished')
-                now_ts = time.monotonic()
-                self._last_snapshot_ts = now_ts
-                self._last_health_ts = now_ts
-                self.protocols.pop(MANAGER_IFACE, None)
-                self.manager_global = None
-                self.manager_id = None
-                self.manager_version = 0
-                self.toplevels.clear()
-                changed = True
-                if self.focused_wid is not None:
-                    self.focused_wid = None
-                    focus_changed = True
-            elif kind == 'lost':
-                # compositor socket died: immediately drop ALL managers,
-                # bump epochs, retire all handles, and drop stale capabilities
-                disconnected = True
-                new_epoch = self._epochs.next_epoch()
-                self._lifetimes.reset(new_epoch)
-                self._pending.clear()
-                self._health_state = EvidenceState.DISCONNECTED
-                self._health_reason = str(payload or 'socket_lost')
-                now_ts = time.monotonic()
-                self._last_snapshot_ts = now_ts
-                self._last_health_ts = now_ts
-                self._initial_messages.clear()
-                self._initial_buf = b''
-                self.protocols.clear()
-                self.manager_global = None
-                self.manager_id = None
-                self.manager_version = 0
-                self.toplevels.clear()
-                ws_snap, ws_delta = self._ext_ws.disconnect(self._health_reason)
-                self._topology_snapshot = ws_snap
-                topology_events.append((ws_snap, ws_delta))
-                tl_snap, tl_delta = self._ext_list.disconnect(self._health_reason)
-                self._toplevel_list_snapshot = tl_snap
-                list_events.append((tl_snap, tl_delta))
-                changed = True
-                if self.focused_wid is not None:
-                    self.focused_wid = None
-                    focus_changed = True
-        if disconnected and self.on_disconnect:
+        # State is committed by the sole reader, never replayed from the
+        # notification queue. A delayed GLib drain cannot resurrect objects.
+        kinds = {kind for _, kind, _ in events}
+        if 'lost' in kinds and self.on_disconnect:
             self.on_disconnect()
-        if self.on_topology:
-            for snap, delta in topology_events:
-                self.on_topology(snap, delta)
-        if self.on_toplevel_list:
-            for snap, delta in list_events:
-                self.on_toplevel_list(snap, delta)
-        if focus_changed and self.on_focus:
+        for epoch, kind, payload in events:
+            if epoch != self.connection_epoch:
+                continue
+            if kind == 'topology' and self.on_topology and payload[0].epoch == self._ext_ws.epoch:
+                self.on_topology(*payload)
+            if kind == 'toplevel_list' and self.on_toplevel_list and payload[0].epoch == self._ext_list.epoch:
+                self.on_toplevel_list(*payload)
+        if 'focus' in kinds and self.on_focus and self.has_toplevels():
             self.on_focus(*self.focused_summary())
-        if changed and self.on_update:
+        if events and self.on_update:
             self.on_update()
 
+    def _retire_wlr(self, reason):
+        self._lifetimes.reset(self._epochs.next_epoch())
+        self._pending.clear()
+        self.toplevels.clear()
+        self.focused_wid = self.manager_global = self.manager_id = None
+        self.manager_version = 0
+        self._wlr_sync_id = None
+        self._health_state = EvidenceState.DISCONNECTED
+        self._health_reason = reason
+        self._last_health_ts = time.monotonic()
+        self.protocols.pop(MANAGER_IFACE, None)
+
+    def _invalidate(self, reason, *, notify_loss=True):
+        with self._lock:
+            self._retire_wlr(reason)
+            self._globals.clear()
+            self._recover.clear()
+            self.protocols.clear()
+            self._registry_id = self._list_sync_id = self._sync_deadline = None
+            self._initial_sync_id = self._manager_deadline = None
+            self._initial_messages.clear()
+            self._initial_buf = b''
+            self._next_id = 2
+            ws = self._ext_ws.disconnect(reason)
+            tl = self._ext_list.disconnect(reason)
+            with self._queue_lock:
+                notify_loss |= any(kind == 'lost' for _, kind, _ in self._queue)
+                self._queue.clear()
+            if notify_loss:
+                self._notify('lost', None)
+            self._topology_snapshot, self._toplevel_list_snapshot = ws[0], tl[0]
+            if notify_loss:
+                self._notify('topology', ws)
+                self._notify('toplevel_list', tl)
+
     def focused_summary(self):
-        win = self.toplevels.get(self.focused_wid)
+        win = self.focused_window()
         if win is None:
             return None, None
         return win.app_id, win.title
 
     def focused_window(self):
+        if self.connection_epoch and not self.has_toplevels():
+            return None
         return self.toplevels.get(self.focused_wid)
 
     # ----------------------------------------------------------------- start
 
     def start(self):
-        if self._running:
-            return True
-        path = socket_path()
-        if not path or not os.path.exists(path):
-            self._log('wayland socket not found (%s)' % path)
+        if self._stop.is_set():
             return False
-        try:
-            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._sock.connect(path)
-            # bind the manager before returning so callers know whether
-            # toplevel tracking is actually available (and startup cannot
-            # race the first resolve)
-            self._handshake()
-        except (OSError, WaylandError, ValueError, struct.error) as exc:
-            self._log('wayland setup failed: %s' % exc)
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
-            return False
-
-        if self.manager_id is not None:
-            self._health_state = EvidenceState.KNOWN
-            self._health_reason = ''
-            self._epochs.next_revision()
-            now_ts = time.monotonic()
-            self._last_snapshot_ts = now_ts
-            self._last_health_ts = now_ts
-            self._last_wm_ts = now_ts
-        self._running = True
-        self._thread = threading.Thread(target=self._run, name='wayland-bridge')
-        self._thread.daemon = True
-        self._thread.start()
+        if not self._running:
+            self._running = True
+            self._thread = threading.Thread(target=self._run, name='wayland-bridge', daemon=True)
+            self._thread.start()
         return True
 
     def stop(self):
-        if self._running:
-            try:
-                self._ext_ws.stop()
-            except Exception:
-                pass
-            try:
-                self._ext_list.stop()
-            except Exception:
-                pass
+        self._stop.set()
         self._running = False
-        if self._sock is not None:
+        self.state = 'stopping'
+        sock = self._sock
+        if sock is not None:
             try:
-                self._sock.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._sock.close()
         if self._thread is not None:
             self._thread.join()
             self._thread = None
-        self._sock = None
+        elif sock is not None:
+            sock.close()
+            self._sock = None
         if self._rfd is not None:
             os.close(self._rfd)
             os.close(self._wfd)
@@ -457,9 +409,26 @@ class WaylandBridge(object):
         header = struct.pack('<II', obj_id, (len(payload) + 8) << 16 | opcode)
         with self._lock:
             try:
-                self._sock.sendall(header + payload)
+                if self._sync_deadline is not None:
+                    self._sock.settimeout(self._remaining())
+                # Never block GLib on compositor backpressure. A partial
+                # frame makes the stream unusable, so fail the connection.
+                frame = header + payload
+                if self._sync_deadline is None and self._running:
+                    if self._sock.send(frame, socket.MSG_DONTWAIT) != len(frame):
+                        raise OSError('short write')
+                else:
+                    self._sock.sendall(frame)
                 return True
             except (OSError, AttributeError):
+                if self._running:
+                    self._health_state = EvidenceState.DISCONNECTED
+                    try:
+                        self._sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, AttributeError):
+                        pass
+                    if threading.current_thread() is self._thread:
+                        raise WaylandError('send failed')
                 self._log('wayland send failed')
                 return False
 
@@ -475,89 +444,88 @@ class WaylandBridge(object):
 
     # ------------------------------------------------------ reader thread
 
+    @staticmethod
+    def _delay(failures):
+        return min(8.0, .25 * 2 ** min(failures, 6)) * random.uniform(.75, 1.)
+
+    def _transition(self, state):
+        self.state = state
+        self._notify('update', None)
+
     def _run(self):
-        try:
-            self._read_loop()
-        except (OSError, ValueError, struct.error) as exc:
-            self._log('wayland socket error: %s' % exc)
-        finally:
-            self.toplevels.clear()
-            self.manager_id = None
-            self._enqueue('lost', None)
+        failures = 0
+        while not self._stop.is_set():
+            self.connection_epoch += 1
+            self._ready_since = None
+            try:
+                self._transition('connecting')
+                path = socket_path()
+                if not path:
+                    raise WaylandError('missing runtime directory')
+                self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self._sock.settimeout(.5)
+                self._sock.connect(path)
+                if self._stop.is_set():
+                    break
+                self._transition('synchronizing')
+                self._handshake()
+                self._read_loop()
+            except (OSError, WaylandError, ValueError, struct.error) as exc:
+                self._log('wayland connection failed: %s' % exc)
+            finally:
+                if self._ready_since is not None and time.monotonic() - self._ready_since >= 30:
+                    failures = 0
+                self.state = 'disconnected'
+                self._invalidate('socket_lost', notify_loss=self._ready_since is not None)
+                if self._sock is not None:
+                    self._sock.close()
+                    self._sock = None
+            if self._stop.is_set():
+                break
+            self._transition('retry_scheduled')
+            self._stop.wait(self._delay(failures))
+            failures = min(6, failures + 1)
+        self.state = 'stopping'
+
+    def _remaining(self):
+        remaining = self._sync_deadline - time.monotonic()
+        if remaining <= 0:
+            raise WaylandError('sync timeout')
+        return remaining
+
+    def _manager_sync(self):
+        if self._manager_deadline is None:
+            self._manager_deadline = time.monotonic() + 5
+        return self._sync()
+
+    def _sync(self):
+        callback = self._alloc_id()
+        self._send(1, 0, self._pack_uint(callback))
+        return callback
 
     def _handshake(self):
-        registry = self._alloc_id()
-        self._registry_id = registry
-        self._send(1, 1, self._pack_uint(registry))            # get_registry
-        callback = self._alloc_id()
-        self._send(1, 0, self._pack_uint(callback))            # sync
-
-        # block until the sync callback fires; collect globals meanwhile
-        self._initial_messages = []
-        self._initial_buf = b''
+        self._sync_deadline = time.monotonic() + 5
+        self._registry_id = self._alloc_id()
+        self._send(1, 1, self._pack_uint(self._registry_id))
+        callback = self._sync()
         buf = b''
-        deadline = 5.0
-        import time
-        start = time.time()
-        # a blocking recv with no events would otherwise never reach the
-        # deadline; a timeout lets us fail cleanly on compositors without
-        # the protocol
-        self._sock.settimeout(deadline)
-        try:
-            while time.time() - start < deadline:
-                try:
-                    chunk = self._sock.recv(65536)
-                except socket.timeout:
-                    break
-                if not chunk:
-                    raise WaylandError('connection closed during handshake')
-                buf += chunk
-                messages, buf = self._split_messages(buf)
-                for idx, (obj_id, opcode, payload) in enumerate(messages):
-                    if obj_id == 1 and opcode == 1:               # delete_id
-                        continue
-                    if obj_id == 1 and opcode == 0:               # display error
-                        raise WaylandError('display error during handshake')
-                    if self._list_sync_id is not None and obj_id == self._list_sync_id and opcode == 0:
-                        self._list_sync_id = None
-                        synced = self._ext_list.mark_synced()
-                        if synced is not None:
-                            self._toplevel_list_snapshot = synced[0]
-                            self._enqueue('topology' if False else 'toplevel_list', synced)
-                        continue
-                    if obj_id == self._registry_id and opcode == 0:  # registry.global
-                        self._on_global(payload)
-                    elif obj_id == self._registry_id and opcode == 1:  # registry.global_remove
-                        self._on_global_remove(payload)
-                    elif self._ext_ws.owns_object(obj_id):
-                        committed = self._ext_ws.dispatch(obj_id, opcode, payload)
-                        if committed is not None:
-                            self._topology_snapshot = committed[0]
-                            self._enqueue('topology', committed)
-                    elif self._ext_list.owns_object(obj_id):
-                        committed = self._ext_list.dispatch(obj_id, opcode, payload)
-                        if committed is not None:
-                            self._toplevel_list_snapshot = committed[0]
-                            self._enqueue('toplevel_list', committed)
-                    elif obj_id == callback and opcode == 0:      # callback.done
-                        if (self.manager_id is not None
-                                or self._ext_list.bound
-                                or self._ext_ws.bound):
-                            if self._ext_list.bound:
-                                sync2 = self._alloc_id()
-                                self._list_sync_id = sync2
-                                self._send(1, 0, self._pack_uint(sync2))
-                            # Preserve every message following sync and any
-                            # trailing partial frame bytes for _read_loop().
-                            self._initial_messages = list(messages[idx + 1:])
-                            self._initial_buf = buf
-                            return
-                    else:
-                        # Dispatch valid wlr manager/toplevel events during handshake.
-                        self._dispatch(obj_id, opcode, payload)
-        finally:
-            self._sock.settimeout(None)
-        raise WaylandError('no foreign toplevel manager advertised')
+        while not self._stop.is_set():
+            self._sock.settimeout(self._remaining())
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise WaylandError('connection closed during handshake')
+            messages, buf = self._split_messages(buf + chunk)
+            for idx, (oid, op, payload) in enumerate(messages):
+                self._remaining()
+                if oid == callback and op == 0:
+                    self._parse_args('u', payload)
+                    # Registry sync precedes bind responses. Keep permissions
+                    # disabled through a second, post-bind round trip.
+                    self._initial_sync_id = self._sync()
+                    self._initial_messages = messages[idx + 1:]
+                    self._initial_buf = buf
+                    return
+                self._dispatch(oid, op, payload)
 
     @staticmethod
     def _split_messages(buf):
@@ -566,7 +534,7 @@ class WaylandBridge(object):
             obj_id, word = struct.unpack_from('<II', buf, 0)
             size = word >> 16
             opcode = word & 0xffff
-            if size < 8 or size % 4 != 0:
+            if obj_id == 0 or size < 8 or size % 4 != 0:
                 raise ValueError('malformed wayland message header')
             if len(buf) < size:
                 break
@@ -580,6 +548,10 @@ class WaylandBridge(object):
     def _on_global(self, payload):
         # wl_registry.global(name: uint, interface: string, version: uint)
         name, interface, version = self._parse_args('usu', payload)
+        if interface in (MANAGER_IFACE, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE, WL_OUTPUT_IFACE):
+            if version < 1 or len(self._globals) >= 512:
+                raise WaylandError('invalid registry')
+            self._globals[name] = payload
         if interface in (MANAGER_IFACE, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE):
             prev = self.protocols.get(interface, 0)
             if version > prev:
@@ -590,13 +562,19 @@ class WaylandBridge(object):
             return
         if interface == EXT_WORKSPACE_MANAGER_IFACE:
             if self._ext_ws.bind_manager(reg_id, name, version):
+                # Recreate bindings discarded by malformed output events.
+                for data in self._globals.values():
+                    output, iface, ver = self._parse_args('usu', data)
+                    if iface == WL_OUTPUT_IFACE:
+                        self._ext_ws.bind_output(reg_id, output, ver)
                 self._log('bound %s v%d' % (EXT_WORKSPACE_MANAGER_IFACE, self._ext_ws.manager_version))
             return
         if interface == EXT_TOPLEVEL_LIST_IFACE:
             if self._ext_list.bind_manager(reg_id, name, version):
+                self._list_sync_id = self._manager_sync() if self._running else None
                 self._log('bound %s v%d' % (EXT_TOPLEVEL_LIST_IFACE, self._ext_list.manager_version))
             return
-        if interface != MANAGER_IFACE:
+        if interface != MANAGER_IFACE or self.manager_id is not None:
             return
         self.manager_global = name
         self.manager_version = min(version, 2)
@@ -605,19 +583,21 @@ class WaylandBridge(object):
         payload = (self._pack_uint(name) + self._pack_string(MANAGER_IFACE) +
                    self._pack_uint(self.manager_version) + self._pack_uint(wid))
         self._send(reg_id, 0, payload)                        # registry.bind
+        if self._running:
+            self._health_state = EvidenceState.UNKNOWN
+            self._wlr_sync_id = self._manager_sync()
         self._log('bound %s v%d' % (MANAGER_IFACE, self.manager_version))
 
     def _on_global_remove(self, payload):
         (name,) = self._parse_args('u', payload)
+        self._globals.pop(name, None)
+        self._recover.pop(name, None)
         if self.manager_global is not None and name == self.manager_global:
-            self.manager_global = None
-            self.manager_id = None
-            self.manager_version = 0
-            self._pending.clear()
             self._enqueue('wlr_lost', 'toplevel_global_removed')
             return
         tl_result = self._ext_list.on_global_remove(name)
         if tl_result is not None:
+            self._list_sync_id = None
             self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
             self._enqueue('toplevel_list', tl_result)
             return
@@ -683,6 +663,8 @@ class WaylandBridge(object):
         tl_known = (self._ext_list.bound
                     and self._ext_list.health_state is EvidenceState.KNOWN)
         return {
+            'connectionState': self.state,
+            'connectionEpoch': self.connection_epoch,
             'toplevels': self.has_toplevels(),
             'wlrToplevels': self.has_toplevels(),
             'windowManagement': self.has_toplevels(),
@@ -706,10 +688,15 @@ class WaylandBridge(object):
         }
 
     def _current_revision(self, epoch, revision):
-        return (self.has_toplevels() and self._health_state is EvidenceState.KNOWN
-                and self._epochs.epoch == epoch and self._epochs.revision == revision)
+        with self._lock:
+            return (self.has_toplevels() and self._health_state is EvidenceState.KNOWN
+                    and self._epochs.epoch == epoch and self._epochs.revision == revision)
 
     def evidence_snapshot(self, now=None):
+        with self._lock:
+            return self._snapshot(now)
+
+    def _snapshot(self, now):
         """Build an immutable EvidenceSnapshot for wlr-foreign-toplevel only.
 
         Does not fabricate PID proof, workspace occupancy, or output placement.
@@ -876,26 +863,66 @@ class WaylandBridge(object):
     def _read_loop(self):
         pending_msgs, self._initial_messages = self._initial_messages, []
         buf, self._initial_buf = self._initial_buf, b''
-        for obj_id, opcode, payload in pending_msgs:
-            self._dispatch(obj_id, opcode, payload)
+        for message in pending_msgs:
+            with self._lock:
+                self._dispatch(*message)
         while self._running:
-            try:
-                chunk = self._sock.recv(65536)
-            except OSError:
-                break
+            if self._sync_deadline is not None:
+                self._sock.settimeout(self._remaining())
+            else:
+                now = time.monotonic()
+                for name, deadline in list(self._recover.items()):
+                    if deadline <= now:
+                        del self._recover[name]
+                        with self._lock:
+                            self._on_global(self._globals[name])
+                deadlines = list(self._recover.values())
+                if self._wlr_sync_id is None and self._list_sync_id is None:
+                    self._manager_deadline = None
+                elif self._manager_deadline is not None:
+                    if now >= self._manager_deadline:
+                        raise WaylandError('display sync timeout')
+                    deadlines.append(self._manager_deadline)
+                if deadlines:
+                    timeout = max(0, min(deadlines) - time.monotonic())
+                    if not select.select([self._sock], [], [], timeout)[0]:
+                        continue
+            chunk = self._sock.recv(65536)
             if not chunk:
                 break
-            buf += chunk
-            messages, buf = self._split_messages(buf)
-            for obj_id, opcode, payload in messages:
-                self._dispatch(obj_id, opcode, payload)
-        self._log('wayland reader stopped')
+            messages, buf = self._split_messages(buf + chunk)
+            for message in messages:
+                if self._stop.is_set():
+                    return
+                with self._lock:
+                    self._dispatch(*message)
 
     def _dispatch(self, obj_id, opcode, payload):
+        if self._sync_deadline is not None:
+            self._remaining()
         if obj_id == 1:
-            # wl_display: 0 = error, 1 = delete_id (safe to ignore ids)
+            if opcode == 0:
+                raise WaylandError('wl_display.error')
+            return
+        if obj_id == self._initial_sync_id and opcode == 0:
+            self._parse_args('u', payload)
+            self._initial_sync_id = self._sync_deadline = None
+            self._sock.settimeout(None)
+            self._ready_since = time.monotonic()
+            self._transition('ready')
+            self._enqueue('focus', None)
+            return
+        if obj_id == self._wlr_sync_id and opcode == 0:
+            self._parse_args('u', payload)
+            self._wlr_sync_id = None
+            self._health_state = EvidenceState.KNOWN
+            self._health_reason = ''
+            self._last_health_ts = self._last_wm_ts = time.monotonic()
+            self._epochs.next_revision()
+            self._enqueue('focus', None)
             return
         if self._list_sync_id is not None and obj_id == self._list_sync_id and opcode == 0:
+            self._parse_args('u', payload)
             self._list_sync_id = None
             synced = self._ext_list.mark_synced()
             if synced is not None:
@@ -908,22 +935,27 @@ class WaylandBridge(object):
                 self._on_global_remove(payload)
             return
         if self._ext_ws.owns_object(obj_id):
+            name = self._ext_ws.manager_global
             result = self._ext_ws.dispatch(obj_id, opcode, payload)
             if result is not None:
                 if result[1].disconnected:
+                    self._retry_manager(name)
                     self.protocols.pop(EXT_WORKSPACE_IFACE, None)
                 self._enqueue('topology', result)
             return
         if self._ext_list.owns_object(obj_id):
+            name = self._ext_list.manager_global
             result = self._ext_list.dispatch(obj_id, opcode, payload)
             if result is not None:
                 if result[1].disconnected:
+                    self._retry_manager(name)
+                    self._list_sync_id = None
                     self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
                 self._enqueue('toplevel_list', result)
             return
         if obj_id == self.manager_id:
             if opcode == MGR_TOPLEVEL:
-                if len(payload) < 4:
+                if len(payload) != 4 or len(self.toplevels) >= 4096:
                     raise ValueError('truncated toplevel event')
                 new_id = struct.unpack_from('<I', payload, 0)[0]
                 if new_id == 0:
@@ -942,10 +974,7 @@ class WaylandBridge(object):
                 self._last_health_ts = now_ts
                 self._enqueue('update', None)
             elif opcode == MGR_FINISHED:
-                self.manager_global = None
-                self.manager_id = None
-                self.manager_version = 0
-                self._pending.clear()
+                self._retry_manager(self.manager_global)
                 self._enqueue('wlr_lost', 'manager_finished')
             return
         win = self.toplevels.get(obj_id)
@@ -1020,9 +1049,30 @@ class WaylandBridge(object):
     def _parse_args(signature, payload):
         return parse_wl_args(signature, payload)
 
+    def _retry_manager(self, name):
+        if name in self._globals:
+            self._recover[name] = time.monotonic() + random.uniform(1., 2.)
+
     def _enqueue(self, kind, payload):
+        if kind == 'lost':
+            self._invalidate(payload or 'socket_lost')
+            return
+        if kind == 'wlr_lost':
+            self._retire_wlr(payload)
+            kind = 'lost'
+        self._notify(kind, payload)
+
+    def _notify(self, kind, payload):
+        if kind == 'topology':
+            self._topology_snapshot = payload[0]
+        elif kind == 'toplevel_list':
+            self._toplevel_list_snapshot = payload[0]
         with self._queue_lock:
-            self._queue.append((kind, payload))
+            if len(self._queue) >= 512:
+                raise WaylandError('notification overflow')
+            if kind in ('update', 'focus') and any(k == kind for _, k, _ in self._queue):
+                return
+            self._queue.append((self.connection_epoch, kind, payload))
         try:
             os.write(self._wfd, b'\x01')
         except OSError:
@@ -1044,9 +1094,21 @@ class WaylandBridge(object):
 
     def any_activated(self):
         """False when no toplevel holds activation (e.g. an empty workspace)."""
-        return any(t.activated for t in self.toplevels.values())
+        return any(t.activated for t in self.toplevels.copy().values())
 
     def window_action(self, action, expected=None, *, pinned=None):
+        with self._lock:
+            if not self.has_toplevels() or action not in self._supported_window_actions():
+                return False
+            # The desktop-wide restore operation deliberately has no focus
+            # prerequisite. It still needs a synchronized manager and live IDs.
+            if action != 'unminimize_all':
+                win = self.focused_window()
+                if win is None or any(t.activated and t is not win for t in self.toplevels.values()):
+                    return False
+            return self._window_action(action, expected, pinned)
+
+    def _window_action(self, action, expected, pinned):
         def _same_lifetime(live, ref):
             ref_life = getattr(ref, 'lifetime', None)
             if ref_life is None:
@@ -1069,7 +1131,7 @@ class WaylandBridge(object):
             # has none); every compositor speaking the protocol restores them
             restored = False
             for other_id, other in list(self.toplevels.items()):
-                if other.minimized:
+                if other.minimized and self._lifetimes.is_live(other.lifetime):
                     restored = bool(self._send(other_id, REQ_UNSET_MINIMIZED)) or restored
             return restored
         win = self.focused_window()
@@ -1125,7 +1187,7 @@ class WaylandBridge(object):
             return self._quit_app(win.app_id)
         else:
             return False
-        return True
+        return self.has_toplevels()
 
     def _umbriel_msg(self, action):
         # fire-and-forget: this runs on the GLib loop and must not block;
@@ -1150,4 +1212,6 @@ class WaylandBridge(object):
         return closed
 
     def has_toplevels(self):
-        return self.manager_id is not None
+        return (not self._stop.is_set() and self.manager_id is not None
+                and (not self.connection_epoch or
+                     (self.state == 'ready' and self._health_state is EvidenceState.KNOWN)))
