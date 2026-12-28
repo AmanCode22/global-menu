@@ -304,14 +304,15 @@ class ExtWorkspaceTracker:
         if oid is None:
             return None
         out = self._outputs.pop(oid, None)
+        removed_life = out.lifetime if out is not None else None
         if out is not None:
             if out.version >= 3:
                 self._send(oid, OUT_REQ_RELEASE, b'')
             self._out_lifetimes.retire(oid)
         for group in self._groups.values():
             group.outputs.discard(oid)
-        if self._has_committed and self.manager_id is not None:
-            return self._commit(reason='output_removed')
+        if self._has_committed and self.manager_id is not None and removed_life is not None:
+            return self._patch_committed_output_removed(removed_life)
         return None
 
     # ------------------------------------------------------------ shutdown
@@ -377,9 +378,9 @@ class ExtWorkspaceTracker:
                 self._dispatch_workspace(self._workspaces[obj_id], opcode, payload)
                 return None
             if obj_id in self._outputs:
-                updated = self._dispatch_output(self._outputs[obj_id], opcode, payload)
-                if updated and self._has_committed and self.manager_id is not None:
-                    return self._commit(reason='output_updated')
+                updated_out = self._dispatch_output(self._outputs[obj_id], opcode, payload)
+                if updated_out is not None and self._has_committed and self.manager_id is not None:
+                    return self._patch_committed_output(updated_out)
                 return None
         except (ValueError, struct.error):
             return self.disconnect('malformed_event')
@@ -504,10 +505,81 @@ class ExtWorkspaceTracker:
                 changed = changed or (out.scale != out.pending_scale)
                 out.scale = out.pending_scale
                 out.pending_scale = None
-            return changed
-        return False
+            return out if changed else None
+        return None
 
     # ------------------------------------------------------------ commit
+
+    def _patch_committed_output(self, out):
+        """Update only already-committed output metadata without committing
+        pending workspace/group mutations staged before manager.done."""
+        prev = self._committed
+        if not any(o.lifetime.matches(out.lifetime) for o in prev.outputs):
+            return None
+        updated = OutputInfo(
+            lifetime=out.lifetime,
+            global_name=out.global_name,
+            name=out.name,
+            description=out.description,
+            scale=out.scale,
+            state=EvidenceState.KNOWN,
+        )
+        epoch, rev = self._epochs.next_revision()
+        ts = float(self._clock())
+        health = ConnectionHealth(prev.provider, epoch, rev, True, EvidenceState.KNOWN, ts, 'output_updated')
+        outputs = tuple(updated if o.lifetime.matches(out.lifetime) else o for o in prev.outputs)
+        groups = tuple(
+            WorkspaceGroupInfo(
+                lifetime=g.lifetime,
+                capabilities_bits=g.capabilities_bits,
+                outputs=tuple(updated if o.lifetime.matches(out.lifetime) else o for o in g.outputs),
+                workspace_lifetimes=g.workspace_lifetimes,
+            )
+            for g in prev.groups
+        )
+        snap = WorkspaceTopologySnapshot(
+            provider=prev.provider, epoch=epoch, revision=rev, timestamp=prev.timestamp,
+            health=health, groups=groups, workspaces=prev.workspaces, outputs=outputs,
+            reason='output_updated',
+        )
+        self._committed = snap
+        outputs_changed = tuple((o.lifetime, o.name) for o in prev.outputs) != tuple((o.lifetime, o.name) for o in outputs)
+        return snap, TopologyDelta(
+            initial=False, changed=outputs_changed,
+            active_set_changed=False, groups_changed=False,
+            outputs_changed=outputs_changed, reason='output_updated',
+        )
+
+    def _patch_committed_output_removed(self, removed_life):
+        """Remove a gone output from the committed snapshot without committing
+        pending workspace/group mutations staged before manager.done."""
+        prev = self._committed
+        if not any(o.lifetime.matches(removed_life) for o in prev.outputs):
+            return None
+        epoch, rev = self._epochs.next_revision()
+        ts = float(self._clock())
+        health = ConnectionHealth(prev.provider, epoch, rev, True, EvidenceState.KNOWN, ts, 'output_removed')
+        outputs = tuple(o for o in prev.outputs if not o.lifetime.matches(removed_life))
+        groups = tuple(
+            WorkspaceGroupInfo(
+                lifetime=g.lifetime,
+                capabilities_bits=g.capabilities_bits,
+                outputs=tuple(o for o in g.outputs if not o.lifetime.matches(removed_life)),
+                workspace_lifetimes=g.workspace_lifetimes,
+            )
+            for g in prev.groups
+        )
+        snap = WorkspaceTopologySnapshot(
+            provider=prev.provider, epoch=epoch, revision=rev, timestamp=prev.timestamp,
+            health=health, groups=groups, workspaces=prev.workspaces, outputs=outputs,
+            reason='output_removed',
+        )
+        self._committed = snap
+        return snap, TopologyDelta(
+            initial=False, changed=True,
+            active_set_changed=False, groups_changed=True,
+            outputs_changed=True, reason='output_removed',
+        )
 
     def _commit(self, reason=''):
         prev = self._committed

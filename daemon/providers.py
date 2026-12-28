@@ -229,11 +229,18 @@ class WorkspaceOccupancyEvidence:
     reason: str = ''
 
 
+TRUSTWORTHY_BINDING_METHODS = frozenset({
+    'compositor_window_id',
+    'ext_foreign_toplevel_identifier',
+})
+
+
 @dataclass(frozen=True)
 class IdentityBinding:
     """Explicit trustworthy join between a protocol handle and adapter target.
 
-    Must never be constructed solely from matching app IDs or titles.
+    Only methods in TRUSTWORTHY_BINDING_METHODS are accepted. Arbitrary strings
+    and title/app_id heuristics are always rejected.
     """
     protocol_lifetime: ObjectLifetime
     adapter_provider: str
@@ -241,7 +248,7 @@ class IdentityBinding:
     adapter_window_id: int
     pid: int
     start_time: str
-    method: str  # fixed non-sensitive provenance code (never 'title'/'app_id')
+    method: str
 
     def is_trustworthy(self):
         return (isinstance(self.protocol_lifetime, ObjectLifetime)
@@ -250,8 +257,63 @@ class IdentityBinding:
                 and type(self.adapter_window_id) is int and self.adapter_window_id > 0
                 and type(self.pid) is int and self.pid > 0
                 and isinstance(self.start_time, str) and bool(self.start_time)
-                and isinstance(self.method, str) and bool(self.method)
-                and self.method not in ('title', 'app_id', 'app_id_and_title', 'name'))
+                and isinstance(self.method, str)
+                and self.method in TRUSTWORTHY_BINDING_METHODS)
+
+
+@dataclass(frozen=True)
+class ToplevelListEntry:
+    """Single ext_foreign_toplevel_handle_v1 entry (enumeration ONLY).
+
+    Titles are ephemeral and omitted from repr and persistent caches.
+    `identifier` is scoped to the live mapped toplevel lifetime per spec.
+    """
+    lifetime: ObjectLifetime
+    provider: ProviderId
+    identifier: str | None = None
+    app_id: str | None = None
+    title: str | None = field(default=None, repr=False)
+    timestamp: float = 0.0
+
+
+@dataclass(frozen=True)
+class ToplevelListSnapshot:
+    """Immutable ext-foreign-toplevel-list-v1 enumeration snapshot.
+
+    Does NOT prove active-window identity, PID, workspace membership, or
+    window management capability.
+    """
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    health: ConnectionHealth
+    toplevels: tuple = ()
+    reason: str = ''
+
+    def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+        if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
+            return False
+        if self.timestamp <= 0:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        age = current - self.timestamp
+        return age >= -0.001 and age <= max_age
+
+    @classmethod
+    def unknown(cls, provider=NONE_PROVIDER, epoch=0, revision=0, *,
+                health_state=EvidenceState.UNKNOWN, connected=False,
+                reason='', timestamp=None):
+        ts = 0.0 if timestamp is None else float(timestamp)
+        return cls(
+            provider=provider,
+            epoch=epoch,
+            revision=revision,
+            timestamp=ts,
+            health=ConnectionHealth(provider, epoch, revision, connected, health_state, ts, reason),
+            toplevels=(),
+            reason=reason,
+        )
 
 
 @dataclass(frozen=True)
@@ -833,12 +895,26 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
 
 
 def _source_healthy(snapshot, ev):
+    """Fail closed if a component lacks a matching healthy provider record.
+
+    Also verifies component epoch matches its authoritative record and its
+    revision does not exceed the provider's committed revision.
+    """
+    reconciled = snapshot.provider.kind == 'reconciled'
     if not snapshot.source_health:
+        if reconciled:
+            return False
+        if ev.provider.name != snapshot.provider.name or ev.epoch != snapshot.epoch:
+            return False
+        if ev.revision > snapshot.health.revision:
+            return False
         return snapshot.health.connected and snapshot.health.state is EvidenceState.KNOWN
     for prov_name, prov_epoch, health in snapshot.source_health:
         if prov_name == ev.provider.name and prov_epoch == ev.epoch:
+            if health.epoch != ev.epoch or ev.revision > health.revision:
+                return False
             return health.connected and health.state is EvidenceState.KNOWN
-    return snapshot.health.connected and snapshot.health.state is EvidenceState.KNOWN
+    return False
 
 
 def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None,
@@ -866,7 +942,8 @@ def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None
     if not snapshot.health.connected or snapshot.health.state is EvidenceState.DISCONNECTED:
         return deny(EvidenceState.DISCONNECTED, 'provider_disconnected')
     if snapshot.health.state is not EvidenceState.KNOWN:
-        return deny(snapshot.health.state, snapshot.health.reason or 'provider_unhealthy')
+        return deny(EvidenceState.STALE if snapshot.health.state is EvidenceState.STALE else snapshot.health.state,
+                    snapshot.health.reason or 'provider_unhealthy')
     if expected_epoch is not None and snapshot.epoch != expected_epoch:
         return deny(EvidenceState.STALE, 'epoch_changed')
     if expected_revision is not None and snapshot.revision != expected_revision:
@@ -934,9 +1011,13 @@ def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None
         target_ok = True
 
     assoc_ok = (not reconciled) or (snapshot.association_state is EvidenceState.KNOWN)
+    requires_assoc_for_native = (
+        reconciled and (expected_lifetime is not None or act.lifetime is not None)
+    )
     can_native = target_ok and (
         (act_ok and (expected_target is None or assoc_ok))
-        or (allow_native_stale_activation and pid_ok)
+        or (allow_native_stale_activation and pid_ok
+            and (not requires_assoc_for_native or assoc_ok))
     )
     can_input = act_ok and (expected_target is None or (target_ok and assoc_ok))
     can_cold = (act_ok and pid_ok and pid_ev.unique_window is True
