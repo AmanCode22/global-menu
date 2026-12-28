@@ -89,19 +89,31 @@ def access(target, learn, entry):
                     return menus
             # On passive warm load with multi-page cache, pick the page matching
             # the live selected ribbon tab if available and valid.
-            if not entry['reveal'] and any(n.get('surface') == 'tabs' for n in entry['refresh']):
+            if not entry['reveal'] and entry['refresh'] and all(
+                    n.get('surface') for n in entry['refresh']):
                 try:
                     live_tab = session.live_ribbon_tab(entry['refresh'])
                 except (Refused, IndexError, dbus.exceptions.DBusException):
                     live_tab = None
-                if live_tab and live_tab in cached_pages:
-                    candidate = session.refresh(cached_pages[live_tab], False)
-                    require(accessible.active_ribbon_tab(candidate) == live_tab)
-                    return candidate
-                # No matching page proof. Read only visible chrome, never
-                # substitute the last persisted page or cycle through tabs.
+                has_tabs = any(n['surface'] == 'tabs' for n in entry['refresh'])
+                page = cached_pages.get(live_tab) if has_tabs else entry['refresh']
+                if page:
+                    candidate = session.refresh(page, False)
+                    if has_tabs:
+                        require(accessible.active_ribbon_tab(candidate) == live_tab)
+                    # refresh() deliberately tolerates vanished objects. A
+                    # selected tab alone does not prove its groups survived.
+                    if all(node.get('_ref') and all(child.get('_ref') for child in node['children'])
+                           for node in candidate):
+                        return candidate
+                # A tab can report SELECTED before its controls are replaced.
+                # Rebuild visible chrome once. Never click or cycle a page.
                 guard()
-                return session.learn_surfaces(list(session.walk()))
+                result = session.learn_surfaces(list(session.walk()))
+                if live_tab:
+                    require(accessible.active_ribbon_tab(result) == live_tab)
+                result[0]['_rebuilt'] = True
+                return result
             return session.refresh(entry['refresh'], entry['reveal'])
         if isinstance(entry, dict):
             session.control(entry['accesskit'])
@@ -113,7 +125,6 @@ def access(target, learn, entry):
                 try:
                     if entry[0].get('surface') == 'tabs':
                         # Wait briefly for the newly clicked tab to report SELECTED.
-                        target_label = entry[-1].get('label', '')
                         def tab_selected():
                             try:
                                 ref = session.resolve(entry[-1])
@@ -125,6 +136,12 @@ def access(target, learn, entry):
                             if tab_selected():
                                 break
                             time.sleep(.08)
+                        else:
+                            return None
+                        # Give the newly selected page a layout turn before
+                        # recording the groups. The live routes are rechecked
+                        # independently on warm reads and at dispatch.
+                        time.sleep(.12)
                     else:
                         guard()
                         time.sleep(.12)

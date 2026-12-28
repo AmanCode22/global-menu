@@ -505,6 +505,46 @@ class Wire(unittest.TestCase):
         self.assertEqual(b.events, ['combo'])
         self.assertNotIn('Taille', json.dumps(a.persistent(menus)))
 
+    def test_warm_page_with_previous_tabs_groups(self):
+        import bus_worker
+        b = self.b
+        b.add('frame', 23, 'App', ['shell'])
+        b.add('shell', 39, 'Window', ['tabs', 'page'])
+        b.add('tabs', 38, 'Ribbon', ['home', 'insert'])
+        b.add('home', 37, 'Home', state=ACTIVE|{23})
+        b.add('insert', 37, 'Insert')
+        b.add('page', 39, '', ['group', 'second'])
+        b.add('group', 39, 'Illustrations', ['picture'])
+        b.add('picture', 43, 'Picture')
+        b.add('second', 39, 'Styles', ['bold'])
+        b.add('bold', 43, 'Bold')
+        previous = a.persistent(self.s.learn())
+        # Selection changed before the new group was mounted at the same path.
+        b.add('group', 39, 'Clipboard', ['paste'])
+        b.add('paste', 43, 'Paste')
+        def load(page):
+            return bus_worker.access(None, False, dict(refresh=previous, reveal=False,
+                                                        pages={'Home':page}))
+        with patch.object(bus_worker.accessible, 'Session', return_value=self.s), patch.object(
+                bus_worker, 'guard'), patch.object(self.s, 'cleanup'), patch.object(
+                self.s, 'walk', wraps=self.s.walk) as walk:
+            fresh = load(previous)
+            self.assertTrue(fresh[0]['_rebuilt'])
+            self.assertIn('Clipboard', [n['label'] for n in fresh])
+            walk.assert_called_once()
+            walk.reset_mock()
+            warm = load(a.persistent(fresh))
+            walk.assert_not_called()
+            self.assertNotIn('_rebuilt', warm[0])
+            # A startup surface with no tabs can also disappear after the
+            # editor opens. Its missing route must not leave dead headings.
+            old = a.persistent([fresh[1]])
+            old[0]['route'] = [999]
+            repaired = bus_worker.access(None, False, dict(refresh=old, reveal=False))
+            self.assertEqual(a.active_ribbon_tab(repaired), 'Home')
+            walk.assert_called_once()
+            self.assertEqual(b.events, [])
+
     def test_structural_ribbon_groups_and_disabled_controls(self):
         b = self.b
         b.objects['root']['children'] = ['frame']

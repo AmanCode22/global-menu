@@ -1410,7 +1410,7 @@ class GlobalMenuDaemon(object):
                 replace_surface = entry[0].get('surface') in ('tabs', 'strip')
             elif isinstance(entry, dict) and entry.get('refresh'):
                 page = accessible.active_ribbon_tab(menus)
-                replace_surface = bool(entry.get('structural') or
+                replace_surface = bool(menus[0].pop('_rebuilt', False) or entry.get('structural') or
                     (entry.get('reveal') and any(n.get('surface') for n in menus)) or
                     (page and page not in entry.get('pages', {})))
         GLib.idle_add(self._access_done, token, cache, status, menus, replace_surface)
