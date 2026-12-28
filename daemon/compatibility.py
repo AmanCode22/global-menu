@@ -6,79 +6,58 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 
-
-class Refused(Exception):
-    """Only fixed, non-sensitive reason strings belong here."""
-
-
-def require(condition, reason='Refresh required'):
-    if not condition:
-        raise Refused(reason)
+from providers import (
+    Capability,
+    FOCUS_ADAPTER_ENV,
+    Refused,
+    current_deadline,
+    deadline_scope,
+    hyprland_address,
+    hyprland_ipc_request,
+    hyprland_socket_path,
+    ipc_timeout,
+    is_worker_process,
+    niri_ipc_request,
+    require,
+    select_adapter,
+    set_worker_process,
+    sway_ipc_request,
+    sway_nodes,
+)
 
 
 # Focus providers are supplementary to the standard foreign-toplevel
 # bridge. Select one session, never mix window IDs from two compositors.
-PROVIDERS = {'niri':'NIRI_SOCKET', 'hyprland':'HYPRLAND_INSTANCE_SIGNATURE',
-             'sway':'SWAYSOCK'}
+PROVIDERS = dict(FOCUS_ADAPTER_ENV)
 
 
 def focus_provider():
-    requested = os.getenv('GLOBAL_MENU_FOCUS_PROVIDER')
-    if requested:
-        require(requested in PROVIDERS and os.getenv(PROVIDERS[requested]),
-                'ipc_unavailable')
-        return requested
-    active = [name for name, var in PROVIDERS.items() if os.getenv(var)]
-    require(len(active) <= 1, 'ipc_unavailable')
-    return active[0] if active else None
-
-
-_WORKER_PROCESS = False
-
-
-def set_worker_process(enabled=True):
-    """Mark a dedicated helper subprocess as allowed the worker IPC budget."""
-    global _WORKER_PROCESS
-    _WORKER_PROCESS = bool(enabled)
+    return select_adapter(
+        capability=Capability.PROCESS_IDENTITY,
+        require_exists=False,
+        strict=True,
+    )
 
 
 def _niri_ipc_timeout():
-    if _WORKER_PROCESS or threading.current_thread() is not threading.main_thread():
-        return 3.0
-    return .35
+    return ipc_timeout(worker_process=is_worker_process())
 
 
 def _niri_request_raw(path, request):
     """Bound both total wall time and bytes; return raw Ok payload dict."""
-    deadline = time.monotonic() + _niri_ipc_timeout()
-    limit = 4 * 1024 * 1024
-    reply = bytearray()
-
-    def remaining():
-        left = deadline - time.monotonic()
-        require(left > 0, 'ipc_unavailable')
-        return left
-
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(remaining())
-        client.connect(path)
-        client.settimeout(remaining())
-        client.sendall((json.dumps(request) + '\n').encode())
-        while b'\n' not in reply:
-            require(len(reply) < limit, 'ipc_unavailable')
-            client.settimeout(remaining())
-            chunk = client.recv(min(65536, limit - len(reply)))
-            require(chunk, 'ipc_unavailable')
-            reply.extend(chunk)
-    value = json.loads(reply.split(b'\n', 1)[0])
-    require(isinstance(value, dict) and isinstance(value.get('Ok'), dict)
-            and request in value['Ok'], 'ipc_unavailable')
-    return value['Ok'][request]
+    return niri_ipc_request(
+        path,
+        request,
+        deadline=current_deadline(_niri_ipc_timeout()),
+        worker_process=is_worker_process(),
+        strict=True,
+    )
 
 
 def _niri_request(path, request):
@@ -93,22 +72,23 @@ def window_placement(target):
         provider = focus_provider()
         if provider == 'niri' and os.getenv('NIRI_SOCKET'):
             path = os.getenv('NIRI_SOCKET')
-            wins = _niri_request_raw(path, 'Windows')
-            if not isinstance(wins, list):
-                return None, ''
-            win = next((w for w in wins if isinstance(w, dict) and w.get('id') == target[0]), None)
-            if not win or win.get('is_focused') is not True or (
-                    win.get('app_id'), win.get('pid')) != tuple(target[1:3]):
-                return None, ''
-            ws_id = win.get('workspace_id')
-            output = ''
-            if type(ws_id) is int:
-                workspaces = _niri_request_raw(path, 'Workspaces')
-                if isinstance(workspaces, list):
-                    ws = next((w for w in workspaces if isinstance(w, dict) and w.get('id') == ws_id), None)
-                    if ws and ws.get('is_focused') is True and isinstance(ws.get('output'), str):
-                        output = ws['output']
-            return (ws_id if type(ws_id) is int else None), output
+            with deadline_scope(_niri_ipc_timeout()):
+                wins = _niri_request_raw(path, 'Windows')
+                if not isinstance(wins, list):
+                    return None, ''
+                win = next((w for w in wins if isinstance(w, dict) and w.get('id') == target[0]), None)
+                if not win or win.get('is_focused') is not True or (
+                        win.get('app_id'), win.get('pid')) != tuple(target[1:3]):
+                    return None, ''
+                ws_id = win.get('workspace_id')
+                output = ''
+                if type(ws_id) is int:
+                    workspaces = _niri_request_raw(path, 'Workspaces')
+                    if isinstance(workspaces, list):
+                        ws = next((w for w in workspaces if isinstance(w, dict) and w.get('id') == ws_id), None)
+                        if ws and ws.get('is_focused') is True and isinstance(ws.get('output'), str):
+                            output = ws['output']
+                return (ws_id if type(ws_id) is int else None), output
     except (Refused, OSError, ValueError, TypeError):
         pass
     return None, ''
@@ -117,18 +97,27 @@ def window_placement(target):
 def _read_json(argv):
     # Missing tools leave the protocol-only path available. A broken IPC
     # connection is different: don't substitute a different compositor.
-    path = os.getenv('NIRI_SOCKET') if argv[:3] == ['niri', 'msg', '-j'] else None
+    niri_path = os.getenv('NIRI_SOCKET') if argv[:3] == ['niri', 'msg', '-j'] else None
+    sway_path = os.getenv('SWAYSOCK') if argv == ['swaymsg', '-r', '-t', 'get_tree'] else None
+    hypr_path = (hyprland_socket_path()
+                 if argv[:2] == ['hyprctl', '-j'] and len(argv) == 3
+                 and argv[2] in ('activewindow', 'clients')
+                 else None)
     try:
-        if path:
+        if niri_path:
             request = {'focused-window': 'FocusedWindow', 'windows': 'Windows'}.get(argv[3])
             require(request, 'ipc_unavailable')
-            return _niri_request(path, request)
+            return _niri_request(niri_path, request)
+        if sway_path:
+            return sway_ipc_request(sway_path, 4, deadline=current_deadline(_niri_ipc_timeout()))
+        if hypr_path:
+            return hyprland_ipc_request(hypr_path, 'j/' + argv[2], deadline=current_deadline(_niri_ipc_timeout()))
         raw = subprocess.check_output(argv, timeout=.35, stderr=subprocess.DEVNULL)
         return json.loads(raw)
     except FileNotFoundError:
-        require(not path, 'ipc_unavailable')
+        require(not niri_path and not sway_path, 'ipc_unavailable')
         return None
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, struct.error, subprocess.SubprocessError):
         raise Refused('ipc_unavailable')
 
 
@@ -149,27 +138,11 @@ def _identity(key, app, pid):
 
 
 def _address(row):
-    try:
-        address = row.get('address', '')
-        return int(address, 16) if isinstance(address, str) and address.startswith('0x') else None
-    except ValueError:
-        return None
+    return hyprland_address(row)
 
 
 def _sway_nodes(tree):
-    require(isinstance(tree, dict), 'ipc_unavailable')
-    stack = [tree]
-    seen = 0
-    while stack:
-        row = stack.pop()
-        require(isinstance(row, dict), 'ipc_unavailable')
-        seen += 1
-        require(seen <= 10000, 'ipc_unavailable')
-        yield row
-        for field in ('nodes', 'floating_nodes'):
-            children = row.get(field, [])
-            require(isinstance(children, list), 'ipc_unavailable')
-            stack.extend(children)
+    return sway_nodes(tree)
 
 
 def focus():

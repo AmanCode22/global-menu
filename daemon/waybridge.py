@@ -17,17 +17,41 @@ Wire protocol notes:
     by the server are >= 0xff000000
 """
 
-import json
 import os
-import shutil
 import socket
 import struct
 import subprocess
 import threading
 import time
 
-MAX_IPC_BYTES = 4 * 1024 * 1024
-IPC_TIMEOUT_SEC = 2.0
+from providers import (
+    ActiveWindowEvidence,
+    Capability,
+    ConnectionHealth,
+    EpochTracker,
+    EvidenceSnapshot,
+    EvidenceState,
+    HyprlandAdapter,
+    IPC_TIMEOUT_SEC,
+    LifetimeTable,
+    MAX_IPC_BYTES,
+    NiriAdapter,
+    OutputPlacementEvidence,
+    ProcessIdentityEvidence,
+    ProviderId,
+    SwayAdapter,
+    UmbrielAdapter,
+    WindowManagementEvidence,
+    WindowRecord,
+    WorkspaceOccupancyEvidence,
+    hyprland_desktop,
+    is_umbriel as _is_umbriel,
+    niri_desktop,
+    query_workspace_desktop,
+    select_adapter,
+    sway_desktop,
+    umbriel_desktop,
+)
 
 # Umbriel ignores foreign-toplevel maximize/fullscreen requests (it only
 # handles activate, close and minimize), so on Umbriel those two go through
@@ -39,334 +63,39 @@ UMBRIEL_GEOMETRY_ACTIONS = {
 }
 
 
-def _target_result(empty, all_windows, visible_windows, target, identity):
-    """Return occupancy and uniquely matched target membership, if requested.
-
-    Titles and app IDs are only usable together and must match exactly across
-    both protocol views. Ambiguous/missing identity is never authorization.
-    """
-    if target is None or empty is None:
-        return empty
-    if not all(isinstance(value, str) and value for value in target):
-        return empty, False
-    matches = [row for row in all_windows if identity(row) == target]
-    return empty, len(matches) == 1 and any(row is matches[0] for row in visible_windows)
-
-
-def umbriel_desktop(windows, workspaces, target=None):
-    """True when the focused workspace shows no window.
-
-    Umbriel knows workspaces, which the foreign-toplevel protocol does not:
-    a shell panel taking keyboard focus deactivates the app window without
-    leaving its workspace, so "nothing activated" is no proof of an empty
-    desktop there. Minimized and scratchpad windows do not count; pinned
-    windows count on their output.
-    """
-    if (not isinstance(windows, list) or not isinstance(workspaces, list) or
-            not all(isinstance(row, dict) for row in windows + workspaces)):
-        return None
-    focused_rows = [w for w in workspaces if w.get('focused') is True]
-    focused = focused_rows[0] if len(focused_rows) == 1 else None
-    if focused is None:
-        return None
-    visible = [win for win in windows
-               if not win.get('minimized') and not win.get('scratchpad')
-               and (win.get('workspace') == focused.get('id') or (
-                   win.get('pinned') and win.get('output') == focused.get('output')))]
-    return _target_result(not visible, windows, visible, target,
-                          lambda row: (row.get('app_id'), row.get('title')))
-
-
-def _remaining(deadline, label):
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise TimeoutError('%s ipc deadline exceeded' % label)
-    return left
-
-
 def query_umbriel_desktop(target=None):
-    """umbriel_desktop() from the live IPC; None when it cannot answer.
-    Uses one shared end-to-end deadline across both subprocess queries."""
-    deadline = time.monotonic() + IPC_TIMEOUT_SEC
-    try:
-        found = []
-        for what in ('windows', 'workspaces'):
-            out = subprocess.run(['umbriel', what, '--json'], capture_output=True,
-                                 timeout=_remaining(deadline, 'umbriel'),
-                                 check=True).stdout
-            data = json.loads(out)
-            found.append(data.get('data', data) if isinstance(data, dict) else data)
-        return umbriel_desktop(*found, target=target)
-    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
-        return None
-
-
-def niri_desktop(windows, workspaces, target=None):
-    """True when Niri's focused workspace shows no window.
-
-    Layer-shell overlays such as Noctalia's launcher clear toplevel activation
-    without leaving the workspace, so "nothing activated" must not switch the
-    bar to Finder or disable /hud while a window is still on that workspace.
-    """
-    if (not isinstance(windows, list) or not isinstance(workspaces, list) or
-            not all(isinstance(row, dict) for row in windows + workspaces)):
-        return None
-    focused_rows = [w for w in workspaces if w.get('is_focused') is True]
-    focused = focused_rows[0] if len(focused_rows) == 1 else None
-    if focused is None:
-        return None
-    ws_id = focused.get('id')
-    visible = [win for win in windows if win.get('workspace_id') == ws_id]
-    return _target_result(not visible, windows, visible, target,
-                          lambda row: (row.get('app_id'), row.get('title')))
-
-
-def _niri_ipc(path, request, deadline=None):
-    if deadline is None:
-        deadline = time.monotonic() + IPC_TIMEOUT_SEC
-    buf = bytearray()
-
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(_remaining(deadline, 'niri'))
-        sock.connect(path)
-        sock.settimeout(_remaining(deadline, 'niri'))
-        sock.sendall(json.dumps(request).encode('utf-8') + b'\n')
-        while b'\n' not in buf:
-            if len(buf) >= MAX_IPC_BYTES:
-                raise ValueError('niri ipc response too large')
-            sock.settimeout(_remaining(deadline, 'niri'))
-            chunk = sock.recv(min(65536, MAX_IPC_BYTES - len(buf)))
-            if not chunk:
-                break
-            buf.extend(chunk)
-    raw = bytes(buf).split(b'\n', 1)[0]
-    if not raw:
-        return None
-    reply = json.loads(raw)
-    if not isinstance(reply, dict) or 'Ok' not in reply:
-        return None
-    ok = reply['Ok']
-    if isinstance(ok, dict) and request in ok:
-        return ok[request]
-    return ok
+    return UmbrielAdapter().query_occupancy(target=target)
 
 
 def query_niri_desktop(target=None):
-    """niri_desktop() using one shared end-to-end deadline; None when unavailable."""
-    path = os.environ.get('NIRI_SOCKET')
-    if not path:
-        return None
-    deadline = time.monotonic() + IPC_TIMEOUT_SEC
-    try:
-        windows = _niri_ipc(path, 'Windows', deadline=deadline)
-        workspaces = _niri_ipc(path, 'Workspaces', deadline=deadline)
-        return niri_desktop(windows, workspaces, target=target)
-    except (OSError, ValueError, TypeError):
-        return None
-
-
-def _node_children(node):
-    nodes = node.get('nodes')
-    floating = node.get('floating_nodes')
-    out = []
-    if isinstance(nodes, list):
-        out.extend(nodes)
-    if isinstance(floating, list):
-        out.extend(floating)
-    return out
-
-
-def sway_desktop(tree, target=None):
-    """True when Sway/i3's focused workspace has no tiled or floating windows."""
-    if not isinstance(tree, dict):
-        return None
-    focused_ws = []
-
-    def _node_has_focus(node):
-        if not isinstance(node, dict):
-            return False
-        if node.get('focused') is True:
-            return True
-        return any(_node_has_focus(c) for c in _node_children(node))
-
-    def walk(node):
-        if not isinstance(node, dict):
-            return
-        if node.get('type') == 'workspace':
-            if node.get('focused') is True or any(_node_has_focus(c) for c in _node_children(node)):
-                focused_ws.append(node)
-            return
-        for child in _node_children(node):
-            walk(child)
-
-    walk(tree)
-    if len(focused_ws) != 1:
-        return None
-    empty = not _node_children(focused_ws[0])
-    if target is None:
-        return empty
-
-    def leaves(node):
-        if not isinstance(node, dict):
-            return []
-        children = _node_children(node)
-        if children:
-            return [leaf for child in children for leaf in leaves(child)]
-        return [node] if node.get('type') in ('con', 'floating_con') else []
-
-    return _target_result(empty, leaves(tree), leaves(focused_ws[0]), target,
-                          lambda row: (row.get('app_id'), row.get('name')))
-
-
-def hyprland_desktop(active_ws, clients, target=None):
-    """True when Hyprland's active workspace has no mapped, unhidden clients."""
-    if not isinstance(active_ws, dict) or not isinstance(active_ws.get('id'), int):
-        return None
-    if not isinstance(clients, list) or not all(isinstance(c, dict) for c in clients):
-        return None
-    ws_id = active_ws['id']
-    monitor_id = active_ws.get('monitorID')
-    visible = []
-    for client in clients:
-        if client.get('mapped', True) is False or client.get('hidden', False) is True:
-            continue
-        if client.get('pinned') is True and monitor_id is not None and client.get('monitor') == monitor_id:
-            visible.append(client)
-            continue
-        ws = client.get('workspace')
-        if isinstance(ws, dict) and ws.get('id') == ws_id:
-            visible.append(client)
-    return _target_result(not visible, clients, visible, target,
-                          lambda row: (row.get('class'), row.get('title')))
-
-
-def _sway_ipc(path, msg_type, deadline=None):
-    if deadline is None:
-        deadline = time.monotonic() + IPC_TIMEOUT_SEC
-    header = b'i3-ipc' + struct.pack('<II', 0, msg_type)
-
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(_remaining(deadline, 'sway'))
-        sock.connect(path)
-        sock.settimeout(_remaining(deadline, 'sway'))
-        sock.sendall(header)
-        resp_hdr = bytearray()
-        while len(resp_hdr) < 14:
-            sock.settimeout(_remaining(deadline, 'sway'))
-            chunk = sock.recv(14 - len(resp_hdr))
-            if not chunk:
-                return None
-            resp_hdr.extend(chunk)
-        if not bytes(resp_hdr).startswith(b'i3-ipc'):
-            return None
-        length = struct.unpack_from('<I', resp_hdr, 6)[0]
-        if length > MAX_IPC_BYTES:
-            raise ValueError('sway ipc response too large')
-        body = bytearray()
-        while len(body) < length:
-            sock.settimeout(_remaining(deadline, 'sway'))
-            chunk = sock.recv(min(65536, length - len(body)))
-            if not chunk:
-                return None
-            body.extend(chunk)
-    return json.loads(bytes(body))
+    return NiriAdapter().query_occupancy(target=target)
 
 
 def query_sway_desktop(target=None):
-    """sway_desktop() from Sway/i3's direct Unix socket IPC; None when unavailable."""
-    path = os.environ.get('SWAYSOCK')
-    if not path:
-        return None
-    try:
-        return sway_desktop(_sway_ipc(path, 4, deadline=time.monotonic() + IPC_TIMEOUT_SEC), target=target)
-    except (OSError, ValueError, TypeError, struct.error):
-        return None
-
-
-def _hyprland_ipc(path, request, deadline=None):
-    if deadline is None:
-        deadline = time.monotonic() + IPC_TIMEOUT_SEC
-    buf = bytearray()
-
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(_remaining(deadline, 'hyprland'))
-        sock.connect(path)
-        sock.settimeout(_remaining(deadline, 'hyprland'))
-        sock.sendall(request.encode('utf-8'))
-        while True:
-            if len(buf) >= MAX_IPC_BYTES:
-                raise ValueError('hyprland ipc response too large')
-            sock.settimeout(_remaining(deadline, 'hyprland'))
-            chunk = sock.recv(min(65536, MAX_IPC_BYTES - len(buf)))
-            if not chunk:
-                break
-            buf.extend(chunk)
-    if not buf:
-        return None
-    return json.loads(bytes(buf))
+    return SwayAdapter().query_occupancy(target=target)
 
 
 def query_hyprland_desktop(target=None):
-    """hyprland_desktop() using one shared end-to-end deadline; None when unavailable."""
-    sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
-    if not sig:
-        return None
-    runtime = os.environ.get('XDG_RUNTIME_DIR')
-    candidates = []
-    if runtime:
-        candidates.append(os.path.join(runtime, 'hypr', sig, '.socket.sock'))
-    candidates.append(os.path.join('/tmp', 'hypr', sig, '.socket.sock'))
-    path = next((p for p in candidates if os.path.exists(p)), None)
-    if not path:
-        return None
-    deadline = time.monotonic() + IPC_TIMEOUT_SEC
-    try:
-        active_ws = _hyprland_ipc(path, 'j/activeworkspace', deadline=deadline)
-        clients = _hyprland_ipc(path, 'j/clients', deadline=deadline)
-        return hyprland_desktop(active_ws, clients, target=target)
-    except (OSError, ValueError, TypeError):
-        return None
+    return HyprlandAdapter().query_occupancy(target=target)
 
 
 def is_umbriel():
-    desktops = os.environ.get('XDG_CURRENT_DESKTOP', '').lower().split(':')
-    return 'umbriel' in desktops and shutil.which('umbriel') is not None
+    return _is_umbriel()
 
 
 def detect_workspace_provider(exists=os.path.exists):
     """Return the single active optional workspace adapter, or None.
 
-    Global Menu never requires a compositor-specific adapter. When no adapter
-    is available — or when two live adapter sockets conflict without an
-    explicit GLOBAL_MENU_FOCUS_PROVIDER override — callers fall back to
-    universal Wayland protocol capabilities and explicit state reporting.
+    Delegates to providers.select_adapter() so focus proof and workspace
+    occupancy share one conflict-aware provider selection path.
     """
-    requested = os.environ.get('GLOBAL_MENU_FOCUS_PROVIDER')
-    if requested:
-        if requested in WORKSPACE_PROVIDERS:
-            return requested
-        return None
-    live = []
-    niri = os.environ.get('NIRI_SOCKET')
-    if niri and exists(niri):
-        live.append('niri')
-    sway = os.environ.get('SWAYSOCK')
-    if sway and exists(sway):
-        live.append('sway')
-    sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
-    if sig:
-        runtime = os.environ.get('XDG_RUNTIME_DIR')
-        paths = ([os.path.join(runtime, 'hypr', sig, '.socket.sock')] if runtime else []) + [
-            os.path.join('/tmp', 'hypr', sig, '.socket.sock')
-        ]
-        if any(exists(p) for p in paths):
-            live.append('hyprland')
-    if is_umbriel():
-        live.append('umbriel')
-    # Never mix workspace state from conflicting live compositor sockets.
-    if len(live) != 1:
-        return None
-    return live[0]
+    return select_adapter(
+        capability=Capability.WORKSPACE_OCCUPANCY,
+        exists=exists,
+        require_exists=True,
+        strict=False,
+        require_present_on_override=False,
+    )
 
 
 # Common optional-adapter contract: each returns True (empty workspace),
@@ -377,14 +106,6 @@ WORKSPACE_PROVIDERS = {
     'hyprland': query_hyprland_desktop,
     'umbriel': query_umbriel_desktop,
 }
-
-
-def query_workspace_desktop(provider, target=None):
-    """Query occupancy and optionally target membership via an optional adapter."""
-    fn = WORKSPACE_PROVIDERS.get(provider)
-    if fn is None:
-        return None
-    return fn(target=target)
 
 
 EXT_WORKSPACE_IFACE = 'ext_workspace_manager_v1'
@@ -445,9 +166,9 @@ class WaylandError(Exception):
 
 class Toplevel(object):
     __slots__ = ('wid', 'app_id', 'title', 'maximized', 'minimized',
-                 'fullscreen', 'activated')
+                 'fullscreen', 'activated', 'lifetime')
 
-    def __init__(self, wid):
+    def __init__(self, wid, lifetime=None):
         self.wid = wid
         self.app_id = ''
         self.title = ''
@@ -455,6 +176,7 @@ class Toplevel(object):
         self.minimized = False
         self.fullscreen = False
         self.activated = False
+        self.lifetime = lifetime
 
     def summary(self):
         return {
@@ -491,6 +213,11 @@ class WaylandBridge(object):
         self.protocols = {}          # advertised Wayland protocol -> max version
         self.workspace_provider = detect_workspace_provider()
         self.umbriel = is_umbriel()
+        self._epochs = EpochTracker(initial_epoch=1)
+        self._lifetimes = LifetimeTable('wlr-foreign-toplevel', epoch=self._epochs.epoch)
+        self._health_state = EvidenceState.UNKNOWN
+        self._health_reason = ''
+        self._last_snapshot_ts = 0.0
 
         self._rfd, self._wfd = os.pipe()
         # drain() is called from the GLib main loop and must never block:
@@ -529,9 +256,15 @@ class WaylandBridge(object):
             elif kind == 'update':
                 changed = True
             elif kind == 'lost':
-                # compositor socket died: immediately drop unsafe targets
-                # and stale advertised capabilities
+                # compositor socket died: immediately drop unsafe targets,
+                # bump the connection epoch, retire all handles, and drop
+                # stale advertised capabilities
                 disconnected = True
+                new_epoch = self._epochs.next_epoch()
+                self._lifetimes.reset(new_epoch)
+                self._health_state = EvidenceState.DISCONNECTED
+                self._health_reason = str(payload or 'socket_lost')
+                self._last_snapshot_ts = time.monotonic()
                 self.protocols.clear()
                 self.manager_id = None
                 self.manager_version = 0
@@ -581,6 +314,10 @@ class WaylandBridge(object):
             self._sock = None
             return False
 
+        self._health_state = EvidenceState.KNOWN
+        self._health_reason = ''
+        self._epochs.next_revision()
+        self._last_snapshot_ts = time.monotonic()
         self._running = True
         self._thread = threading.Thread(target=self._run, name='wayland-bridge')
         self._thread.daemon = True
@@ -692,7 +429,9 @@ class WaylandBridge(object):
             obj_id, word = struct.unpack_from('<II', buf, 0)
             size = word >> 16
             opcode = word & 0xffff
-            if size < 8 or len(buf) < size:
+            if size < 8 or size % 4 != 0:
+                raise ValueError('malformed wayland message header')
+            if len(buf) < size:
                 break
             messages.append((obj_id, opcode, buf[8:size]))
             buf = buf[size:]
@@ -715,9 +454,32 @@ class WaylandBridge(object):
         self._send(2, 0, payload)                             # registry.bind
         self._log('bound %s v%d' % (MANAGER_IFACE, self.manager_version))
 
+    def _capability_set(self):
+        caps = set()
+        if self.has_toplevels():
+            caps.update((
+                Capability.WINDOW_ENUMERATION,
+                Capability.ACTIVE_WINDOW,
+                Capability.WINDOW_MANAGEMENT,
+                Capability.CONNECTION_HEALTH,
+            ))
+            if self.manager_version >= 2:
+                caps.add(Capability.FULLSCREEN)
+        return frozenset(caps)
+
+    def _supported_window_actions(self):
+        if not self.has_toplevels():
+            return frozenset()
+        actions = {'minimize', 'unminimize', 'maximize', 'unmaximize',
+                   'close', 'quit', 'unminimize_all', 'restore'}
+        if self.manager_version >= 2:
+            actions.update(('fullscreen', 'unset_fullscreen'))
+        return frozenset(actions)
+
     def capabilities(self):
         """Explicit protocol-first capability report for the active session."""
         protos = getattr(self, 'protocols', {})
+        cap_set = self._capability_set()
         return {
             'toplevels': self.has_toplevels(),
             'fullscreen': self.has_toplevels() and self.manager_version >= 2,
@@ -725,7 +487,99 @@ class WaylandBridge(object):
             'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
             'protocols': dict(protos),
             'workspaceAdapter': getattr(self, 'workspace_provider', None),
+            'capabilitySet': sorted(c.value for c in cap_set),
+            'epoch': self._epochs.epoch,
+            'revision': self._epochs.revision,
+            'health': self._health_state.value,
         }
+
+    def evidence_snapshot(self, now=None):
+        """Build an immutable EvidenceSnapshot for wlr-foreign-toplevel only.
+
+        Does not fabricate PID proof, workspace occupancy, or output placement.
+        """
+        ts = time.monotonic() if now is None else float(now)
+        epoch = self._epochs.epoch
+        revision = self._epochs.revision
+        connected = self.has_toplevels() and self._health_state is EvidenceState.KNOWN
+        provider = ProviderId('wlr-foreign-toplevel', 'wayland-protocol', self.manager_version)
+        health_state = (self._health_state if self._health_state is EvidenceState.DISCONNECTED
+                        else (EvidenceState.KNOWN if connected else EvidenceState.UNKNOWN))
+        health = ConnectionHealth(provider, epoch, revision, connected, health_state,
+                                  self._last_snapshot_ts or ts, self._health_reason)
+        if not connected:
+            return EvidenceSnapshot.unknown(
+                provider=provider,
+                epoch=epoch,
+                revision=revision,
+                health_state=health_state,
+                connected=False,
+                capabilities=frozenset(),
+                reason=self._health_reason or 'no_toplevel_manager',
+                timestamp=ts,
+            )
+        win = self.focused_window()
+        if win is not None and win.activated:
+            active = ActiveWindowEvidence(
+                EvidenceState.KNOWN, provider, epoch, revision, ts,
+                lifetime=win.lifetime, app_id=win.app_id or None, title=win.title or None,
+            )
+        else:
+            active = ActiveWindowEvidence(
+                EvidenceState.UNKNOWN, provider, epoch, revision, ts,
+                lifetime=win.lifetime if win is not None else None,
+                app_id=win.app_id or None if win is not None else None,
+                reason='inactive' if win is not None else 'no_focused_window',
+            )
+        actions = self._supported_window_actions()
+        wm = WindowManagementEvidence(
+            EvidenceState.KNOWN if (win is not None and actions) else EvidenceState.UNKNOWN,
+            provider, epoch, revision, ts,
+            lifetime=win.lifetime if win is not None else None,
+            supported_actions=actions,
+        )
+        records = tuple(
+            WindowRecord(
+                lifetime=t.lifetime,
+                provider=provider,
+                app_id=t.app_id or None,
+                title=t.title or None,
+                activated=bool(t.activated),
+                maximized=bool(t.maximized),
+                minimized=bool(t.minimized),
+                fullscreen=bool(t.fullscreen) if self.manager_version >= 2 else None,
+                outputs=frozenset(),
+                output_state=EvidenceState.UNKNOWN,
+                timestamp=ts,
+            )
+            for t in list(self.toplevels.values())
+            if t.lifetime is not None
+        )
+        return EvidenceSnapshot(
+            provider=provider,
+            epoch=epoch,
+            revision=revision,
+            timestamp=self._last_snapshot_ts or ts,
+            seat=None,
+            serial=None,
+            capabilities=self._capability_set(),
+            health=health,
+            active_window=active,
+            process_identity=ProcessIdentityEvidence(
+                EvidenceState.UNSUPPORTED, provider, epoch, revision, ts,
+                reason='protocol_has_no_pid',
+            ),
+            workspace_occupancy=WorkspaceOccupancyEvidence(
+                EvidenceState.UNSUPPORTED, provider, epoch, revision, ts,
+                reason='protocol_has_no_workspace',
+            ),
+            output_placement=OutputPlacementEvidence(
+                EvidenceState.UNSUPPORTED, provider, epoch, revision, ts,
+                reason='protocol_has_no_placement',
+            ),
+            window_management=wm,
+            windows=records,
+        )
 
     def _read_loop(self):
         buf = b''
@@ -748,31 +602,53 @@ class WaylandBridge(object):
             return
         if obj_id == self.manager_id:
             if opcode == MGR_TOPLEVEL:
+                if len(payload) < 4:
+                    raise ValueError('truncated toplevel event')
                 new_id = struct.unpack_from('<I', payload, 0)[0]
-                self.toplevels[new_id] = Toplevel(new_id)
+                lifetime = self._lifetimes.register(new_id)
+                self.toplevels[new_id] = Toplevel(new_id, lifetime=lifetime)
+                self._epochs.next_revision()
+                self._last_snapshot_ts = time.monotonic()
                 self._enqueue('update', None)
+            elif opcode == MGR_FINISHED:
+                self.manager_id = None
+                self.manager_version = 0
+                self._enqueue('lost', 'manager_finished')
             return
         win = self.toplevels.get(obj_id)
         if win is None:
             return
         if opcode == H_TITLE:
             win.title = self._parse_args('s', payload)[0]
+            self._epochs.next_revision()
+            self._last_snapshot_ts = time.monotonic()
         elif opcode == H_APP_ID:
             win.app_id = self._parse_args('s', payload)[0]
+            self._epochs.next_revision()
+            self._last_snapshot_ts = time.monotonic()
             self._maybe_focus(win)
         elif opcode == H_STATE:
             states = self._parse_args('a', payload)[0]
+            if len(states) % 4 != 0:
+                raise ValueError('malformed state array')
             values = struct.unpack('<%dI' % (len(states) // 4), states) if states else ()
             win.maximized = STATE_MAXIMIZED in values
             win.minimized = STATE_MINIMIZED in values
             win.fullscreen = STATE_FULLSCREEN in values
             was = win.activated
             win.activated = STATE_ACTIVATED in values
+            self._epochs.next_revision()
+            self._last_snapshot_ts = time.monotonic()
             if win.activated != was:
                 self._maybe_focus(win)
         elif opcode == H_DONE:
+            self._epochs.next_revision()
+            self._last_snapshot_ts = time.monotonic()
             self._enqueue('update', None)
         elif opcode == H_CLOSED:
+            self._lifetimes.retire(obj_id)
+            self._epochs.next_revision()
+            self._last_snapshot_ts = time.monotonic()
             self._enqueue('update', None)
             if self.focused_wid == obj_id:
                 self.focused_wid = None
@@ -793,20 +669,31 @@ class WaylandBridge(object):
     def _parse_args(signature, payload):
         values = []
         offset = 0
+        total = len(payload)
         for kind in signature:
             if kind in 'ounfi':
+                if offset + 4 > total:
+                    raise ValueError('truncated wayland argument')
                 (raw,) = struct.unpack_from('<I', payload, offset)
                 values.append(raw)
                 offset += 4
             elif kind == 's':
+                if offset + 4 > total:
+                    raise ValueError('truncated wayland string length')
                 (length,) = struct.unpack_from('<I', payload, offset)
                 offset += 4
+                if length == 0 or offset + length > total:
+                    raise ValueError('truncated wayland string')
                 values.append(payload[offset:offset + length - 1].decode('utf-8', 'replace'))
                 offset += length
                 offset += (-offset) % 4
             elif kind == 'a':
+                if offset + 4 > total:
+                    raise ValueError('truncated wayland array length')
                 (length,) = struct.unpack_from('<I', payload, offset)
                 offset += 4
+                if offset + length > total:
+                    raise ValueError('truncated wayland array')
                 values.append(payload[offset:offset + length])
                 offset += length
                 offset += (-offset) % 4
@@ -839,9 +726,17 @@ class WaylandBridge(object):
         return any(t.activated for t in self.toplevels.values())
 
     def window_action(self, action, expected=None, *, pinned=None):
+        def _same_lifetime(live, ref):
+            ref_life = getattr(ref, 'lifetime', None)
+            if ref_life is None:
+                return True
+            live_life = getattr(live, 'lifetime', None)
+            return live_life is not None and live_life.matches(ref_life)
+
         if expected is not None:
             win = self.focused_window()
             if (action not in ('maximize', 'minimize') or win is not expected
+                    or not _same_lifetime(win, expected)
                     or not win.activated or self.toplevels.get(win.wid) is not win):
                 return False
             # Preserve Phase 6's pinned reversible action path.
@@ -858,7 +753,8 @@ class WaylandBridge(object):
             return restored
         win = self.focused_window()
         if win is None or (pinned is not None and
-                           (win is not pinned or not win.activated)):
+                           (win is not pinned or not _same_lifetime(win, pinned)
+                            or not win.activated)):
             return False
         wid = win.wid
         if self.umbriel:
