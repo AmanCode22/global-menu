@@ -244,7 +244,7 @@ def menu_process():
 
 def activation(daemon, bridge):
     from waybridge import Toplevel
-    window = Toplevel(123)
+    window = Toplevel(123, bridge._lifetimes.register(123))
     window.app_id = Path(sys.executable).resolve().name
     window.activated = True
     bridge.toplevels = {123: window}
@@ -310,9 +310,12 @@ def focus_changes(data):
     from waybridge import WaylandBridge, Toplevel
     daemon = GlobalMenuDaemon(str(data), str(root / 'shortcuts/apps'))
     daemon.out.line = lambda _msg: None  # never print the handshake
-    assert daemon.setup() and daemon.registrar.owned
-    bridge = WaylandBridge(on_focus=daemon._on_focus_changed)
-    daemon.wayland = daemon.fallback.wayland = bridge
+    # Supply synthetic commits on the watched bridge. A live retry worker
+    # for the intentionally absent socket would invalidate this fixture.
+    from unittest.mock import patch
+    with patch.object(WaylandBridge, 'start', return_value=True):
+        assert daemon.setup() and daemon.registrar.owned
+    bridge = daemon.wayland
     bridge.manager_id = 1
     from providers import EvidenceState
     bridge._health_state = EvidenceState.KNOWN

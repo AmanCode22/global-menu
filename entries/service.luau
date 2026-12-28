@@ -238,6 +238,9 @@ local function onLine(line)
             fallbackMenus = noctalia.getConfig("fallback_menus") == true,
             accessibleMenus = noctalia.getConfig("accessible_menus") == true,
         }))
+    elseif kind == "capabilities" then
+        features = msg.features or {}
+        noctalia.state.set("features", features)
     elseif kind == "menu" then
         lastPingMs = noctalia.nowMs()
         if msg.body ~= nil then

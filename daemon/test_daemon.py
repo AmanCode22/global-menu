@@ -538,3 +538,19 @@ finally:
 print('GTK probe OK: hyphenated app id, invalid object path')
 
 print('ALL DAEMON TESTS PASSED')
+
+
+def focused_bridge(case, daemon):
+    """Install a committed WLR fixture for command dispatch tests."""
+    import time
+    bridge = daemon.wayland = WaylandBridge(on_disconnect=daemon._on_wayland_disconnected)
+    case.addCleanup(bridge.stop)
+    bridge.manager_id = 5
+    bridge.manager_version = 2
+    bridge._health_state = gmd.EvidenceState.KNOWN
+    bridge._last_health_ts = time.monotonic()
+    daemon.window = Toplevel(14, bridge._lifetimes.register(14))
+    daemon.window.activated = True
+    bridge.toplevels[14] = daemon.window
+    bridge.focused_wid = 14
+    return bridge

@@ -286,6 +286,7 @@ class GlobalMenuDaemon(object):
         self._workspace_watch = 0
         self._workspace_timeout = self._workspace_retry = 0
         self._workspace_attempts = 0
+        self._wayland_ready_epoch = 0
         self._workspace_since = None
         self._workspace_epoch = 1
         self._workspace_rev = 0
@@ -447,35 +448,53 @@ class GlobalMenuDaemon(object):
 
     def _emit_hello(self):
         """The one-time handshake: port + private token for the HTTP API."""
-        caps = self.wayland.capabilities() if self.wayland is not None else {}
         self.out.line({
             'type': 'hello', 'protocol': PROTOCOL, 'debug': self.debug,
             'port': self._http_port,
             'token': self.token,
-            'features': {
-                'toplevels': (self.wayland is not None and
-                              self.wayland.has_toplevels()),
-                'fullscreen': (self.wayland is not None and
-                               self.wayland.has_toplevels() and
-                               self.wayland.manager_version >= 2),
-                'extWorkspace': bool(caps.get('extWorkspace')),
-                'extToplevelList': bool(caps.get('extToplevelList')),
-                'toplevelList': bool(caps.get('toplevelList')),
-                'toplevelListInitialComplete': bool(caps.get('toplevelListInitialComplete')),
-                'toplevelListHealth': caps.get('toplevelListHealth', EvidenceState.UNKNOWN.value),
-                'toplevelListEpoch': caps.get('toplevelListEpoch', 0),
-                'workspaceTopology': bool(caps.get('workspaceTopology')),
-                'workspaceTopologyHealth': caps.get('workspaceTopologyHealth', EvidenceState.UNKNOWN.value),
-                'workspaceTopologyEpoch': caps.get('workspaceTopologyEpoch', 0),
-                'workspaceAdapter': caps.get('workspaceAdapter'),
-                'capabilitySet': list(caps.get('capabilitySet', ())),
-                'providerEpoch': caps.get('epoch', 0),
-                'health': caps.get('health', EvidenceState.UNKNOWN.value),
-                'wtype': self.keyer.available(),
-                'registrar': self.registrar.owned,
-                'shortcuts': len(self.store.mappings),
-            },
+            'features': self._features(),
         })
+
+    def _features(self):
+        caps = self.wayland.capabilities() if self.wayland is not None else {}
+        return {
+            'connectionState': caps.get('connectionState', 'disconnected'),
+            'connectionEpoch': caps.get('connectionEpoch', 0),
+            'toplevels': (self.wayland is not None and
+                          self.wayland.has_toplevels()),
+            'fullscreen': (self.wayland is not None and
+                           self.wayland.has_toplevels() and
+                           self.wayland.manager_version >= 2),
+            'extWorkspace': bool(caps.get('extWorkspace')),
+            'extToplevelList': bool(caps.get('extToplevelList')),
+            'toplevelList': bool(caps.get('toplevelList')),
+            'toplevelListInitialComplete': bool(caps.get('toplevelListInitialComplete')),
+            'toplevelListHealth': caps.get('toplevelListHealth', EvidenceState.UNKNOWN.value),
+            'toplevelListEpoch': caps.get('toplevelListEpoch', 0),
+            'workspaceTopology': bool(caps.get('workspaceTopology')),
+            'workspaceTopologyHealth': caps.get('workspaceTopologyHealth', EvidenceState.UNKNOWN.value),
+            'workspaceTopologyEpoch': caps.get('workspaceTopologyEpoch', 0),
+            'workspaceAdapter': caps.get('workspaceAdapter'),
+            'capabilitySet': list(caps.get('capabilitySet', ())),
+            'providerEpoch': caps.get('epoch', 0),
+            'health': caps.get('health', EvidenceState.UNKNOWN.value),
+            'wtype': self.keyer.available(),
+            'registrar': self.registrar.owned,
+            'shortcuts': len(self.store.mappings),
+        }
+
+    def _publish_capabilities(self):
+        features = self._features()
+        if (features['connectionState'] == 'ready'
+                and features['connectionEpoch'] != self._wayland_ready_epoch):
+            self._wayland_ready_epoch = features['connectionEpoch']
+            # A long outage may exhaust the independent IPC stream retries.
+            # A synchronized display is a new opportunity, not a budget reset.
+            if not self._workspace_watch and not self._workspace_retry and self._workspace_attempts:
+                self._watch_workspaces()
+        if features != getattr(self, '_last_features', None):
+            self._last_features = features
+            self.out.line({'type': 'capabilities', 'features': features})
 
     def _start_http(self):
         CommandServer.daemon_ref = self
@@ -640,6 +659,7 @@ class GlobalMenuDaemon(object):
     def _on_wayland_watch(self, _fd, _condition):
         if self.wayland:
             self.wayland.drain()
+            self._publish_capabilities()
         return True
 
     def _on_focus_changed(self, app_id, title):
@@ -659,6 +679,7 @@ class GlobalMenuDaemon(object):
         self._workspace_sample = None
         self._cancel_workspace_sample_timer()
         self._empty_workspace = True
+        self._variants.clear()
         self.last_evidence = None
         if self._ready:
             self.resolve()
@@ -1244,13 +1265,13 @@ class GlobalMenuDaemon(object):
         a real protocol EvidenceSnapshot.
         """
         bridge = self.wayland
-        if bridge is None or not hasattr(bridge, 'evidence_snapshot'):
-            return
+        require(bridge is not None and hasattr(bridge, 'evidence_snapshot'), 'provider_disconnected')
         snap = bridge.evidence_snapshot()
         require(isinstance(snap, EvidenceSnapshot) and snap.provider.name == 'wlr-foreign-toplevel'
                 and snap.provider.kind == 'wayland-protocol', 'unsupported_provider')
         win_life = getattr(self.window, 'lifetime', None)
-        require(win_life is not None, 'handle_changed')
+        require(win_life is not None and win_life.epoch == snap.epoch, 'handle_changed')
+        require(Capability.ACTIVE_WINDOW in snap.capabilities, 'unsupported_provider')
         if action is not None:
             require(action in snap.window_management.supported_actions, 'unsupported_action')
         # A native menu popup may deactivate the retained handle. Only the
@@ -1298,10 +1319,11 @@ class GlobalMenuDaemon(object):
                         if self.app_id and self.config['shortcutMenus'] else None)
         self.resolve_fallthrough(pending=True)
         self._departed = None
-        if self.app_id or not self.wayland:
+        tracked = bool(self.wayland and self.wayland.has_toplevels())
+        if self.app_id or (not tracked and not self._wayland_ready_epoch):
             # Invalidate permissions immediately above; coalesce only the
             # expensive native/compositor probe across rapid focus changes.
-            self._schedule_probe(token, self.app_id, bool(self.wayland))
+            self._schedule_probe(token, self.app_id, tracked)
         return False
 
     def _probe(self, token, app, snapshot, tracked):
@@ -1668,10 +1690,10 @@ class GlobalMenuDaemon(object):
             require(live[0] == target[0], 'compositor_window_changed')
             require(live[1] == target[1], 'app_changed')
             require(live[2:] == target[2:], 'process_changed')
+        current = self.wayland.focused_window()
         require(token == self.generation and window is self.window
-                and window is self.wayland.focused_window()
-                and (win_life is None or (getattr(self.wayland.focused_window(), 'lifetime', None) is not None
-                                          and win_life.matches(self.wayland.focused_window().lifetime)))
+                and window is current and not self._empty_workspace
+                and (win_life is None or win_life.matches(current.lifetime))
                 and (window.activated or (native_identity and source == self.source_name)),
                 'focus_changed')
 
@@ -1710,7 +1732,9 @@ class GlobalMenuDaemon(object):
             guard()
             require(target and unique_process_window(target), 'Ambiguous window')
             request = dict(access=dict(target=target, learn=bool(cache), entry=entry))
-            menus = supervisor.run(request, lambda: token == self.generation, guard,
+            menus = supervisor.run(request, lambda: token == self.generation
+                                   and self.window is not None
+                                   and self.window is self.wayland.focused_window(), guard,
                                    on_progress=on_progress if discovery_meta else None)['menus']
             if cache:
                 accessible.render(menus, {})
@@ -2126,6 +2150,8 @@ class GlobalMenuDaemon(object):
             self._discovery = None
         self.trace('shutdown')
         self.generation += 1
+        if self.wayland is not None:
+            self.wayland.stop()
         self.worker.shutdown(wait=True, cancel_futures=True)
         if self._workspace_socket:
             self._workspace_socket.close()
@@ -2140,8 +2166,6 @@ class GlobalMenuDaemon(object):
                 self.reader.stop()
             except Exception:
                 pass
-        if self.wayland is not None:
-            self.wayland.stop()
         if self._http is not None:
             self._http.shutdown()
             self._http.server_close()

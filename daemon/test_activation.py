@@ -6,9 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 
-from test_daemon import gmd
+from test_daemon import focused_bridge, gmd
 from shortcuts import ShortcutStore
-from waybridge import Toplevel
 
 
 class Activation(unittest.TestCase):
@@ -17,9 +16,7 @@ class Activation(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         d = self.d = gmd.GlobalMenuDaemon(temp.name, 'shortcuts/apps')
         d.out.line = Mock()
-        d.window = Toplevel(14)
-        d.window.activated = True
-        d.wayland = SimpleNamespace(focused_window=lambda:d.window, toplevels={14:d.window})
+        focused_bridge(self, d)
         d.store = ShortcutStore('shortcuts/apps',None)
         d.app_title = 'Private-title'
         self.queue = []
@@ -209,6 +206,54 @@ class Activation(unittest.TestCase):
         self.click(key)
         self.queue.pop(0)()
         self.run.assert_not_called()
+
+    def test_disconnect_inside_input_guard_and_cold_discovery(self):
+        d = self.d
+        bridge = d.wayland
+        key = self.mapped('google-chrome')
+        self.click(key)
+        calls = []
+
+        def live():
+            calls.append(True)
+            if len(calls) == 2:
+                bridge._enqueue('lost', None)
+
+        self.focus.side_effect = live
+        self.queue.pop(0)()
+        self.assertEqual(len(calls), 2)
+        self.run.assert_not_called()
+
+        # GLib has yet to drain the loss. Active discovery must be cancelled
+        # and a delayed worker result cannot overwrite the empty menu.
+        d.registrar = Mock(registrations={})
+        d._ready = True
+        d._wayland_ready_epoch = 1
+        token = d.generation
+        pending = d.pending = Mock()
+        d._discovery = dict(generation=token, app=d.app_id, appName='Chrome',
+                            windowId=14, workspaceId=9, output='winit')
+        bridge.drain()
+        pending.cancel.assert_called()
+        self.assertIsNone(d._discovery)
+        self.assertIsNone(d.window)
+        self.assertTrue(any(c.args[0].get('state') == 'cancelled'
+                            for c in d.out.line.call_args_list))
+        index = d.out.hud_index
+        self.assertFalse(d.last_tree)
+        self.assertFalse(d._access_done(token, None, 'Ready', [{'label': 'Late'}]))
+        self.assertIs(index, d.out.hud_index)
+
+    def test_recovered_display_retries_exhausted_workspace_stream_once(self):
+        d = self.d
+        d._workspace_attempts = 3
+        d._watch_workspaces = Mock()
+        d._features = Mock(return_value=dict(connectionState='ready', connectionEpoch=5))
+        d._publish_capabilities()
+        d._publish_capabilities()
+        d._watch_workspaces.assert_called_once()
+        self.assertEqual(d._workspace_attempts, 3)
+        self.assertEqual(d.out.line.call_args.args[0]['type'], 'capabilities')
 
     def test_occupied_workspace_does_not_authorize_retained_handle(self):
         d = self.d

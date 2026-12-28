@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from test_daemon import gmd
+from test_daemon import focused_bridge, gmd
 import accessible as a
 from compatibility import Refused, proxy_socket, unique_process_window
 from keyer import Keyer
@@ -368,6 +368,7 @@ class Wire(unittest.TestCase):
         d = gmd.GlobalMenuDaemon('/unused','')
         d.config['accessibleMenus'] = True
         d.target = (1,self.s.app,20,'start')
+        focused_bridge(self, d)
         d.worker = Mock()
         d._show_accessible(saved)
         item = d.last_tree[1]['children'][2]
@@ -413,11 +414,11 @@ class Wire(unittest.TestCase):
         d = gmd.GlobalMenuDaemon('/unused','')
         d.config['accessibleMenus'] = True
         d.target = (1,self.s.app,20,'start')
+        focused_bridge(self, d)
         d.worker = Mock()
         d._show_accessible(saved)
         d.access_busy = 'passive'
         d.pending = old = Mock()
-        d.window = Mock(activated=True)
         d._guard = Mock()
         key = d.last_tree[1]['children'][2]['key']
         with patch.object(gmd.GLib,'timeout_add',lambda delay,fn,*args:fn(*args)):
@@ -960,7 +961,9 @@ class Platform(unittest.TestCase):
     def test_same_id_native_dispatch(self):
         d = gmd.GlobalMenuDaemon('/unused','')
         d.app_id = 'example'
-        d.wayland = Mock(spec=['toplevels'], toplevels={1:Mock(app_id='example'),2:Mock(app_id='example')})
+        focused_bridge(self, d)
+        d.window.app_id = 'example'
+        d.wayland.toplevels[15] = Mock(app_id='example', activated=False, lifetime=None)
         d.target = (2,'example',40,'123')
         d.source_name = 'dbusmenu'
         d.reader = Mock(sender=':1.77',actions={'Print':34},targets={})
