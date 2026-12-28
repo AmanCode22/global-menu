@@ -257,7 +257,7 @@ class SnapshotsAndEvidence(unittest.TestCase):
 
         # Explicit trustworthy IdentityBinding allows combining evidence.
         good_binding = p.IdentityBinding(
-            proto.active_window.lifetime, 'niri', 1, 7, 42, '999', 'compositor_token')
+            proto.active_window.lifetime, 'niri', 1, 7, 42, '999', 'compositor_window_id')
         rec_ok = p.reconcile_evidence(proto, adap, binding=good_binding, now=101.0)
         self.assertEqual(rec_ok.association_state, p.EvidenceState.KNOWN)
         perm_ok = p.dispatch_permission(
@@ -265,6 +265,65 @@ class SnapshotsAndEvidence(unittest.TestCase):
             expected_target=(7, 'org.demo.App', 42, '999'), now=101.0)
         self.assertTrue(perm_ok.allowed)
         self.assertTrue(perm_ok.can_discover_cold)
+
+        # Arbitrary nonempty method strings are rejected (allowlist, not blacklist).
+        arb_binding = p.IdentityBinding(
+            proto.active_window.lifetime, 'niri', 1, 7, 42, '999', 'arbitrary_guess')
+        self.assertFalse(arb_binding.is_trustworthy())
+        rec_arb = p.reconcile_evidence(proto, adap, binding=arb_binding, now=101.0)
+        self.assertEqual(rec_arb.association_state, p.EvidenceState.UNKNOWN)
+
+    def test_source_healthy_fails_closed_and_validates_epoch_revision(self):
+        proto = self._proto_snapshot(epoch=1, rev=3, ts=100.0)
+        adap = self._adapter_snapshot(epoch=1, rev=2, ts=100.0)
+        binding = p.IdentityBinding(
+            proto.active_window.lifetime, 'niri', 1, 7, 42, '999', 'compositor_window_id')
+        rec = p.reconcile_evidence(proto, adap, binding=binding, now=101.0)
+        # Missing provider-specific health record on reconciled snapshot fails closed.
+        missing_health = p.EvidenceSnapshot(
+            provider=rec.provider, epoch=rec.epoch, revision=rec.revision,
+            timestamp=rec.timestamp, seat=None, serial=None,
+            capabilities=rec.capabilities, health=rec.health,
+            active_window=rec.active_window, process_identity=rec.process_identity,
+            workspace_occupancy=rec.workspace_occupancy, output_placement=rec.output_placement,
+            window_management=rec.window_management, windows=rec.windows,
+            association_state=rec.association_state, association_method=rec.association_method,
+            source_health=(),
+        )
+        self.assertFalse(p.dispatch_permission(
+            missing_health, expected_target=(7, 'org.demo.App', 42, '999'), now=101.0).allowed)
+
+        # Forged component revision exceeding provider health revision fails closed.
+        bad_pid = p.ProcessIdentityEvidence(
+            p.EvidenceState.KNOWN, adap.provider, 1, 99, 100.0,
+            window_id=7, app_id='org.demo.App', pid=42, start_time='999', unique_window=True)
+        forged = p.EvidenceSnapshot(
+            provider=rec.provider, epoch=rec.epoch, revision=rec.revision,
+            timestamp=rec.timestamp, seat=None, serial=None,
+            capabilities=rec.capabilities, health=rec.health,
+            active_window=rec.active_window, process_identity=bad_pid,
+            workspace_occupancy=rec.workspace_occupancy, output_placement=rec.output_placement,
+            window_management=rec.window_management, windows=rec.windows,
+            association_state=rec.association_state, association_method=rec.association_method,
+            source_health=rec.source_health,
+        )
+        self.assertFalse(p.dispatch_permission(
+            forged, expected_target=(7, 'org.demo.App', 42, '999'), now=101.0).allowed)
+
+    def test_allow_native_stale_activation_cannot_bypass_required_association(self):
+        proto = self._proto_snapshot(app_id='org.demo.App', activated=False, ts=100.0)
+        adap = self._adapter_snapshot(app_id='org.demo.App', wid=7, pid=42, start='999', ts=100.0)
+        rec = p.reconcile_evidence(proto, adap, now=101.0)
+        self.assertEqual(rec.association_state, p.EvidenceState.UNKNOWN)
+        perm = p.dispatch_permission(
+            rec,
+            expected_lifetime=proto.active_window.lifetime,
+            expected_target=(7, 'org.demo.App', 42, '999'),
+            allow_native_stale_activation=True,
+            now=101.0,
+        )
+        self.assertFalse(perm.allowed)
+        self.assertFalse(perm.can_activate_native)
 
     def test_original_timestamps_preserved_across_reconciliation(self):
         proto = self._proto_snapshot(ts=100.0)

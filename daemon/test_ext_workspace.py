@@ -288,6 +288,49 @@ class ExtWorkspaceWireTests(unittest.TestCase):
                 d._refresh_workspace_sample()
                 timer.assert_not_called()
 
+            # Group-membership change with unchanged active set MUST still invalidate.
+            d.resolve.reset_mock()
+            group_delta = ew.TopologyDelta(False, True, False, True, False)
+            d._on_workspace_topology(d.wayland.workspace_topology(), group_delta)
+            d.resolve.assert_called_once()
+
+    def test_output_events_do_not_leak_pending_workspace_state_before_done(self):
+        t, _sent, _clock = self._tracker()
+        t.bind_output(2, 10, 4)
+        t.bind_manager(2, 20, 1)
+        oid = next(iter(t._outputs))
+        mgr = t.manager_id
+        t.dispatch(mgr, ew.WS_MGR_WORKSPACE_GROUP, _u(50))
+        t.dispatch(50, ew.WS_GRP_OUTPUT_ENTER, _u(oid))
+        t.dispatch(mgr, ew.WS_MGR_WORKSPACE, _u(60))
+        t.dispatch(60, ew.WS_NAME, _s('one'))
+        t.dispatch(60, ew.WS_STATE, _u(ew.WS_STATE_ACTIVE))
+        t.dispatch(50, ew.WS_GRP_WORKSPACE_ENTER, _u(60))
+        snap1, _ = t.dispatch(mgr, ew.WS_MGR_DONE, b'')
+        self.assertEqual([w.name for w in snap1.workspaces], ['one'])
+
+        # Stage a brand-new pending workspace WITHOUT manager.done yet.
+        t.dispatch(mgr, ew.WS_MGR_WORKSPACE, _u(61))
+        t.dispatch(61, ew.WS_NAME, _s('uncommitted'))
+        t.dispatch(61, ew.WS_STATE, _u(ew.WS_STATE_ACTIVE))
+
+        # wl_output.done updates ONLY the committed output name — NOT workspace 'uncommitted'.
+        t.dispatch(oid, ew.OUT_NAME, _s('eDP-1'))
+        snap_out, _ = t.dispatch(oid, ew.OUT_DONE, b'')
+        self.assertEqual(snap_out.outputs[0].name, 'eDP-1')
+        self.assertEqual([w.name for w in snap_out.workspaces], ['one'])
+
+        # output removal also patches ONLY committed snapshot — NOT workspace 'uncommitted'.
+        snap_rm, delta_rm = t.on_global_remove(10)
+        self.assertTrue(delta_rm.outputs_changed)
+        self.assertTrue(delta_rm.groups_changed)
+        self.assertEqual(snap_rm.outputs, ())
+        self.assertEqual([w.name for w in snap_rm.workspaces], ['one'])
+
+        # Only manager.done publishes 'uncommitted'.
+        snap_final, _ = t.dispatch(mgr, ew.WS_MGR_DONE, b'')
+        self.assertEqual([w.name for w in snap_final.workspaces], ['one', 'uncommitted'])
+
 
 if __name__ == '__main__':
     unittest.main()

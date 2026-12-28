@@ -153,16 +153,21 @@ class WorkspaceCapabilities(unittest.TestCase):
                 bridge._on_global(bridge._pack_uint(i) + bridge._pack_string(protocol) + bridge._pack_uint(1))
             self.assertTrue(bridge.capabilities()['extWorkspace'])
             self.assertTrue(bridge.capabilities()['extToplevelList'])
-            # Phase 7C.2 binds ext_workspace_manager_v1 (v1), while
-            # ext_foreign_toplevel_list_v1 remains unbound until Phase 7C.3.
-            self.assertEqual(bridge._send.call_count, 1)
-            self.assertIn(EXT_WORKSPACE_IFACE.encode(), bridge._send.call_args.args[2])
-            self.assertNotIn(EXT_TOPLEVEL_LIST_IFACE.encode(), bridge._send.call_args.args[2])
+            # Phase 7C.3 binds both ext_workspace_manager_v1 (v1) and
+            # ext_foreign_toplevel_list_v1 (v1) independently.
+            self.assertEqual(bridge._send.call_count, 2)
+            payloads = b' '.join(call.args[2] for call in bridge._send.call_args_list)
+            self.assertIn(EXT_WORKSPACE_IFACE.encode(), payloads)
+            self.assertIn(EXT_TOPLEVEL_LIST_IFACE.encode(), payloads)
             self.assertFalse(bridge.capabilities()['workspaceTopology'])
+            self.assertFalse(bridge.capabilities()['toplevelList'])
+            self.assertFalse(bridge.capabilities()['windowManagement'])
             bridge._enqueue('lost', None)
             bridge.drain()
             self.assertFalse(bridge.capabilities()['extWorkspace'])
+            self.assertFalse(bridge.capabilities()['extToplevelList'])
             self.assertFalse(bridge.capabilities()['workspaceTopology'])
+            self.assertFalse(bridge.capabilities()['toplevelList'])
         finally:
             bridge.stop()
 
