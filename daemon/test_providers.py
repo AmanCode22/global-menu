@@ -325,6 +325,92 @@ class SnapshotsAndEvidence(unittest.TestCase):
         self.assertFalse(perm.allowed)
         self.assertFalse(perm.can_activate_native)
 
+    def test_stale_component_revision_rejected_without_attestation(self):
+        proto = self._proto_snapshot(epoch=1, rev=5, ts=100.0)
+        old_act = p.ActiveWindowEvidence(
+            p.EvidenceState.KNOWN, proto.provider, 1, 2, 100.0,
+            lifetime=proto.active_window.lifetime, app_id='org.demo.App',
+        )
+        stale_rev_snap = p.EvidenceSnapshot(
+            provider=proto.provider, epoch=1, revision=5, timestamp=100.0,
+            seat=None, serial=None, capabilities=proto.capabilities,
+            health=proto.health, active_window=old_act,
+            process_identity=proto.process_identity,
+            workspace_occupancy=proto.workspace_occupancy,
+            output_placement=proto.output_placement,
+            window_management=proto.window_management,
+            windows=proto.windows,
+            source_health=((proto.provider.name, 1, proto.health),),
+            authoritative_revisions=(),
+        )
+        self.assertFalse(p.authorize_operation(
+            p.OperationKind.KEYBOARD_SHORTCUT, stale_rev_snap, now=101.0).allowed)
+        # Explicit attestation permits unchanged component at health.revision.
+        attested = p.EvidenceSnapshot(
+            provider=stale_rev_snap.provider, epoch=1, revision=5, timestamp=100.0,
+            seat=None, serial=None, capabilities=stale_rev_snap.capabilities,
+            health=stale_rev_snap.health, active_window=old_act,
+            process_identity=stale_rev_snap.process_identity,
+            workspace_occupancy=stale_rev_snap.workspace_occupancy,
+            output_placement=stale_rev_snap.output_placement,
+            window_management=stale_rev_snap.window_management,
+            windows=stale_rev_snap.windows,
+            source_health=stale_rev_snap.source_health,
+            authoritative_revisions=((proto.provider.name, 1, 'active_window', 2),),
+        )
+        self.assertTrue(p.authorize_operation(
+            p.OperationKind.KEYBOARD_SHORTCUT, attested, now=101.0).allowed)
+
+    def test_reconcile_all_and_operation_authorization_boundaries(self):
+        proto = self._proto_snapshot(epoch=1, rev=3, ts=100.0)
+        adap = self._adapter_snapshot(epoch=2, rev=4, ts=100.0)
+        tl_prov = p.ProviderId('ext-foreign-toplevel-list', 'wayland-protocol', 1)
+        tl_snap = p.ToplevelListSnapshot(
+            provider=tl_prov, epoch=3, revision=1, timestamp=100.0,
+            health=p.ConnectionHealth(tl_prov, 3, 1, True, p.EvidenceState.KNOWN, 100.0),
+            toplevels=(p.ToplevelListEntry(
+                p.ObjectLifetime('ext-foreign-toplevel-list', 3, 50, 1),
+                tl_prov, identifier='id-1', app_id='org.demo.App', title='Secret'),),
+            initial_complete=True,
+        )
+        ws_prov = p.ProviderId('ext-workspace', 'wayland-protocol', 1)
+        ws_snap = p.WorkspaceTopologySnapshot(
+            provider=ws_prov, epoch=4, revision=2, timestamp=100.0,
+            health=p.ConnectionHealth(ws_prov, 4, 2, True, p.EvidenceState.KNOWN, 100.0),
+        )
+        view = p.reconcile_all(
+            proto, toplevel_list=tl_snap, workspace_topology=ws_snap,
+            adapter_snapshot=adap, now=101.0,
+        )
+        # Mixed provider epochs preserved; no cross-provider join without IdentityBinding.
+        self.assertEqual(view.association_state, p.EvidenceState.UNKNOWN)
+        self.assertEqual(view.toplevel_list.epoch, 3)
+        self.assertEqual(view.workspace_topology.epoch, 4)
+        self.assertIn(p.Capability.TOPLEVEL_LIST, view.capabilities)
+        self.assertIn(p.Capability.WORKSPACE_TOPOLOGY, view.capabilities)
+        self.assertFalse(p.authorize_operation(
+            p.OperationKind.COLD_DISCOVERY, view.evidence, now=101.0).allowed)
+        self.assertFalse(p.authorize_operation(
+            p.OperationKind.KEYBOARD_SHORTCUT, view.evidence,
+            expected_target=(7, 'org.demo.App', 42, '999'), now=101.0).allowed)
+        # List-only snapshot never authorizes any input, window mgmt, or cold discovery.
+        list_only = p.EvidenceSnapshot(
+            provider=tl_prov, epoch=3, revision=1, timestamp=100.0,
+            seat=None, serial=None,
+            capabilities=frozenset({p.Capability.WINDOW_ENUMERATION, p.Capability.TOPLEVEL_LIST}),
+            health=tl_snap.health,
+            active_window=p.ActiveWindowEvidence(p.EvidenceState.UNSUPPORTED, tl_prov, 3, 1, 100.0),
+            process_identity=p.ProcessIdentityEvidence(p.EvidenceState.UNSUPPORTED, tl_prov, 3, 1, 100.0),
+            workspace_occupancy=p.WorkspaceOccupancyEvidence(p.EvidenceState.UNSUPPORTED, tl_prov, 3, 1, 100.0),
+            output_placement=p.OutputPlacementEvidence(p.EvidenceState.UNSUPPORTED, tl_prov, 3, 1, 100.0),
+            window_management=p.WindowManagementEvidence(p.EvidenceState.UNSUPPORTED, tl_prov, 3, 1, 100.0),
+        )
+        for op in p.OperationKind:
+            self.assertFalse(p.authorize_operation(op, list_only, now=101.0).allowed)
+        self.assertEqual(p.COMPOSITOR_ASSOCIATION_MATRIX['niri']['adapter_internal_join'],
+                         'compositor_window_id')
+        self.assertEqual(p.COMPOSITOR_ASSOCIATION_MATRIX['niri']['cross_protocol_join'], 'unknown')
+
     def test_original_timestamps_preserved_across_reconciliation(self):
         proto = self._proto_snapshot(ts=100.0)
         adap = self._adapter_snapshot(ts=92.0)

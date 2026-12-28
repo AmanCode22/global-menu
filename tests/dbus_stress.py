@@ -314,6 +314,9 @@ def focus_changes(data):
     bridge = WaylandBridge(on_focus=daemon._on_focus_changed)
     daemon.wayland = daemon.fallback.wayland = bridge
     bridge.manager_id = 1
+    from providers import EvidenceState
+    bridge._health_state = EvidenceState.KNOWN
+    bridge._last_health_ts = time.monotonic()
     daemon.debug = True
     try:
         for i in range(80):
