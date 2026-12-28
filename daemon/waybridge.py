@@ -24,6 +24,10 @@ import subprocess
 import threading
 import time
 
+from ext_toplevel_list import (
+    EXT_TOPLEVEL_LIST_IFACE,
+    ExtToplevelListTracker,
+)
 from ext_workspace import (
     EXT_WORKSPACE_MANAGER_IFACE,
     WL_OUTPUT_IFACE,
@@ -46,6 +50,7 @@ from providers import (
     ProcessIdentityEvidence,
     ProviderId,
     SwayAdapter,
+    ToplevelListSnapshot,
     UmbrielAdapter,
     WindowManagementEvidence,
     WindowRecord,
@@ -202,17 +207,19 @@ class WaylandBridge(object):
     """
 
     def __init__(self, on_focus=None, on_update=None, log=None, on_disconnect=None,
-                 on_topology=None):
+                 on_topology=None, on_toplevel_list=None):
         self.on_focus = on_focus          # cb(app_id, title)
         self.on_update = on_update        # cb() any toplevel list change
         self.on_disconnect = on_disconnect  # cb() compositor socket died
         self.on_topology = on_topology    # cb(snapshot, delta) ext-workspace-v1 commit/loss
+        self.on_toplevel_list = on_toplevel_list  # cb(snapshot, delta) ext-foreign-toplevel-list-v1
         self._log = log or (lambda msg: None)
 
         self._sock = None
         self._lock = threading.Lock()
         self._next_id = 2
-        self._registry_id = 2
+        self._registry_id = None
+        self._list_sync_id = None
         self._running = False
         self._thread = None
 
@@ -234,7 +241,12 @@ class WaylandBridge(object):
             lambda oid, op, payload=b'': self._send(oid, op, payload),
             self._alloc_id,
         )
+        self._ext_list = ExtToplevelListTracker(
+            lambda oid, op, payload=b'': self._send(oid, op, payload),
+            self._alloc_id,
+        )
         self._topology_snapshot = self._ext_ws.snapshot
+        self._toplevel_list_snapshot = self._ext_list.snapshot
 
         self._rfd, self._wfd = os.pipe()
         # drain() is called from the GLib main loop and must never block:
@@ -268,6 +280,7 @@ class WaylandBridge(object):
         changed = False
         disconnected = False
         topology_events = []
+        list_events = []
         for kind, payload in events:
             if kind == 'focus':
                 focus_changed = True
@@ -277,10 +290,32 @@ class WaylandBridge(object):
                 snap, delta = payload
                 self._topology_snapshot = snap
                 topology_events.append((snap, delta))
+            elif kind == 'toplevel_list':
+                snap, delta = payload
+                self._toplevel_list_snapshot = snap
+                list_events.append((snap, delta))
+            elif kind == 'wlr_lost':
+                # Only the wlr manager failed; do not disconnect unrelated
+                # healthy ext-workspace or ext-foreign-toplevel-list managers.
+                disconnected = True
+                new_epoch = self._epochs.next_epoch()
+                self._lifetimes.reset(new_epoch)
+                self._pending.clear()
+                self._health_state = EvidenceState.DISCONNECTED
+                self._health_reason = str(payload or 'manager_finished')
+                self._last_snapshot_ts = time.monotonic()
+                self.protocols.pop(MANAGER_IFACE, None)
+                self.manager_global = None
+                self.manager_id = None
+                self.manager_version = 0
+                self.toplevels.clear()
+                changed = True
+                if self.focused_wid is not None:
+                    self.focused_wid = None
+                    focus_changed = True
             elif kind == 'lost':
-                # compositor socket died: immediately drop unsafe targets,
-                # bump the connection epoch, retire all handles, and drop
-                # stale advertised capabilities
+                # compositor socket died: immediately drop ALL managers,
+                # bump epochs, retire all handles, and drop stale capabilities
                 disconnected = True
                 new_epoch = self._epochs.next_epoch()
                 self._lifetimes.reset(new_epoch)
@@ -296,6 +331,9 @@ class WaylandBridge(object):
                 ws_snap, ws_delta = self._ext_ws.disconnect(self._health_reason)
                 self._topology_snapshot = ws_snap
                 topology_events.append((ws_snap, ws_delta))
+                tl_snap, tl_delta = self._ext_list.disconnect(self._health_reason)
+                self._toplevel_list_snapshot = tl_snap
+                list_events.append((tl_snap, tl_delta))
                 changed = True
                 if self.focused_wid is not None:
                     self.focused_wid = None
@@ -305,6 +343,9 @@ class WaylandBridge(object):
         if self.on_topology:
             for snap, delta in topology_events:
                 self.on_topology(snap, delta)
+        if self.on_toplevel_list:
+            for snap, delta in list_events:
+                self.on_toplevel_list(snap, delta)
         if focus_changed and self.on_focus:
             self.on_focus(*self.focused_summary())
         if changed and self.on_update:
@@ -344,10 +385,11 @@ class WaylandBridge(object):
             self._sock = None
             return False
 
-        self._health_state = EvidenceState.KNOWN
-        self._health_reason = ''
-        self._epochs.next_revision()
-        self._last_snapshot_ts = time.monotonic()
+        if self.manager_id is not None:
+            self._health_state = EvidenceState.KNOWN
+            self._health_reason = ''
+            self._epochs.next_revision()
+            self._last_snapshot_ts = time.monotonic()
         self._running = True
         self._thread = threading.Thread(target=self._run, name='wayland-bridge')
         self._thread.daemon = True
@@ -358,6 +400,10 @@ class WaylandBridge(object):
         if self._running:
             try:
                 self._ext_ws.stop()
+            except Exception:
+                pass
+            try:
+                self._ext_list.stop()
             except Exception:
                 pass
         self._running = False
@@ -457,8 +503,18 @@ class WaylandBridge(object):
                         committed = self._ext_ws.dispatch(obj_id, opcode, payload)
                         if committed is not None:
                             self._topology_snapshot = committed[0]
+                    elif self._ext_list.owns_object(obj_id):
+                        committed = self._ext_list.dispatch(obj_id, opcode, payload)
+                        if committed is not None:
+                            self._toplevel_list_snapshot = committed[0]
                     elif obj_id == callback and opcode == 0:      # callback.done
-                        if self.manager_id is not None:
+                        if (self.manager_id is not None
+                                or self._ext_list.bound
+                                or self._ext_ws.bound):
+                            if self._ext_list.bound:
+                                sync2 = self._alloc_id()
+                                self._list_sync_id = sync2
+                                self._send(1, 0, self._pack_uint(sync2))
                             return
         finally:
             self._sock.settimeout(None)
@@ -479,6 +535,9 @@ class WaylandBridge(object):
             buf = buf[size:]
         return messages, buf
 
+    def _bind_registry_id(self):
+        return self._registry_id if self._registry_id is not None else 2
+
     def _on_global(self, payload):
         # wl_registry.global(name: uint, interface: string, version: uint)
         name, interface, version = self._parse_args('usu', payload)
@@ -486,12 +545,17 @@ class WaylandBridge(object):
             prev = self.protocols.get(interface, 0)
             if version > prev:
                 self.protocols[interface] = version
+        reg_id = self._bind_registry_id()
         if interface == WL_OUTPUT_IFACE:
-            self._ext_ws.bind_output(self._registry_id, name, version)
+            self._ext_ws.bind_output(reg_id, name, version)
             return
         if interface == EXT_WORKSPACE_MANAGER_IFACE:
-            if self._ext_ws.bind_manager(self._registry_id, name, version):
+            if self._ext_ws.bind_manager(reg_id, name, version):
                 self._log('bound %s v%d' % (EXT_WORKSPACE_MANAGER_IFACE, self._ext_ws.manager_version))
+            return
+        if interface == EXT_TOPLEVEL_LIST_IFACE:
+            if self._ext_list.bind_manager(reg_id, name, version):
+                self._log('bound %s v%d' % (EXT_TOPLEVEL_LIST_IFACE, self._ext_list.manager_version))
             return
         if interface != MANAGER_IFACE:
             return
@@ -501,7 +565,7 @@ class WaylandBridge(object):
         self.manager_id = wid
         payload = (self._pack_uint(name) + self._pack_string(MANAGER_IFACE) +
                    self._pack_uint(self.manager_version) + self._pack_uint(wid))
-        self._send(self._registry_id, 0, payload)             # registry.bind
+        self._send(reg_id, 0, payload)                        # registry.bind
         self._log('bound %s v%d' % (MANAGER_IFACE, self.manager_version))
 
     def _on_global_remove(self, payload):
@@ -511,10 +575,17 @@ class WaylandBridge(object):
             self.manager_id = None
             self.manager_version = 0
             self._pending.clear()
-            self._enqueue('lost', 'toplevel_global_removed')
+            self._enqueue('wlr_lost', 'toplevel_global_removed')
+            return
+        tl_result = self._ext_list.on_global_remove(name)
+        if tl_result is not None:
+            self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
+            self._enqueue('toplevel_list', tl_result)
             return
         result = self._ext_ws.on_global_remove(name)
         if result is not None:
+            if result[1].disconnected:
+                self.protocols.pop(EXT_WORKSPACE_IFACE, None)
             self._enqueue('topology', result)
 
     def _capability_set(self):
@@ -528,6 +599,14 @@ class WaylandBridge(object):
             ))
             if self.manager_version >= 2:
                 caps.add(Capability.FULLSCREEN)
+        if (self._ext_list.bound
+                and self._ext_list.health_state is EvidenceState.KNOWN):
+            # ext-foreign-toplevel-list-v1 supplies enumeration ONLY.
+            caps.update((
+                Capability.WINDOW_ENUMERATION,
+                Capability.TOPLEVEL_LIST,
+                Capability.CONNECTION_HEALTH,
+            ))
         if (self._ext_ws.bound
                 and self._ext_ws.health_state is EvidenceState.KNOWN):
             # ext-workspace-v1 supplies topology and events ONLY. Never
@@ -552,16 +631,28 @@ class WaylandBridge(object):
         """Return the latest atomically committed ext-workspace-v1 snapshot."""
         return self._topology_snapshot
 
+    def toplevel_list(self):
+        """Return the independent ext-foreign-toplevel-list-v1 snapshot."""
+        return self._toplevel_list_snapshot
+
     def capabilities(self):
         """Explicit protocol-first capability report for the active session."""
         protos = getattr(self, 'protocols', {})
         cap_set = self._capability_set()
         ws_snap = self._topology_snapshot
+        tl_snap = self._toplevel_list_snapshot
+        tl_known = (self._ext_list.bound
+                    and self._ext_list.health_state is EvidenceState.KNOWN)
         return {
             'toplevels': self.has_toplevels(),
+            'wlrToplevels': self.has_toplevels(),
+            'windowManagement': self.has_toplevels(),
             'fullscreen': self.has_toplevels() and self.manager_version >= 2,
             'extWorkspace': EXT_WORKSPACE_IFACE in protos,
             'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
+            'toplevelList': tl_known,
+            'toplevelListHealth': tl_snap.health.state.value,
+            'toplevelListEpoch': tl_snap.epoch,
             'workspaceTopology': (self._ext_ws.bound
                                   and self._ext_ws.health_state is EvidenceState.KNOWN),
             'workspaceTopologyHealth': ws_snap.health.state.value,
@@ -589,6 +680,64 @@ class WaylandBridge(object):
         health = ConnectionHealth(provider, epoch, revision, connected, health_state,
                                   ts, self._health_reason)
         if not connected:
+            # In list-only environments, expose verified enumeration WITHOUT
+            # claiming active window, PID, occupancy, placement, or actions.
+            tl_snap = self._toplevel_list_snapshot
+            if (tl_snap is not None and tl_snap.health.connected
+                    and tl_snap.health.state is EvidenceState.KNOWN):
+                records = tuple(
+                    WindowRecord(
+                        lifetime=entry.lifetime,
+                        provider=entry.provider,
+                        app_id=entry.app_id,
+                        title=entry.title,
+                        activated=None,
+                        maximized=None,
+                        minimized=None,
+                        fullscreen=None,
+                        outputs=frozenset(),
+                        output_state=EvidenceState.UNSUPPORTED,
+                        timestamp=entry.timestamp,
+                    )
+                    for entry in tl_snap.toplevels
+                )
+                return EvidenceSnapshot(
+                    provider=tl_snap.provider,
+                    epoch=tl_snap.epoch,
+                    revision=tl_snap.revision,
+                    timestamp=tl_snap.timestamp,
+                    seat=None,
+                    serial=None,
+                    capabilities=self._capability_set(),
+                    health=tl_snap.health,
+                    active_window=ActiveWindowEvidence(
+                        EvidenceState.UNSUPPORTED, tl_snap.provider,
+                        tl_snap.epoch, tl_snap.revision, tl_snap.timestamp,
+                        reason='list_has_no_activation',
+                    ),
+                    process_identity=ProcessIdentityEvidence(
+                        EvidenceState.UNSUPPORTED, tl_snap.provider,
+                        tl_snap.epoch, tl_snap.revision, tl_snap.timestamp,
+                        reason='protocol_has_no_pid',
+                    ),
+                    workspace_occupancy=WorkspaceOccupancyEvidence(
+                        EvidenceState.UNSUPPORTED, tl_snap.provider,
+                        tl_snap.epoch, tl_snap.revision, tl_snap.timestamp,
+                        reason='protocol_has_no_workspace',
+                    ),
+                    output_placement=OutputPlacementEvidence(
+                        EvidenceState.UNSUPPORTED, tl_snap.provider,
+                        tl_snap.epoch, tl_snap.revision, tl_snap.timestamp,
+                        reason='protocol_has_no_placement',
+                    ),
+                    window_management=WindowManagementEvidence(
+                        EvidenceState.UNSUPPORTED, tl_snap.provider,
+                        tl_snap.epoch, tl_snap.revision, tl_snap.timestamp,
+                        reason='list_has_no_window_management',
+                    ),
+                    windows=records,
+                    source_health=((tl_snap.provider.name, tl_snap.epoch, tl_snap.health),),
+                )
             return EvidenceSnapshot.unknown(
                 provider=provider,
                 epoch=epoch,
@@ -682,7 +831,13 @@ class WaylandBridge(object):
         if obj_id == 1:
             # wl_display: 0 = error, 1 = delete_id (safe to ignore ids)
             return
-        if obj_id == self._registry_id:
+        if self._list_sync_id is not None and obj_id == self._list_sync_id and opcode == 0:
+            self._list_sync_id = None
+            synced = self._ext_list.mark_synced()
+            if synced is not None:
+                self._enqueue('toplevel_list', synced)
+            return
+        if self._registry_id is not None and obj_id == self._registry_id:
             if opcode == 0:
                 self._on_global(payload)
             elif opcode == 1:
@@ -691,7 +846,16 @@ class WaylandBridge(object):
         if self._ext_ws.owns_object(obj_id):
             result = self._ext_ws.dispatch(obj_id, opcode, payload)
             if result is not None:
+                if result[1].disconnected:
+                    self.protocols.pop(EXT_WORKSPACE_IFACE, None)
                 self._enqueue('topology', result)
+            return
+        if self._ext_list.owns_object(obj_id):
+            result = self._ext_list.dispatch(obj_id, opcode, payload)
+            if result is not None:
+                if result[1].disconnected:
+                    self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
+                self._enqueue('toplevel_list', result)
             return
         if obj_id == self.manager_id:
             if opcode == MGR_TOPLEVEL:
@@ -709,7 +873,7 @@ class WaylandBridge(object):
                 self.manager_id = None
                 self.manager_version = 0
                 self._pending.clear()
-                self._enqueue('lost', 'manager_finished')
+                self._enqueue('wlr_lost', 'manager_finished')
             return
         win = self.toplevels.get(obj_id)
         if win is None:

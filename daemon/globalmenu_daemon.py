@@ -391,6 +391,7 @@ class GlobalMenuDaemon(object):
                                      on_update=self._on_windows_changed,
                                      on_disconnect=self._on_wayland_disconnected,
                                      on_topology=self._on_workspace_topology,
+                                     on_toplevel_list=self._on_toplevel_list,
                                      log=self.log)
         if not self.wayland.start():
             self.wayland.stop()
@@ -449,12 +450,16 @@ class GlobalMenuDaemon(object):
             'port': self._http_port,
             'token': self.token,
             'features': {
-                'toplevels': self.wayland is not None,
+                'toplevels': (self.wayland is not None and
+                              self.wayland.has_toplevels()),
                 'fullscreen': (self.wayland is not None and
                                self.wayland.has_toplevels() and
                                self.wayland.manager_version >= 2),
                 'extWorkspace': bool(caps.get('extWorkspace')),
                 'extToplevelList': bool(caps.get('extToplevelList')),
+                'toplevelList': bool(caps.get('toplevelList')),
+                'toplevelListHealth': caps.get('toplevelListHealth', EvidenceState.UNKNOWN.value),
+                'toplevelListEpoch': caps.get('toplevelListEpoch', 0),
                 'workspaceTopology': bool(caps.get('workspaceTopology')),
                 'workspaceTopologyHealth': caps.get('workspaceTopologyHealth', EvidenceState.UNKNOWN.value),
                 'workspaceTopologyEpoch': caps.get('workspaceTopologyEpoch', 0),
@@ -710,22 +715,42 @@ class GlobalMenuDaemon(object):
             if self._has_workspace_topology():
                 self._cancel_workspace_sample_timer()
             return
-        if delta.active_set_changed or delta.outputs_changed:
+        if delta.active_set_changed or delta.groups_changed or delta.outputs_changed:
             self._workspace_sample_rev += 1
             self._workspace_sample = None
             if ws_stream:
-                # Ordered compositor stream handles active-window proof; only
-                # cancel cold discovery if its output vanished from topology.
-                if self._discovery is not None and delta.outputs_changed:
+                # Ordered compositor stream handles active-window proof; cancel
+                # cold discovery if its output vanished or group membership changed.
+                if self._discovery is not None and (delta.outputs_changed or delta.groups_changed):
                     output_names = {o.name for o in snapshot.outputs if o.name}
-                    if self._discovery.get('output') and self._discovery['output'] not in output_names:
+                    if delta.outputs_changed and self._discovery.get('output') and self._discovery['output'] not in output_names:
                         self._cancel_discovery('output_removed')
+                    elif delta.groups_changed:
+                        disc_out = self._discovery.get('output')
+                        in_any_group = any(
+                            any(o.name == disc_out for o in g.outputs)
+                            for g in snapshot.groups
+                        ) if disc_out else False
+                        if disc_out and not in_any_group:
+                            self._cancel_discovery('workspace_group_changed')
                 return
             # Without an ordered compositor stream, immediately invalidate
-            # obsolete permissions even when a launcher holds keyboard focus.
+            # obsolete permissions even when a launcher holds keyboard focus
+            # or when group membership changed with the same active set.
             self.resolve()
             self._refresh_workspace_sample()
             self._emit_window_state()
+
+    def _on_toplevel_list(self, snapshot, delta):
+        """Receive independent ext-foreign-toplevel-list-v1 snapshots.
+
+        Enumeration alone never authorizes activation, PID proof, or window
+        management, and never correlates against wlr handles by app_id/title.
+        """
+        if not self._ready or self._stopping:
+            return
+        if delta.disconnected and not (self.wayland and self.wayland.has_toplevels()):
+            self.last_evidence = None
 
     def _refresh_workspace_sample(self):
         # Phase 6's ordered workspace event stream wins when available.
