@@ -408,7 +408,6 @@ class GlobalMenuDaemon(object):
     def _deferred_resolve(self):
         self._resolve_id = 0
         if self._ready:
-            self._empty_workspace = False
             self.resolve()
         return False
 
@@ -577,7 +576,10 @@ class GlobalMenuDaemon(object):
             ws['id'] != self._discovery['workspaceId'] or
             ws['output'] != self._discovery['output'] or
             ws['active_window_id'] != self._discovery.get('niriWindowId', ws['active_window_id']))
-        if empty != self._empty_workspace or moved:
+        # A layer can keep the same foreign handle while the compositor
+        # moves to another occupied workspace. Retire the previous binding.
+        changed_target = self.target and self.target[0] != ws['active_window_id']
+        if empty != self._empty_workspace or moved or changed_target:
             self._empty_workspace = empty
             self.resolve()
         elif self.status == 'Shield placement unavailable' and self._tracked_placement(self.target):
@@ -600,7 +602,8 @@ class GlobalMenuDaemon(object):
         if self._ready:
             self._workspace_sample_rev += 1
             self._workspace_sample = None
-            self._empty_workspace = False
+            snapshot = self._workspace_event_snapshot()
+            self._empty_workspace = bool(snapshot and snapshot['active_window_id'] is None)
             self.resolve()
             self._refresh_workspace_sample()
 
@@ -895,7 +898,7 @@ class GlobalMenuDaemon(object):
                     if action in ('minimize', 'maximize'):
                         require(self.wayland.window_action(action, expected=window), 'window_changed')
                     else:
-                        require(self.wayland.window_action(action), 'window_action_failed')
+                        require(self.wayland.window_action(action, pinned=window), 'window_action_failed')
                 except (Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
                     if remaining and str(exc) in ('inactive', 'No focused application', 'probe_pending', 'ipc_unavailable'):
                         GLib.timeout_add(50, restored, remaining - 1)
@@ -1322,6 +1325,9 @@ class GlobalMenuDaemon(object):
         # Only an explicitly requested native D-Bus dispatch can use
         # independent compositor identity instead. Discovery and all
         # keyboard input retain the original activation requirement.
+        snapshot = self._workspace_event_snapshot()
+        if snapshot and target:
+            require(snapshot['active_window_id'] == target[0], 'workspace_changed')
         source = self.source_name
         native_identity = False
         if native_dispatch and source in ('dbusmenu', 'gtk') and target and target[3]:
@@ -1593,6 +1599,7 @@ class GlobalMenuDaemon(object):
             self.revisions[self.out.tree_seq] = (self.generation, self.source_name, self._bindings())
         token, revision = self.generation, self.out.tree_seq
         requested_window = self.window
+        requested_target = self.target
 
         def restored(remaining):
             if token != self.generation:
@@ -1614,7 +1621,7 @@ class GlobalMenuDaemon(object):
                 # Only reversible window requests may address the captured
                 # Wayland handle while an application probe is pending.
                 # Never use this path for keys, application actions or close.
-                if self.source_name == 'fallback' and self.target is None:
+                if self.source_name == 'fallback' and self.target is None and not self._empty_workspace:
                     action = self.fallback.actions.get(key)
                     if action in (('window', 'maximize'), ('window', 'minimize')):
                         require(requested_window is not None and self.window is requested_window,
@@ -1623,6 +1630,9 @@ class GlobalMenuDaemon(object):
                         require(self.wayland.window_action(action[1], expected=requested_window),
                                 'window_changed')
                         return False
+                require(self.window is requested_window and
+                        (requested_target is None or requested_target == self.target),
+                        'window_changed')
                 self._guard(token, self.target,
                             native_dispatch=self.source_name in ('dbusmenu', 'gtk'))
             except (Refused, OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -1685,6 +1695,12 @@ class GlobalMenuDaemon(object):
             entry = self.shortcut_actions.get(key)
             require(entry, 'missing_mapping')
             self.trace('action_resolved')
+            token, target = self.generation, self.target
+
+            def before_input():
+                require(target == self.target, 'window_changed')
+                self._guard(token, target)
+
             if source == 'atspi':
                 require(enabled_key(self.last_tree, key))
             if source == 'atspi' or 'accesskit' in entry:
@@ -1698,10 +1714,11 @@ class GlobalMenuDaemon(object):
                 self.pending = self.worker.submit(self._access, self.generation, self.target, None, entry)
             elif entry.get('action') and '.' in self.app_id:
                 accepted = self.keyer.activate_action(self.app_id, '/' + self.app_id.replace('.', '/'),
-                                           entry['action'], target=entry.get('target'))
+                                           entry['action'], target=entry.get('target'), guard=before_input)
                 self.trace('gtk_mapping_request', accepted=bool(accepted))
+                require(accepted, 'gtk_mapping_failed')
             elif entry.get('accel'):
-                sent = self.keyer.send(entry['accel'])
+                sent = self.keyer.send(entry['accel'], guard=before_input)
                 self.trace('keyboard_request', sent=sent)
                 if not sent:
                     self.status = self.keyer.last_error or 'Keyboard input failed'
@@ -1710,7 +1727,10 @@ class GlobalMenuDaemon(object):
         elif source == 'fallback':
             action = self.fallback.actions.get(key)
             if action:
-                self.fallback.execute(*action)
+                if action[0] == 'window':
+                    require(self.wayland.window_action(action[1], pinned=self.window), 'window_changed')
+                else:
+                    self.fallback.execute(*action)
                 GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
     def _reemit_after_activate(self):
         if self._stopping:
@@ -1732,7 +1752,7 @@ class GlobalMenuDaemon(object):
         title = self.app_title or ''
         source = self.source_name if self.last_tree else 'none'
         _add_accel_labels(self.last_tree)
-        window_id = getattr(self.wayland, 'focused_wid', None)
+        window_id = getattr(self.window, 'wid', None)
         snapshot = (app, title, source, self.status, window_id, json.dumps(self.last_tree))
         if snapshot == self.last_snapshot:
             return

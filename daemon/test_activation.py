@@ -191,3 +191,51 @@ class Activation(unittest.TestCase):
             self.queue.pop(0)()
             iface.return_value.Activate.assert_called_once()
             self.assertEqual(iface.return_value.Activate.call_args.args[0],'new')
+
+    def test_delayed_input_cannot_follow_another_same_app_target(self):
+        d = self.d
+        key = self.mapped('google-chrome')
+        d.target = (2, d.app_id, 12, '301')
+        self.click(key)
+        d.target = self.focus.return_value = (3, d.app_id, 12, '301')
+        self.queue.pop(0)()
+        self.run.assert_not_called()
+
+    def test_focus_changes_inside_keyboard_lock(self):
+        d = self.d
+        key = self.mapped('google-chrome')
+        d.target = (2, d.app_id, 12, '301')
+        self.focus.side_effect = [d.target, (3, d.app_id, 12, '301')]
+        self.click(key)
+        self.queue.pop(0)()
+        self.run.assert_not_called()
+
+    def test_occupied_workspace_does_not_authorize_retained_handle(self):
+        d = self.d
+        key = self.mapped('google-chrome')
+        d.target = self.focus.return_value = (2, d.app_id, 12, '301')
+        d._workspace_watch = 1
+        d._focused_space = 9
+        d._workspaces[9] = dict(active_window_id=7)
+        self.click(key)
+        self.queue.pop(0)()
+        self.run.assert_not_called()
+
+    def test_deferred_refresh_preserves_empty_workspace(self):
+        d = self.d
+        d._ready = d._empty_workspace = True
+        d.resolve = Mock()
+        d._deferred_resolve()
+        self.assertTrue(d._empty_workspace)
+
+    def test_session_confirmation_is_exact(self):
+        d = self.d
+        d.fallback = Mock()
+        for action in ('suspend', 'poweroff', 'reboot'):
+            for invalid in (None, False, 1, 'yes'):
+                self.assertFalse(d.handle_command(dict(cmd='session', action=action,
+                    confirmed=invalid, id=d.out.tree_seq)))
+            d.fallback.execute.assert_not_called()
+            d.handle_command(dict(cmd='session', action=action, confirmed=True, id=d.out.tree_seq))
+            d.fallback.execute.assert_called_once_with('session', action)
+            d.fallback.reset_mock()

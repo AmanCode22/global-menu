@@ -838,7 +838,7 @@ class WaylandBridge(object):
         """False when no toplevel holds activation (e.g. an empty workspace)."""
         return any(t.activated for t in self.toplevels.values())
 
-    def window_action(self, action, expected=None):
+    def window_action(self, action, expected=None, *, pinned=None):
         if expected is not None:
             win = self.focused_window()
             if (action not in ('maximize', 'minimize') or win is not expected
@@ -857,7 +857,8 @@ class WaylandBridge(object):
                     restored = bool(self._send(other_id, REQ_UNSET_MINIMIZED)) or restored
             return restored
         win = self.focused_window()
-        if win is None:
+        if win is None or (pinned is not None and
+                           (win is not pinned or not win.activated)):
             return False
         wid = win.wid
         if self.umbriel:

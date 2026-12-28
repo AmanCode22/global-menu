@@ -9,9 +9,8 @@ integer target and a fallback accelerator) or a GTK accelerator string
 on the session bus; once a D-Bus call is attempted its effect may be
 unknown, so it is never repeated with a keyboard shortcut. Accelerators are
 synthesised with `wtype`, which uses the standard
-virtual-keyboard-unstable-v1 Wayland protocol. That protocol is
-supported by every compositor Noctalia runs on, so this stays
-compositor-agnostic; it merely requires `wtype` on PATH.
+virtual-keyboard-unstable-v1 Wayland protocol. This requires both compositor
+support and `wtype` on PATH. Scheduling belongs to the guarded caller.
 
 Key names shared between GTK accelerators and XKB keysyms pass straight
 through; single letters are lowercased because wtype resolves keysym
@@ -86,7 +85,7 @@ class Keyer(object):
         key = NAMED_KEYS.get(rest.lower(), rest)
         return mods, key
 
-    def send(self, accel, delay_ms=0, on_failure=None):
+    def send(self, accel, on_failure=None, *, guard=None):
         self.last_error = ''
         parsed = self.parse_accel(accel)
         if parsed is None:
@@ -96,43 +95,26 @@ class Keyer(object):
                 on_failure(self.last_error)
             return False
         mods, key = parsed
-        if delay_ms:
-            timer = threading.Timer(delay_ms / 1000.0, self._type,
-                                    args=(mods, key, on_failure))
-            timer.daemon = True
-            timer.start()
-            return True
-        return self._type(mods, key, on_failure)
+        return self._type(mods, key, on_failure, guard)
 
     def activate_action(self, bus_name, object_path, action, target=None,
-                        fallback_accel=None, delay_ms=0, on_failure=None):
-        """Activate a GTK action; do not retry a call whose result is uncertain."""
-        if delay_ms:
-            timer = threading.Timer(
-                    delay_ms / 1000.0, self._activate_action,
-                    args=(bus_name, object_path, action, target,
-                          fallback_accel, on_failure))
-            timer.daemon = True
-            timer.start()
-            return True
-        return self._activate_action(bus_name, object_path, action, target,
-                                     fallback_accel, on_failure)
-
-    def _activate_action(self, bus_name, object_path, action, target,
-                         fallback_accel, on_failure=None):
+                        fallback_accel=None, on_failure=None, *, guard=None):
+        """Activate once, with no independent timer that can outlive focus."""
         try:
             from gi.repository import Gio, GLib
         except ImportError:
             self._log('gio unavailable; typing accelerator instead of '
                       'activating %r' % action)
             if fallback_accel:
-                return self._fallback_type(fallback_accel, on_failure)
+                return self.send(fallback_accel, on_failure, guard=guard)
             if on_failure:
                 on_failure('Gio is unavailable and there is no accelerator fallback')
             return False
         parameters = [] if target is None else [GLib.Variant('i', int(target))]
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            if guard:
+                guard()
             bus.call_sync(bus_name, object_path, 'org.gtk.Actions',
                           'Activate',
                           GLib.Variant('(sava{sv})',
@@ -147,11 +129,6 @@ class Keyer(object):
             # Delivery is uncertain after a call. Never send a second command.
             return False
 
-    def _fallback_type(self, accel, on_failure=None):
-        if accel:
-            return self.send(accel, on_failure=on_failure)
-        return False
-
     def down(self, count, guard):
         """One subprocess per short batch. Recheck focus inside the lock."""
         if type(count) is not int or not 1 <= count <= 8:
@@ -165,7 +142,7 @@ class Keyer(object):
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _type(self, mods, key, on_failure=None):
+    def _type(self, mods, key, on_failure=None, guard=None):
         argv = [self._command()]
         for mod in mods:
             argv += ['-M', mod]
@@ -174,6 +151,8 @@ class Keyer(object):
             argv += ['-m', mod]
         try:
             with self._lock:
+                if guard:
+                    guard()
                 result = subprocess.run(
                         argv, capture_output=True, timeout=5)
         except FileNotFoundError:
