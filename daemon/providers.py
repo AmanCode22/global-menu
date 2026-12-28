@@ -106,6 +106,7 @@ class Capability(str, Enum):
     ACTIVE_WINDOW = 'active_window'
     PROCESS_IDENTITY = 'process_identity'
     WORKSPACE_OCCUPANCY = 'workspace_occupancy'
+    WORKSPACE_TOPOLOGY = 'workspace_topology'
     OUTPUT_PLACEMENT = 'output_placement'
     WINDOW_MANAGEMENT = 'window_management'
     FULLSCREEN = 'fullscreen'
@@ -229,6 +230,31 @@ class WorkspaceOccupancyEvidence:
 
 
 @dataclass(frozen=True)
+class IdentityBinding:
+    """Explicit trustworthy join between a protocol handle and adapter target.
+
+    Must never be constructed solely from matching app IDs or titles.
+    """
+    protocol_lifetime: ObjectLifetime
+    adapter_provider: str
+    adapter_epoch: int
+    adapter_window_id: int
+    pid: int
+    start_time: str
+    method: str  # fixed non-sensitive provenance code (never 'title'/'app_id')
+
+    def is_trustworthy(self):
+        return (isinstance(self.protocol_lifetime, ObjectLifetime)
+                and bool(self.adapter_provider)
+                and type(self.adapter_epoch) is int and self.adapter_epoch > 0
+                and type(self.adapter_window_id) is int and self.adapter_window_id > 0
+                and type(self.pid) is int and self.pid > 0
+                and isinstance(self.start_time, str) and bool(self.start_time)
+                and isinstance(self.method, str) and bool(self.method)
+                and self.method not in ('title', 'app_id', 'app_id_and_title', 'name'))
+
+
+@dataclass(frozen=True)
 class OutputPlacementEvidence:
     """Verified workspace + output placement required for mandatory shields."""
     state: EvidenceState
@@ -239,6 +265,9 @@ class OutputPlacementEvidence:
     workspace_id: str | int | None = None
     output: str | None = None
     window_id: int | None = None
+    pid: int | None = None
+    start_time: str = ''
+    app_id: str | None = None
     reason: str = ''
 
     def as_tuple(self):
@@ -247,6 +276,122 @@ class OutputPlacementEvidence:
                 or not isinstance(self.output, str) or not self.output):
             return None
         return (self.workspace_id, self.output)
+
+
+@dataclass(frozen=True)
+class OutputInfo:
+    """Bound wl_output identity. Descriptions are ephemeral and omitted from repr."""
+    lifetime: ObjectLifetime
+    global_name: int
+    name: str | None = None
+    description: str | None = field(default=None, repr=False)
+    scale: int | None = None
+    state: EvidenceState = EvidenceState.KNOWN
+
+
+@dataclass(frozen=True)
+class WorkspaceInfo:
+    """Single ext_workspace_handle_v1 snapshot entry.
+
+    Duplicate names across groups/outputs are valid; identify workspaces by
+    lifetime (or optional persistent workspace_id), never by name alone.
+    """
+    lifetime: ObjectLifetime
+    workspace_id: str | None = None
+    name: str | None = None
+    coordinates: tuple = ()
+    state_bits: int = 0
+    capabilities_bits: int = 0
+    group_lifetime: ObjectLifetime | None = None
+
+    @property
+    def active(self):
+        return bool(self.state_bits & 1)
+
+    @property
+    def urgent(self):
+        return bool(self.state_bits & 2)
+
+    @property
+    def hidden(self):
+        return bool(self.state_bits & 4)
+
+
+@dataclass(frozen=True)
+class WorkspaceGroupInfo:
+    """Single ext_workspace_group_handle_v1 snapshot entry."""
+    lifetime: ObjectLifetime
+    capabilities_bits: int = 0
+    outputs: tuple = ()
+    workspace_lifetimes: tuple = ()
+
+
+@dataclass(frozen=True)
+class WorkspaceTopologySnapshot:
+    """Immutable ext-workspace-v1 topology committed atomically on manager.done.
+
+    Does NOT prove window membership, workspace emptiness, focused seat,
+    process identity, or output placement of any specific application window.
+    """
+    provider: ProviderId
+    epoch: int
+    revision: int
+    timestamp: float
+    health: ConnectionHealth
+    groups: tuple = ()
+    workspaces: tuple = ()
+    outputs: tuple = ()
+    reason: str = ''
+
+    @property
+    def active_workspaces(self):
+        return tuple(w for w in self.workspaces if w.active and not w.hidden)
+
+    @property
+    def active_by_output(self):
+        """Map known output names to active workspaces in groups on each output.
+
+        Multiple outputs may each have an active workspace simultaneously.
+        """
+        ws_by_life = {w.lifetime: w for w in self.workspaces}
+        out = {}
+        for group in self.groups:
+            active_in_group = tuple(
+                ws_by_life[life]
+                for life in group.workspace_lifetimes
+                if life in ws_by_life and ws_by_life[life].active and not ws_by_life[life].hidden
+            )
+            for output in group.outputs:
+                key = output.name if output.name else f'output:{output.global_name}'
+                if key in out:
+                    out[key] = out[key] + active_in_group
+                else:
+                    out[key] = active_in_group
+        return out
+
+    def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+        if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        age = current - self.timestamp
+        return age >= -0.001 and age <= max_age
+
+    @classmethod
+    def unknown(cls, provider=NONE_PROVIDER, epoch=0, revision=0, *,
+                health_state=EvidenceState.UNKNOWN, connected=False,
+                reason='', timestamp=None):
+        ts = 0.0 if timestamp is None else float(timestamp)
+        return cls(
+            provider=provider,
+            epoch=epoch,
+            revision=revision,
+            timestamp=ts,
+            health=ConnectionHealth(provider, epoch, revision, connected, health_state, ts, reason),
+            groups=(),
+            workspaces=(),
+            outputs=(),
+            reason=reason,
+        )
 
 
 @dataclass(frozen=True)
@@ -295,13 +440,16 @@ class EvidenceSnapshot:
     window_management: WindowManagementEvidence
     windows: tuple = ()
     reason: str = ''
+    association_state: EvidenceState = EvidenceState.UNKNOWN
+    association_method: str = ''
+    source_health: tuple = ()  # tuple[(provider_name, epoch, ConnectionHealth), ...]
 
     def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
         if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
             return False
         current = time.monotonic() if now is None else float(now)
         age = current - self.timestamp
-        return 0 <= age <= max_age if age >= -0.001 else False
+        return age >= -0.001 and age <= max_age
 
     def matches_epoch(self, epoch, revision=None):
         if self.epoch != epoch:
@@ -314,7 +462,7 @@ class EvidenceSnapshot:
     def unknown(cls, provider=NONE_PROVIDER, epoch=0, revision=0, *,
                 health_state=EvidenceState.UNKNOWN, connected=False,
                 capabilities=frozenset(), reason='', timestamp=None):
-        ts = time.monotonic() if timestamp is None else float(timestamp)
+        ts = 0.0 if timestamp is None else float(timestamp)
         ev_state = (EvidenceState.DISCONNECTED if health_state is EvidenceState.DISCONNECTED
                     else EvidenceState.UNKNOWN)
         return cls(
@@ -333,6 +481,9 @@ class EvidenceSnapshot:
             window_management=WindowManagementEvidence(EvidenceState.UNSUPPORTED, provider, epoch, revision, ts, reason=reason),
             windows=(),
             reason=reason,
+            association_state=EvidenceState.UNKNOWN,
+            association_method='',
+            source_health=(),
         )
 
 
@@ -415,19 +566,77 @@ class LifetimeTable:
 def _evidence_fresh(ev, now, max_age):
     if ev.state is not EvidenceState.KNOWN:
         return False
+    if ev.timestamp <= 0:
+        return False
     age = now - ev.timestamp
     return age >= -0.001 and age <= max_age
 
 
+def _binding_matches(binding, proto_active, adapter_pid):
+    if not isinstance(binding, IdentityBinding) or not binding.is_trustworthy():
+        return False
+    if (proto_active.state is not EvidenceState.KNOWN
+            or proto_active.lifetime is None
+            or not binding.protocol_lifetime.matches(proto_active.lifetime)):
+        return False
+    if (adapter_pid.state is not EvidenceState.KNOWN
+            or adapter_pid.as_target() is None
+            or adapter_pid.provider.name != binding.adapter_provider
+            or adapter_pid.epoch != binding.adapter_epoch
+            or adapter_pid.window_id != binding.adapter_window_id
+            or adapter_pid.pid != binding.pid
+            or adapter_pid.start_time != binding.start_time):
+        return False
+    if (proto_active.app_id and adapter_pid.app_id
+            and proto_active.app_id != adapter_pid.app_id):
+        return False
+    return True
+
+
+def _placement_matches_target(placement, pid_ev):
+    """Ensure placement belongs to the exact same verified window and target."""
+    if placement.state is not EvidenceState.KNOWN or placement.as_tuple() is None:
+        return False
+    if pid_ev.state is not EvidenceState.KNOWN or pid_ev.as_target() is None:
+        return False
+    if placement.window_id is None or placement.window_id != pid_ev.window_id:
+        return False
+    if placement.pid is not None and placement.pid != pid_ev.pid:
+        return False
+    if placement.start_time and placement.start_time != pid_ev.start_time:
+        return False
+    if placement.app_id and placement.app_id != pid_ev.app_id:
+        return False
+    return True
+
+
+def _workspace_conflict(occupancy, placement):
+    if occupancy.state is not EvidenceState.KNOWN or placement.state is not EvidenceState.KNOWN:
+        return False
+    if (occupancy.workspace_id is not None and placement.workspace_id is not None
+            and occupancy.workspace_id != placement.workspace_id):
+        return True
+    if occupancy.output and placement.output and occupancy.output != placement.output:
+        return True
+    return False
+
+
+def _oldest_timestamp(*timestamps):
+    valid = [t for t in timestamps if isinstance(t, (int, float)) and t > 0]
+    return min(valid) if valid else 0.0
+
+
 def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
-                       now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+                       binding=None, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
     """Conservatively combine independent protocol and optional-adapter evidence.
 
     Rules:
-      * Prefer fresh, KNOWN generic protocol evidence for every supported fact.
-      * Never join records solely on matching (app_id, title).
-      * Detect and surface conflicting focus or app/process mismatches instead
-        of guessing a winner.
+      * Preserve every original observation timestamp; never refresh timestamps
+        during reconciliation.
+      * Never establish a verified cross-provider window association merely
+        because app IDs or titles match. Require an explicit IdentityBinding.
+      * Detect and surface conflicting focus, app/process mismatches,
+        placement/window mismatches, and conflicting workspace evidence.
       * Never inflate capabilities beyond what live, healthy sources provide.
     """
     current = time.monotonic() if now is None else float(now)
@@ -441,6 +650,10 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
     epoch = protocol_snapshot.epoch
     revision = protocol_snapshot.revision
 
+    source_health = [(protocol_snapshot.provider.name, protocol_snapshot.epoch, protocol_snapshot.health)]
+    if adapter_snapshot is not None:
+        source_health.append((adapter_snapshot.provider.name, adapter_snapshot.epoch, adapter_snapshot.health))
+
     if not proto_ok and not adap_ok:
         state = (EvidenceState.DISCONNECTED
                  if protocol_snapshot.health.state is EvidenceState.DISCONNECTED
@@ -453,7 +666,7 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
             connected=protocol_snapshot.health.connected,
             capabilities=frozenset(),
             reason=protocol_snapshot.reason or 'stale_snapshot',
-            timestamp=current,
+            timestamp=protocol_snapshot.timestamp,
         )
 
     # Active window: prefer fresh generic protocol evidence; detect conflict.
@@ -466,7 +679,7 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
             active_window = ActiveWindowEvidence(
                 EvidenceState.CONFLICT,
                 ProviderId('reconciled', 'reconciled', 1),
-                epoch, revision, current,
+                epoch, revision, _oldest_timestamp(p_act.timestamp, a_act.timestamp),
                 reason='focus_conflict',
             )
         else:
@@ -478,23 +691,39 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
         active_window = a_act
     else:
         active_window = p_act if proto_ok else ActiveWindowEvidence(
-            EvidenceState.STALE, protocol_snapshot.provider, epoch, revision, current, reason='stale_snapshot')
+            EvidenceState.STALE, protocol_snapshot.provider, epoch, revision,
+            p_act.timestamp, reason='stale_snapshot')
 
-    # Process identity: generic protocols do not supply PIDs. Require adapter
-    # proof that agrees with any known active-window app_id.
+    # Process identity: NEVER infer cross-provider association from matching
+    # app_id or title alone. Require an explicit trustworthy IdentityBinding.
     a_pid = adapter_snapshot.process_identity if adap_ok else None
+    association_state = EvidenceState.UNKNOWN
+    association_method = ''
     if a_pid is not None and _evidence_fresh(a_pid, current, max_age):
-        if (active_window.state is EvidenceState.KNOWN and active_window.app_id
+        if active_window.state is EvidenceState.CONFLICT:
+            process_identity = ProcessIdentityEvidence(
+                EvidenceState.CONFLICT, a_pid.provider, a_pid.epoch, a_pid.revision,
+                a_pid.timestamp, reason='focus_conflict',
+            )
+            association_state = EvidenceState.CONFLICT
+        elif (active_window.state is EvidenceState.KNOWN and active_window.app_id
                 and a_pid.app_id and active_window.app_id != a_pid.app_id):
             process_identity = ProcessIdentityEvidence(
                 EvidenceState.CONFLICT, a_pid.provider, a_pid.epoch, a_pid.revision,
-                current, reason='process_app_mismatch',
+                a_pid.timestamp, reason='process_app_mismatch',
             )
-        elif active_window.state is EvidenceState.CONFLICT:
-            process_identity = ProcessIdentityEvidence(
-                EvidenceState.CONFLICT, a_pid.provider, a_pid.epoch, a_pid.revision,
-                current, reason='focus_conflict',
-            )
+            association_state = EvidenceState.CONFLICT
+        elif proto_ok and active_window.lifetime is not None:
+            if _binding_matches(binding, active_window, a_pid):
+                process_identity = a_pid
+                association_state = EvidenceState.KNOWN
+                association_method = binding.method
+            else:
+                # Keep adapter PID separate without claiming it joins the
+                # foreign-toplevel handle.
+                process_identity = a_pid
+                association_state = EvidenceState.UNKNOWN
+                association_method = ''
         else:
             process_identity = a_pid
     elif a_pid is not None:
@@ -526,6 +755,24 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
     else:
         placement = p_plc
 
+    # Fail closed if placement does not match target or conflicts with occupancy.
+    if (process_identity.state is EvidenceState.KNOWN
+            and placement.state is EvidenceState.KNOWN
+            and not _placement_matches_target(placement, process_identity)):
+        placement = OutputPlacementEvidence(
+            EvidenceState.CONFLICT, placement.provider, placement.epoch, placement.revision,
+            placement.timestamp, reason='placement_window_mismatch',
+        )
+    if _workspace_conflict(occupancy, placement):
+        occupancy = WorkspaceOccupancyEvidence(
+            EvidenceState.CONFLICT, occupancy.provider, occupancy.epoch, occupancy.revision,
+            occupancy.timestamp, reason='workspace_conflict',
+        )
+        placement = OutputPlacementEvidence(
+            EvidenceState.CONFLICT, placement.provider, placement.epoch, placement.revision,
+            placement.timestamp, reason='workspace_conflict',
+        )
+
     # Window management: strictly from a protocol/provider that actually supports it.
     p_wm = protocol_snapshot.window_management
     a_wm = adapter_snapshot.window_management if adap_ok else None
@@ -551,11 +798,23 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
     health = (protocol_snapshot.health if proto_ok
               else adapter_snapshot.health)
 
+    # Preserve oldest contributing observation timestamp; never refresh.
+    snap_ts = _oldest_timestamp(
+        protocol_snapshot.timestamp if proto_ok else 0.0,
+        adapter_snapshot.timestamp if adap_ok else 0.0,
+    )
+
+    reason = (active_window.reason or process_identity.reason or
+              placement.reason or occupancy.reason or '')
+    if not reason and association_state is EvidenceState.UNKNOWN and adap_ok and proto_ok:
+        if a_pid is not None and a_pid.state is EvidenceState.KNOWN and active_window.lifetime is not None:
+            reason = 'unverified_cross_provider_join'
+
     return EvidenceSnapshot(
-        provider=ProviderId('reconciled', 'reconciled', 1) if adap_ok else protocol_snapshot.provider,
+        provider=ProviderId('reconciled', 'reconciled', 1) if adapter_snapshot is not None else protocol_snapshot.provider,
         epoch=epoch,
         revision=revision,
-        timestamp=current,
+        timestamp=snap_ts,
         seat=active_window.seat,
         serial=active_window.serial,
         capabilities=frozenset(caps),
@@ -566,15 +825,32 @@ def reconcile_evidence(protocol_snapshot, adapter_snapshot=None, *,
         output_placement=placement,
         window_management=window_management,
         windows=protocol_snapshot.windows if proto_ok else (),
-        reason=active_window.reason or process_identity.reason or '',
+        reason=reason,
+        association_state=association_state,
+        association_method=association_method,
+        source_health=tuple(source_health),
     )
+
+
+def _source_healthy(snapshot, ev):
+    if not snapshot.source_health:
+        return snapshot.health.connected and snapshot.health.state is EvidenceState.KNOWN
+    for prov_name, prov_epoch, health in snapshot.source_health:
+        if prov_name == ev.provider.name and prov_epoch == ev.epoch:
+            return health.connected and health.state is EvidenceState.KNOWN
+    return snapshot.health.connected and snapshot.health.state is EvidenceState.KNOWN
 
 
 def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None,
                         expected_lifetime=None, expected_target=None,
+                        expected_adapter_epoch=None, expected_adapter_revision=None,
                         allow_native_stale_activation=False,
                         now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
-    """Derive explicit dispatch permissions from an immutable EvidenceSnapshot."""
+    """Derive explicit dispatch permissions from an immutable EvidenceSnapshot.
+
+    Validates freshness, provider health, epoch, revision, and identity for
+    every individual evidence component required by each permission bit.
+    """
     current = time.monotonic() if now is None else float(now)
 
     def deny(state, reason):
@@ -603,41 +879,75 @@ def dispatch_permission(snapshot, *, expected_epoch=None, expected_revision=None
     occ = snapshot.workspace_occupancy
     plc = snapshot.output_placement
     wm = snapshot.window_management
+    reconciled = snapshot.provider.kind == 'reconciled'
 
+    # Any conflict in focus, process, occupancy, placement, or association fails closed.
     if act.state is EvidenceState.CONFLICT:
         return deny(EvidenceState.CONFLICT, act.reason or 'focus_conflict')
     if pid_ev.state is EvidenceState.CONFLICT:
         return deny(EvidenceState.CONFLICT, pid_ev.reason or 'process_conflict')
-    if occ.state is EvidenceState.KNOWN and occ.empty is True:
+    if occ.state is EvidenceState.CONFLICT:
+        return deny(EvidenceState.CONFLICT, occ.reason or 'workspace_conflict')
+    if plc.state is EvidenceState.CONFLICT:
+        return deny(EvidenceState.CONFLICT, plc.reason or 'placement_conflict')
+    if snapshot.association_state is EvidenceState.CONFLICT:
+        return deny(EvidenceState.CONFLICT, 'association_conflict')
+    if _workspace_conflict(occ, plc):
+        return deny(EvidenceState.CONFLICT, 'workspace_conflict')
+    if occ.state is EvidenceState.KNOWN and _evidence_fresh(occ, current, max_age) and occ.empty is True:
         return deny(EvidenceState.UNKNOWN, 'empty_workspace')
 
+    # Component-level checks.
+    act_ok = (act.state is EvidenceState.KNOWN
+              and _evidence_fresh(act, current, max_age)
+              and _source_healthy(snapshot, act))
+    pid_ok = (pid_ev.state is EvidenceState.KNOWN
+              and pid_ev.as_target() is not None
+              and _evidence_fresh(pid_ev, current, max_age)
+              and _source_healthy(snapshot, pid_ev)
+              and (expected_adapter_epoch is None or pid_ev.epoch == expected_adapter_epoch)
+              and (expected_adapter_revision is None or pid_ev.revision == expected_adapter_revision))
+    plc_ok = (plc.state is EvidenceState.KNOWN
+              and plc.as_tuple() is not None
+              and _evidence_fresh(plc, current, max_age)
+              and _source_healthy(snapshot, plc)
+              and (expected_adapter_epoch is None or plc.epoch == expected_adapter_epoch)
+              and (expected_adapter_revision is None or plc.revision == expected_adapter_revision))
+    wm_ok = (wm.state is EvidenceState.KNOWN
+             and bool(wm.supported_actions)
+             and _evidence_fresh(wm, current, max_age)
+             and _source_healthy(snapshot, wm))
+
     if expected_lifetime is not None:
-        if act.lifetime is None or not act.lifetime.matches(expected_lifetime):
+        if not act_ok or act.lifetime is None or not act.lifetime.matches(expected_lifetime):
             return deny(EvidenceState.STALE, 'handle_changed')
 
     target_ok = True
     if expected_target is not None:
-        live_target = pid_ev.as_target()
-        if live_target is None:
-            return deny(EvidenceState.UNKNOWN, 'process_identity_unavailable')
-        if tuple(live_target) != tuple(expected_target):
+        if not pid_ok:
+            state = EvidenceState.STALE if pid_ev.state is EvidenceState.KNOWN and not _evidence_fresh(pid_ev, current, max_age) else EvidenceState.UNKNOWN
+            return deny(state, 'process_identity_unavailable')
+        if tuple(pid_ev.as_target()) != tuple(expected_target):
             return deny(EvidenceState.CONFLICT, 'target_changed')
+        if expected_lifetime is not None and reconciled and snapshot.association_state is not EvidenceState.KNOWN:
+            return deny(EvidenceState.UNKNOWN, 'unverified_cross_provider_join')
         target_ok = True
 
-    active_ok = act.state is EvidenceState.KNOWN
-    can_native = target_ok and (active_ok or (
-        allow_native_stale_activation and pid_ev.as_target() is not None))
-    can_input = active_ok and (expected_target is None or target_ok)
-    can_cold = (active_ok and pid_ev.as_target() is not None
-                and pid_ev.unique_window is True
-                and plc.state is EvidenceState.KNOWN and plc.as_tuple() is not None)
-    can_manage = (wm.state is EvidenceState.KNOWN and bool(wm.supported_actions)
-                  and (expected_lifetime is None
-                       or (wm.lifetime is not None and wm.lifetime.matches(expected_lifetime))))
+    assoc_ok = (not reconciled) or (snapshot.association_state is EvidenceState.KNOWN)
+    can_native = target_ok and (
+        (act_ok and (expected_target is None or assoc_ok))
+        or (allow_native_stale_activation and pid_ok)
+    )
+    can_input = act_ok and (expected_target is None or (target_ok and assoc_ok))
+    can_cold = (act_ok and pid_ok and pid_ev.unique_window is True
+                and plc_ok and _placement_matches_target(plc, pid_ev)
+                and assoc_ok)
+    can_manage = (wm_ok and (expected_lifetime is None
+                             or (wm.lifetime is not None and wm.lifetime.matches(expected_lifetime))))
 
     allowed = can_native or can_input or can_cold or can_manage
     if not allowed:
-        return deny(EvidenceState.UNKNOWN, act.reason or 'inactive')
+        return deny(EvidenceState.UNKNOWN, act.reason or snapshot.reason or 'inactive')
     return DispatchPermission(
         allowed=True,
         state=EvidenceState.KNOWN,
