@@ -8,9 +8,28 @@ function M.message(query, title, subtitle)
 end
 
 local querySerial = 0
+local current = nil
+
+-- Invalidate rows already returned to the launcher as well as late HTTP
+-- replies. setResults is scoped to the original query by the host.
+local function invalidate()
+    if not current then return end
+    local live = noctalia.state.get("hudContext")
+    if type(live) == "table" and live.epoch == current.epoch and
+            live.id == current.id and live.windowId == current.windowId and
+            noctalia.state.get("finder") ~= true then return end
+    local query = current.query
+    current = nil
+    querySerial = querySerial + 1
+    M.message(query, "Menu changed — search again")
+end
+noctalia.state.watch("hudContext", invalidate)
+noctalia.state.watch("finder", invalidate)
+
 function M.remoteQuery(query, mode)
     querySerial = querySerial + 1
     local serial = querySerial
+    current = nil
     local ctx = noctalia.state.get("hudContext")
     local port = tonumber(noctalia.state.get("port"))
     local token = noctalia.state.get("token")
@@ -20,6 +39,7 @@ function M.remoteQuery(query, mode)
         M.message(query, "No menu for this window")
         return
     end
+    current = {query=query, epoch=ctx.epoch, id=ctx.id, windowId=ctx.windowId}
     M.message(query, "Searching menu…", ctx.appName)
     local accepted = noctalia.http({
         url = "http://127.0.0.1:" .. tostring(port) .. "/hud-search",
