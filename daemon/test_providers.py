@@ -235,6 +235,111 @@ class SnapshotsAndEvidence(unittest.TestCase):
         self.assertFalse(perm.allowed)
         self.assertEqual(perm.reason, 'empty_workspace')
 
+    def test_no_verified_join_from_matching_app_id_or_title_alone(self):
+        proto = self._proto_snapshot(app_id='org.demo.App', activated=True)
+        adap = self._adapter_snapshot(app_id='org.demo.App', wid=7, pid=42, start='999', unique=True)
+        # Without explicit IdentityBinding, reconciliation MUST NOT treat
+        # matching app_id/title as a verified cross-provider association.
+        rec = p.reconcile_evidence(proto, adap, now=101.0)
+        self.assertEqual(rec.association_state, p.EvidenceState.UNKNOWN)
+        perm = p.dispatch_permission(
+            rec, expected_lifetime=proto.active_window.lifetime,
+            expected_target=(7, 'org.demo.App', 42, '999'), now=101.0)
+        self.assertFalse(perm.allowed)
+        self.assertEqual(perm.reason, 'unverified_cross_provider_join')
+        self.assertFalse(p.dispatch_permission(rec, now=101.0).can_discover_cold)
+
+        # Untrustworthy binding method ('app_id_and_title') must be rejected.
+        bad_binding = p.IdentityBinding(
+            proto.active_window.lifetime, 'niri', 1, 7, 42, '999', 'app_id_and_title')
+        rec_bad = p.reconcile_evidence(proto, adap, binding=bad_binding, now=101.0)
+        self.assertEqual(rec_bad.association_state, p.EvidenceState.UNKNOWN)
+
+        # Explicit trustworthy IdentityBinding allows combining evidence.
+        good_binding = p.IdentityBinding(
+            proto.active_window.lifetime, 'niri', 1, 7, 42, '999', 'compositor_token')
+        rec_ok = p.reconcile_evidence(proto, adap, binding=good_binding, now=101.0)
+        self.assertEqual(rec_ok.association_state, p.EvidenceState.KNOWN)
+        perm_ok = p.dispatch_permission(
+            rec_ok, expected_lifetime=proto.active_window.lifetime,
+            expected_target=(7, 'org.demo.App', 42, '999'), now=101.0)
+        self.assertTrue(perm_ok.allowed)
+        self.assertTrue(perm_ok.can_discover_cold)
+
+    def test_original_timestamps_preserved_across_reconciliation(self):
+        proto = self._proto_snapshot(ts=100.0)
+        adap = self._adapter_snapshot(ts=92.0)
+        rec = p.reconcile_evidence(proto, adap, now=101.0)
+        self.assertEqual(rec.timestamp, 92.0)
+        self.assertEqual(rec.active_window.timestamp, 100.0)
+        self.assertEqual(rec.process_identity.timestamp, 92.0)
+        self.assertEqual(rec.workspace_occupancy.timestamp, 92.0)
+        self.assertEqual(rec.output_placement.timestamp, 92.0)
+        # When adapter evidence ages past max_age, dispatch_permission refuses
+        # cold discovery & target proof even though protocol snapshot is fresh.
+        perm = p.dispatch_permission(rec, now=105.0, max_age=10.0)
+        self.assertFalse(perm.allowed)
+        self.assertEqual(perm.state, p.EvidenceState.STALE)
+
+    def test_placement_target_and_workspace_conflict_fail_closed(self):
+        proto = self._proto_snapshot(app_id='org.demo.App', activated=True)
+        prov = p.ProviderId('niri', 'compositor-adapter', 1)
+        adap_bad_plc = p.EvidenceSnapshot(
+            provider=prov, epoch=1, revision=1, timestamp=100.0,
+            seat=None, serial=None,
+            capabilities=frozenset({p.Capability.PROCESS_IDENTITY, p.Capability.OUTPUT_PLACEMENT,
+                                    p.Capability.WORKSPACE_OCCUPANCY, p.Capability.CONNECTION_HEALTH}),
+            health=p.ConnectionHealth(prov, 1, 1, True, p.EvidenceState.KNOWN, 100.0),
+            active_window=p.ActiveWindowEvidence(p.EvidenceState.UNKNOWN, prov, 1, 1, 100.0),
+            process_identity=p.ProcessIdentityEvidence(
+                p.EvidenceState.KNOWN, prov, 1, 1, 100.0,
+                window_id=7, app_id='org.demo.App', pid=42, start_time='999', unique_window=True),
+            workspace_occupancy=p.WorkspaceOccupancyEvidence(
+                p.EvidenceState.KNOWN, prov, 1, 1, 100.0, empty=False, workspace_id=2, output='eDP-1'),
+            output_placement=p.OutputPlacementEvidence(
+                p.EvidenceState.KNOWN, prov, 1, 1, 100.0, workspace_id=2, output='eDP-1',
+                window_id=999, pid=42, start_time='999', app_id='org.demo.App'),
+            window_management=p.WindowManagementEvidence(p.EvidenceState.UNSUPPORTED, prov, 1, 1, 100.0),
+        )
+        rec = p.reconcile_evidence(proto, adap_bad_plc, now=101.0)
+        self.assertEqual(rec.output_placement.state, p.EvidenceState.CONFLICT)
+        self.assertEqual(rec.output_placement.reason, 'placement_window_mismatch')
+        self.assertFalse(p.dispatch_permission(rec, now=101.0).allowed)
+
+        # Conflicting workspace_id between occupancy and placement also fails closed.
+        adap_ws_conflict = p.EvidenceSnapshot(
+            provider=prov, epoch=1, revision=1, timestamp=100.0,
+            seat=None, serial=None,
+            capabilities=adap_bad_plc.capabilities,
+            health=adap_bad_plc.health,
+            active_window=adap_bad_plc.active_window,
+            process_identity=adap_bad_plc.process_identity,
+            workspace_occupancy=p.WorkspaceOccupancyEvidence(
+                p.EvidenceState.KNOWN, prov, 1, 1, 100.0, empty=False, workspace_id=5, output='DP-1'),
+            output_placement=p.OutputPlacementEvidence(
+                p.EvidenceState.KNOWN, prov, 1, 1, 100.0, workspace_id=2, output='eDP-1',
+                window_id=7, pid=42, start_time='999', app_id='org.demo.App'),
+            window_management=adap_bad_plc.window_management,
+        )
+        rec2 = p.reconcile_evidence(proto, adap_ws_conflict, now=101.0)
+        self.assertEqual(rec2.workspace_occupancy.state, p.EvidenceState.CONFLICT)
+        self.assertEqual(rec2.output_placement.state, p.EvidenceState.CONFLICT)
+        self.assertFalse(p.dispatch_permission(rec2, now=101.0).allowed)
+
+    def test_cached_target_alone_never_marks_adapter_health_known(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = gmd.GlobalMenuDaemon(tmp, '')
+            d.target = (7, 'org.demo.App', 42, '999')
+            d._target_observed_at = time.monotonic()
+            d.wayland = Mock(evidence_snapshot=Mock(return_value=p.EvidenceSnapshot.unknown(
+                p.ProviderId('wlr-foreign-toplevel', 'wayland-protocol', 2), epoch=1, revision=1,
+                health_state=p.EvidenceState.KNOWN, connected=True, timestamp=time.monotonic())))
+            snap = d.evidence_snapshot()
+            adap_entries = [h for name, _ep, h in snap.source_health if name != 'wlr-foreign-toplevel']
+            self.assertEqual(len(adap_entries), 1)
+            self.assertFalse(adap_entries[0].connected)
+            self.assertEqual(adap_entries[0].state, p.EvidenceState.UNKNOWN)
+
     def test_matching_app_and_title_alone_never_proves_pid(self):
         proto = self._proto_snapshot(app_id='org.demo.App', activated=True)
         # Adapter snapshot with no PID cannot authorize cold discovery or target proof.
@@ -260,7 +365,14 @@ class ReusedHandlesAndDisconnect(unittest.TestCase):
             bridge._dispatch(42, wb.H_APP_ID, bridge._pack_string('demo'))
             bridge._dispatch(42, wb.H_STATE,
                              struct.pack('<II', 4, wb.STATE_ACTIVATED))
+            # Staged until H_DONE: not yet published or focused.
+            self.assertEqual(first.app_id, '')
+            self.assertFalse(first.activated)
+            self.assertIsNone(bridge.focused_window())
+            bridge._dispatch(42, wb.H_DONE, b'')
             self.assertIs(bridge.focused_window(), first)
+            self.assertEqual(first.app_id, 'demo')
+            self.assertTrue(first.activated)
             # Close and reuse numeric handle 42.
             bridge._dispatch(42, wb.H_CLOSED, b'')
             self.assertFalse(bridge._lifetimes.is_live(first_life))
@@ -269,6 +381,7 @@ class ReusedHandlesAndDisconnect(unittest.TestCase):
             bridge._dispatch(42, wb.H_APP_ID, bridge._pack_string('demo'))
             bridge._dispatch(42, wb.H_STATE,
                              struct.pack('<II', 4, wb.STATE_ACTIVATED))
+            bridge._dispatch(42, wb.H_DONE, b'')
             self.assertFalse(first_life.matches(second.lifetime))
             snap = bridge.evidence_snapshot()
             self.assertFalse(p.dispatch_permission(

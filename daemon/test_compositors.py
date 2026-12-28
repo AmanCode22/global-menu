@@ -153,10 +153,16 @@ class WorkspaceCapabilities(unittest.TestCase):
                 bridge._on_global(bridge._pack_uint(i) + bridge._pack_string(protocol) + bridge._pack_uint(1))
             self.assertTrue(bridge.capabilities()['extWorkspace'])
             self.assertTrue(bridge.capabilities()['extToplevelList'])
-            bridge._send.assert_not_called()
+            # Phase 7C.2 binds ext_workspace_manager_v1 (v1), while
+            # ext_foreign_toplevel_list_v1 remains unbound until Phase 7C.3.
+            self.assertEqual(bridge._send.call_count, 1)
+            self.assertIn(EXT_WORKSPACE_IFACE.encode(), bridge._send.call_args.args[2])
+            self.assertNotIn(EXT_TOPLEVEL_LIST_IFACE.encode(), bridge._send.call_args.args[2])
+            self.assertFalse(bridge.capabilities()['workspaceTopology'])
             bridge._enqueue('lost', None)
             bridge.drain()
             self.assertFalse(bridge.capabilities()['extWorkspace'])
+            self.assertFalse(bridge.capabilities()['workspaceTopology'])
         finally:
             bridge.stop()
 
