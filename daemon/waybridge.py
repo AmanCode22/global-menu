@@ -24,6 +24,12 @@ import subprocess
 import threading
 import time
 
+from ext_workspace import (
+    EXT_WORKSPACE_MANAGER_IFACE,
+    WL_OUTPUT_IFACE,
+    ExtWorkspaceTracker,
+    parse_wl_args,
+)
 from providers import (
     ActiveWindowEvidence,
     Capability,
@@ -44,6 +50,7 @@ from providers import (
     WindowManagementEvidence,
     WindowRecord,
     WorkspaceOccupancyEvidence,
+    WorkspaceTopologySnapshot,
     hyprland_desktop,
     is_umbriel as _is_umbriel,
     niri_desktop,
@@ -194,20 +201,25 @@ class WaylandBridge(object):
     reader thread never touches shared state directly.
     """
 
-    def __init__(self, on_focus=None, on_update=None, log=None, on_disconnect=None):
+    def __init__(self, on_focus=None, on_update=None, log=None, on_disconnect=None,
+                 on_topology=None):
         self.on_focus = on_focus          # cb(app_id, title)
         self.on_update = on_update        # cb() any toplevel list change
         self.on_disconnect = on_disconnect  # cb() compositor socket died
+        self.on_topology = on_topology    # cb(snapshot, delta) ext-workspace-v1 commit/loss
         self._log = log or (lambda msg: None)
 
         self._sock = None
         self._lock = threading.Lock()
         self._next_id = 2
+        self._registry_id = 2
         self._running = False
         self._thread = None
 
-        self.toplevels = {}          # object id -> Toplevel
+        self.toplevels = {}          # object id -> committed Toplevel
+        self._pending = {}           # object id -> staged property dict until H_DONE
         self.focused_wid = None
+        self.manager_global = None
         self.manager_id = None
         self.manager_version = 0
         self.protocols = {}          # advertised Wayland protocol -> max version
@@ -218,6 +230,11 @@ class WaylandBridge(object):
         self._health_state = EvidenceState.UNKNOWN
         self._health_reason = ''
         self._last_snapshot_ts = 0.0
+        self._ext_ws = ExtWorkspaceTracker(
+            lambda oid, op, payload=b'': self._send(oid, op, payload),
+            self._alloc_id,
+        )
+        self._topology_snapshot = self._ext_ws.snapshot
 
         self._rfd, self._wfd = os.pipe()
         # drain() is called from the GLib main loop and must never block:
@@ -250,11 +267,16 @@ class WaylandBridge(object):
         focus_changed = False
         changed = False
         disconnected = False
+        topology_events = []
         for kind, payload in events:
             if kind == 'focus':
                 focus_changed = True
             elif kind == 'update':
                 changed = True
+            elif kind == 'topology':
+                snap, delta = payload
+                self._topology_snapshot = snap
+                topology_events.append((snap, delta))
             elif kind == 'lost':
                 # compositor socket died: immediately drop unsafe targets,
                 # bump the connection epoch, retire all handles, and drop
@@ -262,19 +284,27 @@ class WaylandBridge(object):
                 disconnected = True
                 new_epoch = self._epochs.next_epoch()
                 self._lifetimes.reset(new_epoch)
+                self._pending.clear()
                 self._health_state = EvidenceState.DISCONNECTED
                 self._health_reason = str(payload or 'socket_lost')
                 self._last_snapshot_ts = time.monotonic()
                 self.protocols.clear()
+                self.manager_global = None
                 self.manager_id = None
                 self.manager_version = 0
                 self.toplevels.clear()
+                ws_snap, ws_delta = self._ext_ws.disconnect(self._health_reason)
+                self._topology_snapshot = ws_snap
+                topology_events.append((ws_snap, ws_delta))
                 changed = True
                 if self.focused_wid is not None:
                     self.focused_wid = None
                     focus_changed = True
         if disconnected and self.on_disconnect:
             self.on_disconnect()
+        if self.on_topology:
+            for snap, delta in topology_events:
+                self.on_topology(snap, delta)
         if focus_changed and self.on_focus:
             self.on_focus(*self.focused_summary())
         if changed and self.on_update:
@@ -325,6 +355,11 @@ class WaylandBridge(object):
         return True
 
     def stop(self):
+        if self._running:
+            try:
+                self._ext_ws.stop()
+            except Exception:
+                pass
         self._running = False
         if self._sock is not None:
             try:
@@ -385,6 +420,7 @@ class WaylandBridge(object):
 
     def _handshake(self):
         registry = self._alloc_id()
+        self._registry_id = registry
         self._send(1, 1, self._pack_uint(registry))            # get_registry
         callback = self._alloc_id()
         self._send(1, 0, self._pack_uint(callback))            # sync
@@ -413,8 +449,14 @@ class WaylandBridge(object):
                         continue
                     if obj_id == 1 and opcode == 0:               # display error
                         raise WaylandError('display error during handshake')
-                    if obj_id == 2 and opcode == 0:               # registry.global
+                    if obj_id == self._registry_id and opcode == 0:  # registry.global
                         self._on_global(payload)
+                    elif obj_id == self._registry_id and opcode == 1:  # registry.global_remove
+                        self._on_global_remove(payload)
+                    elif self._ext_ws.owns_object(obj_id):
+                        committed = self._ext_ws.dispatch(obj_id, opcode, payload)
+                        if committed is not None:
+                            self._topology_snapshot = committed[0]
                     elif obj_id == callback and opcode == 0:      # callback.done
                         if self.manager_id is not None:
                             return
@@ -444,15 +486,36 @@ class WaylandBridge(object):
             prev = self.protocols.get(interface, 0)
             if version > prev:
                 self.protocols[interface] = version
+        if interface == WL_OUTPUT_IFACE:
+            self._ext_ws.bind_output(self._registry_id, name, version)
+            return
+        if interface == EXT_WORKSPACE_MANAGER_IFACE:
+            if self._ext_ws.bind_manager(self._registry_id, name, version):
+                self._log('bound %s v%d' % (EXT_WORKSPACE_MANAGER_IFACE, self._ext_ws.manager_version))
+            return
         if interface != MANAGER_IFACE:
             return
+        self.manager_global = name
         self.manager_version = min(version, 2)
         wid = self._alloc_id()
         self.manager_id = wid
         payload = (self._pack_uint(name) + self._pack_string(MANAGER_IFACE) +
                    self._pack_uint(self.manager_version) + self._pack_uint(wid))
-        self._send(2, 0, payload)                             # registry.bind
+        self._send(self._registry_id, 0, payload)             # registry.bind
         self._log('bound %s v%d' % (MANAGER_IFACE, self.manager_version))
+
+    def _on_global_remove(self, payload):
+        (name,) = self._parse_args('u', payload)
+        if self.manager_global is not None and name == self.manager_global:
+            self.manager_global = None
+            self.manager_id = None
+            self.manager_version = 0
+            self._pending.clear()
+            self._enqueue('lost', 'toplevel_global_removed')
+            return
+        result = self._ext_ws.on_global_remove(name)
+        if result is not None:
+            self._enqueue('topology', result)
 
     def _capability_set(self):
         caps = set()
@@ -465,6 +528,15 @@ class WaylandBridge(object):
             ))
             if self.manager_version >= 2:
                 caps.add(Capability.FULLSCREEN)
+        if (self._ext_ws.bound
+                and self._ext_ws.health_state is EvidenceState.KNOWN):
+            # ext-workspace-v1 supplies topology and events ONLY. Never
+            # advertise WORKSPACE_OCCUPANCY or OUTPUT_PLACEMENT from it.
+            caps.update((
+                Capability.WORKSPACE_TOPOLOGY,
+                Capability.WORKSPACE_EVENTS,
+                Capability.CONNECTION_HEALTH,
+            ))
         return frozenset(caps)
 
     def _supported_window_actions(self):
@@ -476,15 +548,24 @@ class WaylandBridge(object):
             actions.update(('fullscreen', 'unset_fullscreen'))
         return frozenset(actions)
 
+    def workspace_topology(self):
+        """Return the latest atomically committed ext-workspace-v1 snapshot."""
+        return self._topology_snapshot
+
     def capabilities(self):
         """Explicit protocol-first capability report for the active session."""
         protos = getattr(self, 'protocols', {})
         cap_set = self._capability_set()
+        ws_snap = self._topology_snapshot
         return {
             'toplevels': self.has_toplevels(),
             'fullscreen': self.has_toplevels() and self.manager_version >= 2,
             'extWorkspace': EXT_WORKSPACE_IFACE in protos,
             'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
+            'workspaceTopology': (self._ext_ws.bound
+                                  and self._ext_ws.health_state is EvidenceState.KNOWN),
+            'workspaceTopologyHealth': ws_snap.health.state.value,
+            'workspaceTopologyEpoch': ws_snap.epoch,
             'protocols': dict(protos),
             'workspaceAdapter': getattr(self, 'workspace_provider', None),
             'capabilitySet': sorted(c.value for c in cap_set),
@@ -498,7 +579,7 @@ class WaylandBridge(object):
 
         Does not fabricate PID proof, workspace occupancy, or output placement.
         """
-        ts = time.monotonic() if now is None else float(now)
+        ts = self._last_snapshot_ts if self._last_snapshot_ts > 0 else (0.0 if now is None else float(now))
         epoch = self._epochs.epoch
         revision = self._epochs.revision
         connected = self.has_toplevels() and self._health_state is EvidenceState.KNOWN
@@ -506,7 +587,7 @@ class WaylandBridge(object):
         health_state = (self._health_state if self._health_state is EvidenceState.DISCONNECTED
                         else (EvidenceState.KNOWN if connected else EvidenceState.UNKNOWN))
         health = ConnectionHealth(provider, epoch, revision, connected, health_state,
-                                  self._last_snapshot_ts or ts, self._health_reason)
+                                  ts, self._health_reason)
         if not connected:
             return EvidenceSnapshot.unknown(
                 provider=provider,
@@ -559,7 +640,7 @@ class WaylandBridge(object):
             provider=provider,
             epoch=epoch,
             revision=revision,
-            timestamp=self._last_snapshot_ts or ts,
+            timestamp=ts,
             seat=None,
             serial=None,
             capabilities=self._capability_set(),
@@ -579,6 +660,7 @@ class WaylandBridge(object):
             ),
             window_management=wm,
             windows=records,
+            source_health=((provider.name, epoch, health),),
         )
 
     def _read_loop(self):
@@ -600,52 +682,66 @@ class WaylandBridge(object):
         if obj_id == 1:
             # wl_display: 0 = error, 1 = delete_id (safe to ignore ids)
             return
+        if obj_id == self._registry_id:
+            if opcode == 0:
+                self._on_global(payload)
+            elif opcode == 1:
+                self._on_global_remove(payload)
+            return
+        if self._ext_ws.owns_object(obj_id):
+            result = self._ext_ws.dispatch(obj_id, opcode, payload)
+            if result is not None:
+                self._enqueue('topology', result)
+            return
         if obj_id == self.manager_id:
             if opcode == MGR_TOPLEVEL:
                 if len(payload) < 4:
                     raise ValueError('truncated toplevel event')
                 new_id = struct.unpack_from('<I', payload, 0)[0]
+                self._pending.pop(new_id, None)
                 lifetime = self._lifetimes.register(new_id)
                 self.toplevels[new_id] = Toplevel(new_id, lifetime=lifetime)
                 self._epochs.next_revision()
                 self._last_snapshot_ts = time.monotonic()
                 self._enqueue('update', None)
             elif opcode == MGR_FINISHED:
+                self.manager_global = None
                 self.manager_id = None
                 self.manager_version = 0
+                self._pending.clear()
                 self._enqueue('lost', 'manager_finished')
             return
         win = self.toplevels.get(obj_id)
         if win is None:
             return
+        staged = self._pending.setdefault(obj_id, {})
         if opcode == H_TITLE:
-            win.title = self._parse_args('s', payload)[0]
-            self._epochs.next_revision()
-            self._last_snapshot_ts = time.monotonic()
+            staged['title'] = self._parse_args('s', payload)[0]
         elif opcode == H_APP_ID:
-            win.app_id = self._parse_args('s', payload)[0]
-            self._epochs.next_revision()
-            self._last_snapshot_ts = time.monotonic()
-            self._maybe_focus(win)
+            staged['app_id'] = self._parse_args('s', payload)[0]
         elif opcode == H_STATE:
             states = self._parse_args('a', payload)[0]
             if len(states) % 4 != 0:
                 raise ValueError('malformed state array')
             values = struct.unpack('<%dI' % (len(states) // 4), states) if states else ()
-            win.maximized = STATE_MAXIMIZED in values
-            win.minimized = STATE_MINIMIZED in values
-            win.fullscreen = STATE_FULLSCREEN in values
-            was = win.activated
-            win.activated = STATE_ACTIVATED in values
-            self._epochs.next_revision()
-            self._last_snapshot_ts = time.monotonic()
-            if win.activated != was:
-                self._maybe_focus(win)
+            staged['maximized'] = STATE_MAXIMIZED in values
+            staged['minimized'] = STATE_MINIMIZED in values
+            staged['fullscreen'] = STATE_FULLSCREEN in values
+            staged['activated'] = STATE_ACTIVATED in values
         elif opcode == H_DONE:
+            # Publish staged properties coherently only on H_DONE.
+            staged = self._pending.pop(obj_id, {})
+            was_activated = win.activated
+            for attr, val in staged.items():
+                setattr(win, attr, val)
             self._epochs.next_revision()
             self._last_snapshot_ts = time.monotonic()
+            if win.activated and (not was_activated or self.focused_wid != win.wid):
+                self._maybe_focus(win)
             self._enqueue('update', None)
         elif opcode == H_CLOSED:
+            # Immediately invalidate and retire handle on closure; never wait for H_DONE.
+            self._pending.pop(obj_id, None)
             self._lifetimes.retire(obj_id)
             self._epochs.next_revision()
             self._last_snapshot_ts = time.monotonic()
@@ -667,37 +763,7 @@ class WaylandBridge(object):
 
     @staticmethod
     def _parse_args(signature, payload):
-        values = []
-        offset = 0
-        total = len(payload)
-        for kind in signature:
-            if kind in 'ounfi':
-                if offset + 4 > total:
-                    raise ValueError('truncated wayland argument')
-                (raw,) = struct.unpack_from('<I', payload, offset)
-                values.append(raw)
-                offset += 4
-            elif kind == 's':
-                if offset + 4 > total:
-                    raise ValueError('truncated wayland string length')
-                (length,) = struct.unpack_from('<I', payload, offset)
-                offset += 4
-                if length == 0 or offset + length > total:
-                    raise ValueError('truncated wayland string')
-                values.append(payload[offset:offset + length - 1].decode('utf-8', 'replace'))
-                offset += length
-                offset += (-offset) % 4
-            elif kind == 'a':
-                if offset + 4 > total:
-                    raise ValueError('truncated wayland array length')
-                (length,) = struct.unpack_from('<I', payload, offset)
-                offset += 4
-                if offset + length > total:
-                    raise ValueError('truncated wayland array')
-                values.append(payload[offset:offset + length])
-                offset += length
-                offset += (-offset) % 4
-        return values
+        return parse_wl_args(signature, payload)
 
     def _enqueue(self, kind, payload):
         with self._queue_lock:
