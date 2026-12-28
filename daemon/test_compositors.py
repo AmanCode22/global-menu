@@ -128,6 +128,7 @@ class HandleGuard(unittest.TestCase):
         self.assertFalse(send())
         win.activated = True
         bridge.focused_window.return_value = Toplevel(43)
+        self.assertFalse(WaylandBridge.window_action(bridge, "close", pinned=win))
         self.assertFalse(send())
         bridge.focused_window.return_value = win
         bridge.toplevels.clear()

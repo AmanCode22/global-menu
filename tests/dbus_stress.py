@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,18 @@ from resolver import Registrar, REGISTRAR_NAME, REGISTRAR_PATH
 threads_init()
 loop = DBusGMainLoop()
 context = GLib.MainContext.default()
+
+
+def supervisor_exit():
+    with subprocess.Popen([sys.executable, str(root / 'bus_worker.py')],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as child:
+        child.stdout.close()
+        child.stdin.write(b'{}\n')
+        child.stdin.close()
+        assert child.wait(timeout=5) == -signal.SIGPIPE
+        assert not child.stderr.read()
+    print('Worker exited quietly on loss of its supervisor')
 
 
 def bus():
@@ -405,6 +418,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, WAYLAND_DISPLAY='unavailable')
         os.environ.pop('NIRI_SOCKET', None)
+        supervisor_exit()
         ownership()
         workspace_disconnect(Path(tmp))
         focus_changes(Path(tmp))

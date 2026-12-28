@@ -1,5 +1,6 @@
 """One synchronous discovery operation per interpreter. No GLib dispatch."""
 import json
+import signal
 import sys
 import time
 
@@ -167,6 +168,9 @@ def main():
 
 
 if __name__ == '__main__':
+    # The supervisor is the only reader. Exit quietly if it dies during
+    # progress, a guard handshake or the final reply.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     try:
         result = main()
     except Refused as exc:
