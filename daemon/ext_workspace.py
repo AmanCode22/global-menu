@@ -382,25 +382,39 @@ class ExtWorkspaceTracker:
                 if updated_out is not None and self._has_committed and self.manager_id is not None:
                     return self._patch_committed_output(updated_out)
                 return None
-        except (ValueError, struct.error):
-            return self.disconnect('malformed_event')
+        except (ValueError, struct.error) as exc:
+            msg = str(exc)
+            reason = msg if msg == 'invalid_object_id' else 'malformed_event'
+            return self.disconnect(reason)
         return None
 
     def _dispatch_manager(self, opcode, payload):
         if opcode == WS_MGR_WORKSPACE_GROUP:
             (gid,) = parse_wl_args('n', payload)
+            if gid == 0:
+                raise ValueError('invalid_object_id')
             if gid not in self._groups and len(self._groups) >= MAX_GROUPS:
                 raise ValueError('workspace group limit exceeded')
             if gid in self._groups:
+                old = self._groups.pop(gid)
+                for wid in list(old.workspaces):
+                    ws = self._workspaces.get(wid)
+                    if ws is not None and ws.group_id == gid:
+                        ws.group_id = None
                 self._group_lifetimes.retire(gid)
             life = self._group_lifetimes.register(gid)
             self._groups[gid] = _StagedGroup(gid, life)
             return None
         if opcode == WS_MGR_WORKSPACE:
             (wid,) = parse_wl_args('n', payload)
+            if wid == 0:
+                raise ValueError('invalid_object_id')
             if wid not in self._workspaces and len(self._workspaces) >= MAX_WORKSPACES:
                 raise ValueError('workspace limit exceeded')
             if wid in self._workspaces:
+                old = self._workspaces.pop(wid)
+                if old.group_id is not None and old.group_id in self._groups:
+                    self._groups[old.group_id].workspaces.discard(wid)
                 self._ws_lifetimes.retire(wid)
             life = self._ws_lifetimes.register(wid)
             self._workspaces[wid] = _StagedWorkspace(wid, life)

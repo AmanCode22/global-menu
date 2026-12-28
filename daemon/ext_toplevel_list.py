@@ -16,6 +16,7 @@ IMPORTANT:
   * Identifiers are scoped to the live mapped toplevel lifetime per spec and
     must never be treated as globally permanent. Raw titles are ephemeral.
 """
+from collections import OrderedDict
 from dataclasses import dataclass
 import struct
 import time
@@ -54,6 +55,7 @@ TL_REQ_DESTROY = 0
 
 MAX_TOPLEVELS = 1024
 MAX_IDENTIFIER_LEN = 32
+MAX_RETIRED_IDENTIFIERS = 4096
 
 
 def _valid_identifier(value):
@@ -110,6 +112,8 @@ class ExtToplevelListTracker:
         self._handles = {}     # handle oid -> _StagedToplevel
         self._entries = {}     # handle oid -> committed ToplevelListEntry
         self._ident_owner = {} # identifier str -> handle oid (live uniqueness)
+        self._retired_idents = OrderedDict()  # bounded retired IDs for current epoch
+        self._initial_synced = False
 
         self._committed = ToplevelListSnapshot.unknown(
             ProviderId('ext-foreign-toplevel-list', 'wayland-protocol', 0),
@@ -159,10 +163,19 @@ class ExtToplevelListTracker:
         return True
 
     def mark_synced(self):
-        """Mark initial enumeration complete (e.g. after wl_display.sync)."""
-        if self.manager_id is not None and self._health_state is EvidenceState.UNKNOWN:
+        """Mark initial enumeration complete after the post-bind wl_display.sync."""
+        if self.manager_id is not None and not self._initial_synced:
+            self._initial_synced = True
             return self._publish(reason='synced')
         return None
+
+    def _retire_identifier(self, ident):
+        if not ident:
+            return
+        self._retired_idents.pop(ident, None)
+        self._retired_idents[ident] = True
+        while len(self._retired_idents) > MAX_RETIRED_IDENTIFIERS:
+            self._retired_idents.popitem(last=False)
 
     def on_global_remove(self, global_name):
         if self.manager_global is not None and int(global_name) == self.manager_global:
@@ -192,6 +205,8 @@ class ExtToplevelListTracker:
         self._handles.clear()
         self._entries.clear()
         self._ident_owner.clear()
+        self._retired_idents.clear()
+        self._initial_synced = False
         new_epoch = self._epochs.next_epoch()
         self._lifetimes.reset(new_epoch)
         self._health_state = EvidenceState.DISCONNECTED
@@ -223,19 +238,26 @@ class ExtToplevelListTracker:
         except (ValueError, struct.error) as exc:
             msg = str(exc)
             reason = msg if msg in ('duplicate_identifier', 'invalid_identifier',
-                                    'identifier_changed', 'toplevel_limit_exceeded') else 'malformed_event'
+                                    'identifier_changed', 'identifier_reused',
+                                    'invalid_object_id', 'toplevel_limit_exceeded') else 'malformed_event'
             return self.disconnect(reason)
         return None
 
     def _dispatch_manager(self, opcode, payload):
         if opcode == LIST_TOPLEVEL:
             (hid,) = parse_wl_args('n', payload)
+            if hid == 0:
+                raise ValueError('invalid_object_id')
             if hid not in self._handles and len(self._handles) >= MAX_TOPLEVELS:
                 raise ValueError('toplevel_limit_exceeded')
             if hid in self._handles:
                 old = self._handles.pop(hid)
                 if old.identifier is not None and self._ident_owner.get(old.identifier) == hid:
                     self._ident_owner.pop(old.identifier, None)
+                    self._retire_identifier(old.identifier)
+                if old.pending_identifier is not None and self._ident_owner.get(old.pending_identifier) == hid:
+                    self._ident_owner.pop(old.pending_identifier, None)
+                    self._retire_identifier(old.pending_identifier)
                 self._entries.pop(hid, None)
                 self._lifetimes.retire(hid)
             life = self._lifetimes.register(hid)
@@ -258,6 +280,8 @@ class ExtToplevelListTracker:
             (ident,) = parse_wl_args('s', payload)
             if not _valid_identifier(ident):
                 raise ValueError('invalid_identifier')
+            if ident in self._retired_idents:
+                raise ValueError('identifier_reused')
             if handle.identifier is not None and handle.identifier != ident:
                 raise ValueError('identifier_changed')
             if handle.pending_identifier is not None and handle.pending_identifier != ident:
@@ -296,8 +320,10 @@ class ExtToplevelListTracker:
             was_committed = handle.committed
             if handle.identifier is not None and self._ident_owner.get(handle.identifier) == hid:
                 self._ident_owner.pop(handle.identifier, None)
+                self._retire_identifier(handle.identifier)
             if handle.pending_identifier is not None and self._ident_owner.get(handle.pending_identifier) == hid:
                 self._ident_owner.pop(handle.pending_identifier, None)
+                self._retire_identifier(handle.pending_identifier)
             self._handles.pop(hid, None)
             self._entries.pop(hid, None)
             self._lifetimes.retire(hid)
@@ -310,10 +336,14 @@ class ExtToplevelListTracker:
     def _publish(self, *, added=False, removed=False, reason='', timestamp=None):
         epoch, rev = self._epochs.next_revision()
         ts = float(self._clock()) if timestamp is None else float(timestamp)
-        self._health_state = EvidenceState.KNOWN
-        self._health_reason = ''
+        synced = self._initial_synced
+        self._health_state = EvidenceState.KNOWN if synced else EvidenceState.UNKNOWN
+        self._health_reason = '' if synced else 'initial_enumeration_incomplete'
         prov = ProviderId('ext-foreign-toplevel-list', 'wayland-protocol', self.manager_version)
-        health = ConnectionHealth(prov, epoch, rev, True, EvidenceState.KNOWN, ts, reason)
+        health = ConnectionHealth(
+            prov, epoch, rev, synced, self._health_state, ts,
+            reason or self._health_reason,
+        )
         entries = tuple(self._entries[k] for k in sorted(self._entries))
         snap = ToplevelListSnapshot(
             provider=prov,
@@ -322,11 +352,12 @@ class ExtToplevelListTracker:
             timestamp=ts,
             health=health,
             toplevels=entries,
-            reason=reason,
+            initial_complete=synced,
+            reason=reason or self._health_reason,
         )
         self._committed = snap
         return snap, ToplevelListDelta(
-            changed=True, added=added, removed=removed, reason=reason,
+            changed=True, added=added, removed=removed, reason=reason or self._health_reason,
         )
 
     @staticmethod

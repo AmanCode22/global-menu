@@ -178,7 +178,9 @@ class WaylandError(Exception):
 
 class Toplevel(object):
     __slots__ = ('wid', 'app_id', 'title', 'maximized', 'minimized',
-                 'fullscreen', 'activated', 'lifetime')
+                 'fullscreen', 'activated', 'lifetime',
+                 'identity_ts', 'activation_ts', 'state_ts', 'observed_ts',
+                 'activation_rev', 'wm_rev')
 
     def __init__(self, wid, lifetime=None):
         self.wid = wid
@@ -189,6 +191,12 @@ class Toplevel(object):
         self.fullscreen = False
         self.activated = False
         self.lifetime = lifetime
+        self.identity_ts = 0.0
+        self.activation_ts = 0.0
+        self.state_ts = 0.0
+        self.observed_ts = 0.0
+        self.activation_rev = 0
+        self.wm_rev = 0
 
     def summary(self):
         return {
@@ -237,6 +245,10 @@ class WaylandBridge(object):
         self._health_state = EvidenceState.UNKNOWN
         self._health_reason = ''
         self._last_snapshot_ts = 0.0
+        self._last_health_ts = 0.0
+        self._last_wm_ts = 0.0
+        self._initial_messages = []
+        self._initial_buf = b''
         self._ext_ws = ExtWorkspaceTracker(
             lambda oid, op, payload=b'': self._send(oid, op, payload),
             self._alloc_id,
@@ -303,7 +315,9 @@ class WaylandBridge(object):
                 self._pending.clear()
                 self._health_state = EvidenceState.DISCONNECTED
                 self._health_reason = str(payload or 'manager_finished')
-                self._last_snapshot_ts = time.monotonic()
+                now_ts = time.monotonic()
+                self._last_snapshot_ts = now_ts
+                self._last_health_ts = now_ts
                 self.protocols.pop(MANAGER_IFACE, None)
                 self.manager_global = None
                 self.manager_id = None
@@ -322,7 +336,11 @@ class WaylandBridge(object):
                 self._pending.clear()
                 self._health_state = EvidenceState.DISCONNECTED
                 self._health_reason = str(payload or 'socket_lost')
-                self._last_snapshot_ts = time.monotonic()
+                now_ts = time.monotonic()
+                self._last_snapshot_ts = now_ts
+                self._last_health_ts = now_ts
+                self._initial_messages.clear()
+                self._initial_buf = b''
                 self.protocols.clear()
                 self.manager_global = None
                 self.manager_id = None
@@ -389,7 +407,10 @@ class WaylandBridge(object):
             self._health_state = EvidenceState.KNOWN
             self._health_reason = ''
             self._epochs.next_revision()
-            self._last_snapshot_ts = time.monotonic()
+            now_ts = time.monotonic()
+            self._last_snapshot_ts = now_ts
+            self._last_health_ts = now_ts
+            self._last_wm_ts = now_ts
         self._running = True
         self._thread = threading.Thread(target=self._run, name='wayland-bridge')
         self._thread.daemon = True
@@ -472,6 +493,8 @@ class WaylandBridge(object):
         self._send(1, 0, self._pack_uint(callback))            # sync
 
         # block until the sync callback fires; collect globals meanwhile
+        self._initial_messages = []
+        self._initial_buf = b''
         buf = b''
         deadline = 5.0
         import time
@@ -490,11 +513,18 @@ class WaylandBridge(object):
                     raise WaylandError('connection closed during handshake')
                 buf += chunk
                 messages, buf = self._split_messages(buf)
-                for obj_id, opcode, payload in messages:
+                for idx, (obj_id, opcode, payload) in enumerate(messages):
                     if obj_id == 1 and opcode == 1:               # delete_id
                         continue
                     if obj_id == 1 and opcode == 0:               # display error
                         raise WaylandError('display error during handshake')
+                    if self._list_sync_id is not None and obj_id == self._list_sync_id and opcode == 0:
+                        self._list_sync_id = None
+                        synced = self._ext_list.mark_synced()
+                        if synced is not None:
+                            self._toplevel_list_snapshot = synced[0]
+                            self._enqueue('topology' if False else 'toplevel_list', synced)
+                        continue
                     if obj_id == self._registry_id and opcode == 0:  # registry.global
                         self._on_global(payload)
                     elif obj_id == self._registry_id and opcode == 1:  # registry.global_remove
@@ -503,10 +533,12 @@ class WaylandBridge(object):
                         committed = self._ext_ws.dispatch(obj_id, opcode, payload)
                         if committed is not None:
                             self._topology_snapshot = committed[0]
+                            self._enqueue('topology', committed)
                     elif self._ext_list.owns_object(obj_id):
                         committed = self._ext_list.dispatch(obj_id, opcode, payload)
                         if committed is not None:
                             self._toplevel_list_snapshot = committed[0]
+                            self._enqueue('toplevel_list', committed)
                     elif obj_id == callback and opcode == 0:      # callback.done
                         if (self.manager_id is not None
                                 or self._ext_list.bound
@@ -515,7 +547,14 @@ class WaylandBridge(object):
                                 sync2 = self._alloc_id()
                                 self._list_sync_id = sync2
                                 self._send(1, 0, self._pack_uint(sync2))
+                            # Preserve every message following sync and any
+                            # trailing partial frame bytes for _read_loop().
+                            self._initial_messages = list(messages[idx + 1:])
+                            self._initial_buf = buf
                             return
+                    else:
+                        # Dispatch valid wlr manager/toplevel events during handshake.
+                        self._dispatch(obj_id, opcode, payload)
         finally:
             self._sock.settimeout(None)
         raise WaylandError('no foreign toplevel manager advertised')
@@ -651,6 +690,7 @@ class WaylandBridge(object):
             'extWorkspace': EXT_WORKSPACE_IFACE in protos,
             'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
             'toplevelList': tl_known,
+            'toplevelListInitialComplete': bool(tl_snap.initial_complete),
             'toplevelListHealth': tl_snap.health.state.value,
             'toplevelListEpoch': tl_snap.epoch,
             'workspaceTopology': (self._ext_ws.bound
@@ -670,7 +710,9 @@ class WaylandBridge(object):
 
         Does not fabricate PID proof, workspace occupancy, or output placement.
         """
-        ts = self._last_snapshot_ts if self._last_snapshot_ts > 0 else (0.0 if now is None else float(now))
+        health_ts = self._last_health_ts if self._last_health_ts > 0 else (
+            self._last_snapshot_ts if self._last_snapshot_ts > 0 else (0.0 if now is None else float(now))
+        )
         epoch = self._epochs.epoch
         revision = self._epochs.revision
         connected = self.has_toplevels() and self._health_state is EvidenceState.KNOWN
@@ -678,7 +720,7 @@ class WaylandBridge(object):
         health_state = (self._health_state if self._health_state is EvidenceState.DISCONNECTED
                         else (EvidenceState.KNOWN if connected else EvidenceState.UNKNOWN))
         health = ConnectionHealth(provider, epoch, revision, connected, health_state,
-                                  ts, self._health_reason)
+                                  health_ts, self._health_reason)
         if not connected:
             # In list-only environments, expose verified enumeration WITHOUT
             # claiming active window, PID, occupancy, placement, or actions.
@@ -746,28 +788,38 @@ class WaylandBridge(object):
                 connected=False,
                 capabilities=frozenset(),
                 reason=self._health_reason or 'no_toplevel_manager',
-                timestamp=ts,
+                timestamp=health_ts,
             )
         win = self.focused_window()
+        auth_revs = []
         if win is not None and win.activated:
+            act_ts = win.activation_ts or win.observed_ts or health_ts
+            act_rev = win.activation_rev if win.activation_rev > 0 else revision
             active = ActiveWindowEvidence(
-                EvidenceState.KNOWN, provider, epoch, revision, ts,
+                EvidenceState.KNOWN, provider, epoch, act_rev, act_ts,
                 lifetime=win.lifetime, app_id=win.app_id or None, title=win.title or None,
             )
+            auth_revs.append((provider.name, epoch, 'active_window', act_rev))
         else:
+            act_ts = (win.activation_ts or win.observed_ts) if win is not None else health_ts
             active = ActiveWindowEvidence(
-                EvidenceState.UNKNOWN, provider, epoch, revision, ts,
+                EvidenceState.UNKNOWN, provider, epoch, revision, act_ts,
                 lifetime=win.lifetime if win is not None else None,
                 app_id=win.app_id or None if win is not None else None,
                 reason='inactive' if win is not None else 'no_focused_window',
             )
         actions = self._supported_window_actions()
+        wm_ts = (win.observed_ts if (win is not None and win.observed_ts > 0)
+                 else (self._last_wm_ts or health_ts))
+        wm_rev = (win.wm_rev if (win is not None and win.wm_rev > 0) else revision)
         wm = WindowManagementEvidence(
             EvidenceState.KNOWN if (win is not None and actions) else EvidenceState.UNKNOWN,
-            provider, epoch, revision, ts,
+            provider, epoch, wm_rev, wm_ts,
             lifetime=win.lifetime if win is not None else None,
             supported_actions=actions,
         )
+        if win is not None and actions:
+            auth_revs.append((provider.name, epoch, 'window_management', wm_rev))
         records = tuple(
             WindowRecord(
                 lifetime=t.lifetime,
@@ -780,7 +832,7 @@ class WaylandBridge(object):
                 fullscreen=bool(t.fullscreen) if self.manager_version >= 2 else None,
                 outputs=frozenset(),
                 output_state=EvidenceState.UNKNOWN,
-                timestamp=ts,
+                timestamp=t.observed_ts or health_ts,
             )
             for t in list(self.toplevels.values())
             if t.lifetime is not None
@@ -789,31 +841,35 @@ class WaylandBridge(object):
             provider=provider,
             epoch=epoch,
             revision=revision,
-            timestamp=ts,
+            timestamp=active.timestamp if active.timestamp > 0 else health_ts,
             seat=None,
             serial=None,
             capabilities=self._capability_set(),
             health=health,
             active_window=active,
             process_identity=ProcessIdentityEvidence(
-                EvidenceState.UNSUPPORTED, provider, epoch, revision, ts,
+                EvidenceState.UNSUPPORTED, provider, epoch, revision, health_ts,
                 reason='protocol_has_no_pid',
             ),
             workspace_occupancy=WorkspaceOccupancyEvidence(
-                EvidenceState.UNSUPPORTED, provider, epoch, revision, ts,
+                EvidenceState.UNSUPPORTED, provider, epoch, revision, health_ts,
                 reason='protocol_has_no_workspace',
             ),
             output_placement=OutputPlacementEvidence(
-                EvidenceState.UNSUPPORTED, provider, epoch, revision, ts,
+                EvidenceState.UNSUPPORTED, provider, epoch, revision, health_ts,
                 reason='protocol_has_no_placement',
             ),
             window_management=wm,
             windows=records,
             source_health=((provider.name, epoch, health),),
+            authoritative_revisions=tuple(auth_revs),
         )
 
     def _read_loop(self):
-        buf = b''
+        pending_msgs, self._initial_messages = self._initial_messages, []
+        buf, self._initial_buf = self._initial_buf, b''
+        for obj_id, opcode, payload in pending_msgs:
+            self._dispatch(obj_id, opcode, payload)
         while self._running:
             try:
                 chunk = self._sock.recv(65536)
@@ -862,11 +918,20 @@ class WaylandBridge(object):
                 if len(payload) < 4:
                     raise ValueError('truncated toplevel event')
                 new_id = struct.unpack_from('<I', payload, 0)[0]
+                if new_id == 0:
+                    raise ValueError('invalid_object_id')
                 self._pending.pop(new_id, None)
+                if new_id in self.toplevels:
+                    self._lifetimes.retire(new_id)
+                    if self.focused_wid == new_id:
+                        self.focused_wid = None
+                        self._enqueue('focus', None)
                 lifetime = self._lifetimes.register(new_id)
                 self.toplevels[new_id] = Toplevel(new_id, lifetime=lifetime)
                 self._epochs.next_revision()
-                self._last_snapshot_ts = time.monotonic()
+                now_ts = time.monotonic()
+                self._last_snapshot_ts = now_ts
+                self._last_health_ts = now_ts
                 self._enqueue('update', None)
             elif opcode == MGR_FINISHED:
                 self.manager_global = None
@@ -893,13 +958,29 @@ class WaylandBridge(object):
             staged['fullscreen'] = STATE_FULLSCREEN in values
             staged['activated'] = STATE_ACTIVATED in values
         elif opcode == H_DONE:
-            # Publish staged properties coherently only on H_DONE.
+            # Publish staged properties coherently only on H_DONE with
+            # independent per-evidence observation timestamps.
             staged = self._pending.pop(obj_id, {})
             was_activated = win.activated
+            was_app_id = win.app_id
+            was_state = (win.maximized, win.minimized, win.fullscreen)
             for attr, val in staged.items():
                 setattr(win, attr, val)
-            self._epochs.next_revision()
-            self._last_snapshot_ts = time.monotonic()
+            _ep, rev = self._epochs.next_revision()
+            now_ts = time.monotonic()
+            win.observed_ts = now_ts
+            win.wm_rev = rev
+            if win.app_id != was_app_id or ('app_id' in staged and win.identity_ts == 0.0):
+                win.identity_ts = now_ts
+            if win.activated != was_activated or ('activated' in staged and win.activation_ts == 0.0):
+                win.activation_ts = now_ts
+                win.activation_rev = rev
+            elif win.activation_rev == 0:
+                win.activation_rev = rev
+            if (win.maximized, win.minimized, win.fullscreen) != was_state or win.state_ts == 0.0:
+                win.state_ts = now_ts
+            self._last_snapshot_ts = now_ts
+            self._last_health_ts = now_ts
             if win.activated and (not was_activated or self.focused_wid != win.wid):
                 self._maybe_focus(win)
             self._enqueue('update', None)
@@ -908,7 +989,9 @@ class WaylandBridge(object):
             self._pending.pop(obj_id, None)
             self._lifetimes.retire(obj_id)
             self._epochs.next_revision()
-            self._last_snapshot_ts = time.monotonic()
+            now_ts = time.monotonic()
+            self._last_snapshot_ts = now_ts
+            self._last_health_ts = now_ts
             self._enqueue('update', None)
             if self.focused_wid == obj_id:
                 self.focused_wid = None
