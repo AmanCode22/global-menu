@@ -337,17 +337,21 @@ class WaylandBridge(object):
         if has_lost and self.on_disconnect:
             self.on_disconnect()
         # Deliver any overflow-protected disconnect notifications before live commits.
-        for kind, (_ep, payload) in disc_events.items():
+        for kind, (ep, payload) in disc_events.items():
+            if ep != current_epoch:
+                continue
             if kind == 'topology' and self.on_topology:
                 self.on_topology(*payload)
             elif kind == 'toplevel_list' and self.on_toplevel_list:
                 self.on_toplevel_list(*payload)
         for epoch, kind, payload in events:
+            if epoch != current_epoch:
+                continue
             if kind == 'topology' and self.on_topology:
-                if payload[1].disconnected or (epoch == current_epoch and payload[0].epoch == self._ext_ws.epoch):
+                if payload[1].disconnected or payload[0].epoch == self._ext_ws.epoch:
                     self.on_topology(*payload)
             elif kind == 'toplevel_list' and self.on_toplevel_list:
-                if payload[1].disconnected or (epoch == current_epoch and payload[0].epoch == self._ext_list.epoch):
+                if payload[1].disconnected or payload[0].epoch == self._ext_list.epoch:
                     self.on_toplevel_list(*payload)
         if (any(ep == current_epoch and kind == 'focus' for ep, kind, _ in events)
                 and self.on_focus and self.has_toplevels()):
@@ -526,11 +530,20 @@ class WaylandBridge(object):
 
     def _alloc_id(self):
         with self._lock:
-            wid = self._next_id
-            self._next_id += 1
-            if self._next_id > 0xfeffffff:
-                self._next_id = 2
-        return wid
+            reserved = self._shared_reserved_ids()
+            for _ in range(4096):
+                wid = self._next_id
+                self._next_id += 1
+                if self._next_id > 0xfeffffff:
+                    self._next_id = 2
+                if (wid in reserved
+                        or wid in self.toplevels
+                        or self._ext_ws.owns_object(wid)
+                        or self._ext_list.owns_object(wid)
+                        or self._hypr_map.owns_object(wid)):
+                    continue
+                return wid
+            raise WaylandError('object_id_exhausted')
 
     def _send(self, obj_id, opcode, payload=b''):
         header = struct.pack('<II', obj_id, (len(payload) + 8) << 16 | opcode)

@@ -42,7 +42,7 @@ class Phase7D31QueueTests(unittest.TestCase):
         # Now pre-fill all 128 slots with topology disconnect entries and push 'lost'.
         disc.reset_mock()
         topo.reset_mock()
-        b._queue = [(1, 'topology', ws_disc)] * 128
+        b._queue = [(2, 'topology', ws_disc)] * 128
         b._notify('lost', None)
         b.drain()
 
