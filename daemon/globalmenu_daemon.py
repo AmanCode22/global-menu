@@ -67,6 +67,8 @@ from compatibility import REASONS as accessible_reasons, Cache, Refused, require
 from providers import (
     ActiveWindowEvidence,
     Capability,
+    CapabilityLevel,
+    CAPABILITY_LEVEL_MODES,
     ConnectionHealth,
     EvidenceSnapshot,
     EvidenceState,
@@ -80,6 +82,7 @@ from providers import (
     WindowManagementEvidence,
     WorkspaceOccupancyEvidence,
     authorize_operation,
+    classify_capability_level,
     dispatch_permission,
     niri_toplevel_associations,
     reconcile_all,
@@ -363,6 +366,7 @@ class GlobalMenuDaemon(object):
         self._resolve_times = deque(maxlen=12)
         self._resolving = False
         self.last_evidence = None
+        self._manual_exporter = None
 
     # ------------------------------------------------------------- logging
 
@@ -527,6 +531,20 @@ class GlobalMenuDaemon(object):
 
     def _features(self):
         caps = self.wayland.capabilities() if self.wayland is not None else {}
+        cap_names = frozenset(caps.get('capabilitySet', ()))
+        cap_enums = {c for c in Capability if c.value in cap_names}
+        has_pid = bool(self.target and len(self.target) == 4 and self.target[3])
+        has_plc = bool(self._tracked_placement(self.target))
+        if has_pid:
+            cap_enums.add(Capability.PROCESS_IDENTITY)
+        if has_plc:
+            cap_enums.add(Capability.OUTPUT_PLACEMENT)
+        level = classify_capability_level(
+            cap_enums,
+            has_process_identity=has_pid,
+            has_output_placement=has_plc,
+            has_manual_exporter=self._manual_exporter is not None,
+        )
         return {
             'connectionState': caps.get('connectionState', 'disconnected'),
             'connectionEpoch': caps.get('connectionEpoch', 0),
@@ -545,7 +563,12 @@ class GlobalMenuDaemon(object):
             'workspaceTopologyHealth': caps.get('workspaceTopologyHealth', EvidenceState.UNKNOWN.value),
             'workspaceTopologyEpoch': caps.get('workspaceTopologyEpoch', 0),
             'workspaceAdapter': caps.get('workspaceAdapter'),
-            'capabilitySet': list(caps.get('capabilitySet', ())),
+            'capabilitySet': sorted(cap_names),
+            'capabilityLevel': level.value,
+            'capabilityMode': CAPABILITY_LEVEL_MODES[level],
+            'discoverySupported': level is CapabilityLevel.A,
+            'windowControlsSupported': Capability.WINDOW_MANAGEMENT in cap_enums,
+            'manualSelection': self._manual_exporter is not None,
             'providerEpoch': caps.get('epoch', 0),
             'health': caps.get('health', EvidenceState.UNKNOWN.value),
             'wtype': self.keyer.available(),
@@ -587,6 +610,9 @@ class GlobalMenuDaemon(object):
             if self._departed is not None:
                 self._departed.add(str(name))
             self.registrar.registrations_died(str(name))
+            if self._manual_exporter and self._manual_exporter.get('sender') == str(name):
+                self._manual_exporter = None
+                self._publish_capabilities()
             if self.reader and name in (getattr(self.reader, 'sender', None),
                                         getattr(self.reader, 'bus_name', None)):
                 self._schedule_resolve()
@@ -1075,7 +1101,7 @@ class GlobalMenuDaemon(object):
                 wid = request.get('windowId')
                 if (type(wid) is not int or self.wayland is None or
                         self.wayland.focused_wid != wid or
-                        self.window is not self.wayland.focused_window()):
+                        not self._same_window(self.window, self.wayland.focused_window())):
                     return False
                 if self.source_name == 'fallback' and request.get('key') in (
                         'Session  »  Suspend', 'Session  »  Restart', 'Session  »  Shut Down'):
@@ -1517,29 +1543,32 @@ class GlobalMenuDaemon(object):
         )
 
     def _authorize_reconciled(self, operation, action=None):
-        """Additional reconciled authorization check alongside live _guard().
+        """Capability- and lifetime-based reconciled authorization check.
 
-        Never weakens or replaces _guard(). Applies when the bridge provides
-        a real protocol EvidenceSnapshot.
+        Requires no specific compositor name or WLR provider branding. Never
+        weakens or replaces live _guard() verification.
         """
         bridge = self.wayland
         require(bridge is not None and hasattr(bridge, 'evidence_snapshot'), 'provider_disconnected')
         snap = bridge.evidence_snapshot()
-        require(self.window is not None and self.window is bridge.focused_window(),
-                'window_changed')
-        require(isinstance(snap, EvidenceSnapshot) and snap.provider.name == 'wlr-foreign-toplevel'
-                and snap.provider.kind == 'wayland-protocol', 'unsupported_provider')
+        require(isinstance(snap, EvidenceSnapshot) and snap.health.connected
+                and snap.health.state is EvidenceState.KNOWN, 'provider_disconnected')
+        require(self._same_window(self.window, bridge.focused_window()), 'window_changed')
         win_life = getattr(self.window, 'lifetime', None)
-        require(win_life is not None and win_life.epoch == snap.epoch, 'handle_changed')
+        if win_life is not None:
+            require(isinstance(win_life, ObjectLifetime) and win_life.epoch == snap.epoch,
+                    'handle_changed')
         require(Capability.ACTIVE_WINDOW in snap.capabilities, 'unsupported_provider')
         if action is not None:
-            require(action in snap.window_management.supported_actions, 'unsupported_action')
+            require(Capability.WINDOW_MANAGEMENT in snap.capabilities
+                    and action in snap.window_management.supported_actions, 'unsupported_action')
         # A native menu popup may deactivate the retained handle. Only the
         # independent process check in _guard permits that specific exception.
         if (operation in (OperationKind.NATIVE_DBUSMENU, OperationKind.GTK_ACTION)
                 and snap.active_window.reason == 'inactive' and self.target
                 and self.source_name in ('dbusmenu', 'gtk')):
             require(snap.is_fresh() and snap.active_window.lifetime is not None
+                    and win_life is not None
                     and win_life.matches(snap.active_window.lifetime), 'handle_changed')
             return
         perm = authorize_operation(
@@ -1679,8 +1708,8 @@ class GlobalMenuDaemon(object):
 
                 def still_bound():
                     return (not self._resolve_id and self.reader is reader
-                            and pin is not None and pin is self.window
-                            and pin is self.wayland.focused_window()
+                            and pin is not None and self._same_window(pin, self.window)
+                            and self._same_window(pin, self.wayland.focused_window())
                             and self.target == target)
 
                 reader.lazy_guard = still_bound
@@ -2278,7 +2307,7 @@ class GlobalMenuDaemon(object):
                 if self.source_name == 'fallback' and self.target is None and not self._empty_workspace:
                     action = self.fallback.actions.get(key)
                     if action in (('window', 'maximize'), ('window', 'minimize')):
-                        require(requested_window is not None and self.window is requested_window,
+                        require(self._same_window(self.window, requested_window),
                                 'window_changed')
                         require(requested_window.activated, 'inactive')
                         self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT, action[1])

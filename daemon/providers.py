@@ -117,6 +117,48 @@ class Capability(str, Enum):
     CONNECTION_HEALTH = 'connection_health'
 
 
+class CapabilityLevel(str, Enum):
+    """Progressive compositor-independent degradation levels."""
+    A = 'A'  # Full automatic: active focus + PID + placement + window controls
+    B = 'B'  # Protocol automatic: active focus + generic menus/window controls
+    C = 'C'  # Manual exporter: explicit user-selected native D-Bus exporter
+    D = 'D'  # System only: system menus, Finder/HUD and diagnostics
+
+
+CAPABILITY_LEVEL_MODES = {
+    CapabilityLevel.A: 'full',
+    CapabilityLevel.B: 'protocol',
+    CapabilityLevel.C: 'manual',
+    CapabilityLevel.D: 'system',
+}
+
+
+def classify_capability_level(capabilities=(), *, has_process_identity=False,
+                              has_output_placement=False, has_manual_exporter=False,
+                              has_accessible_focus=False):
+    """Classify runtime capability level purely from verified capabilities.
+
+    Never inspects compositor names or desktop branding.
+    """
+    caps = frozenset(capabilities or ())
+    has_active = Capability.ACTIVE_WINDOW in caps
+    has_pid = bool(has_process_identity or Capability.PROCESS_IDENTITY in caps)
+    has_plc = bool(has_output_placement or Capability.OUTPUT_PLACEMENT in caps)
+    has_wm = Capability.WINDOW_MANAGEMENT in caps
+    has_enum = Capability.WINDOW_ENUMERATION in caps or Capability.TOPLEVEL_LIST in caps
+    if has_active and has_pid and has_plc and has_wm:
+        return CapabilityLevel.A
+    if has_active and (has_wm or has_enum):
+        return CapabilityLevel.B
+    if has_manual_exporter:
+        return CapabilityLevel.C
+    if has_accessible_focus:
+        # Accessibility focus alone is distinct from compositor/seat focus and
+        # never promotes to automatic seat-level keyboard injection.
+        return CapabilityLevel.C
+    return CapabilityLevel.D
+
+
 # -------------------------------------------------------- immutable records
 
 
@@ -642,7 +684,7 @@ class EvidenceSnapshot:
         return age >= -0.001 and age <= max_age
 
     def component_fresh(self, ev, now, max_age):
-        if (self.live_revision is not None and ev.provider.name == 'wlr-foreign-toplevel'
+        if (self.live_revision is not None and ev.provider.name == self.provider.name
                 and ev.provider.kind == 'wayland-protocol' and ev.epoch == self.epoch):
             return (ev.state is EvidenceState.KNOWN and 0 < ev.timestamp <= now + .001
                     and self.live_revision(self.epoch, self.revision))
