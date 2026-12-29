@@ -17,6 +17,7 @@ def inspect_owner(bus, name, deadline, registered=None):
     seen, tray, candidates = set(), set(), []
     while pending:
         path = pending.pop(0)
+        require(len(path) <= 1024, 'Menu too large')
         if path in seen:
             continue
         require(len(seen) < 64 and time.monotonic() < deadline, 'Timeout')
@@ -49,5 +50,6 @@ def inspect_owner(bus, name, deadline, registered=None):
         for node in root.findall('node'):
             child = path.rstrip('/') + '/' + node.attrib['name']
             if child.startswith(('/MenuBar/', '/org/appmenu/', '/StatusNotifierItem')) or 'StatusNotifierItem' in child:
+                require(len(child) <= 1024 and len(pending) < 64, 'Menu too large')
                 pending.append(child)
     return [(p,k) for p,k in candidates if p not in tray]

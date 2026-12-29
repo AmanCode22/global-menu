@@ -254,12 +254,21 @@ def activation(daemon, bridge):
     with subprocess.Popen([sys.executable, '-u', __file__, '--menu'],
                           stdout=subprocess.PIPE) as app:
         try:
-            until(lambda: daemon.source_name == 'dbusmenu' and
-                  123 in daemon.registrar.registrations, 8)
-            command = daemon.last_tree[0]
-            post({'port': daemon._http_port, 'token': daemon.token},
-                 cmd='activate', id=daemon.out.tree_seq, key=command['key'])
-            until(lambda: select.select([app.stdout], [], [], 0)[0])
+            # The isolated fixture has no compositor. Supply only its IPC
+            # observations. D-Bus owner PID and /proc start ticks stay real.
+            import compatibility
+            from unittest.mock import patch
+            target = (123, window.app_id, app.pid, compatibility._start_time(app.pid))
+            with patch('globalmenu_daemon.focus', return_value=target), \
+                    patch('compatibility.focus_provider', return_value='niri'), \
+                    patch('compatibility._read_json', return_value=[dict(id=123, pid=app.pid)]):
+                daemon.resolve()
+                until(lambda: daemon.source_name == 'dbusmenu' and
+                      123 in daemon.registrar.registrations, 8)
+                command = daemon.last_tree[0]
+                post({'port': daemon._http_port, 'token': daemon.token},
+                     cmd='activate', id=daemon.out.tree_seq, key=command['key'])
+                until(lambda: select.select([app.stdout], [], [], 0)[0])
             assert app.stdout.readline() == b'clicked 1\n'
         finally:
             app.terminate()

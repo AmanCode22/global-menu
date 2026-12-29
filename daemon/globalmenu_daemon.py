@@ -58,6 +58,7 @@ import fcntl
 from pathlib import Path
 import supervisor
 import state_events
+import private_state
 import compatibility
 from concurrent.futures import ThreadPoolExecutor
 import accessible
@@ -139,6 +140,45 @@ class StdoutBridge(object):
                     sys.stdout.flush()
 
 
+class LocalHTTPServer(ThreadingHTTPServer):
+    """Bound handlers before spawning threads, including unauthenticated peers."""
+    request_queue_size = 16
+    connection_seconds = 5
+
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(12)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        def expire():
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(self.connection_seconds, expire)
+        try:
+            request.settimeout(2)
+            timer.start()
+            super().process_request_thread(request, address)
+        finally:
+            timer.cancel()
+            self.slots.release()
+
+    def handle_error(self, request, address):
+        # Never dump request data, partial JSON or exception text to stderr.
+        pass
+
+
 class CommandServer(BaseHTTPRequestHandler):
     daemon_ref = None
 
@@ -203,13 +243,18 @@ class CommandServer(BaseHTTPRequestHandler):
             self._reply({'ok': False})
             return
         try:
-            length = int(self.headers.get('Content-Length', 0))
+            if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1:
+                self._reply({'ok': False})
+                return
+            length = int(self.headers['Content-Length'])
             if length < 0 or length > 65536:
                 self._reply({'ok': False})
                 return
-            body = self.rfile.read(length) if length else b'{}'
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return
             request = json.loads(body.decode('utf-8'))
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             self._reply({'ok': False})
             return
         if not isinstance(request, dict):
@@ -220,8 +265,7 @@ class CommandServer(BaseHTTPRequestHandler):
             self._reply(index.response(request) if index and getattr(self.daemon_ref, '_ready', True)
                         else {'ok': False})
             return
-        self.daemon_ref.queue_command(request)
-        self._reply({'ok': True})
+        self._reply({'ok': self.daemon_ref.queue_command(request) is not False})
 
 
 def enabled_key(tree, key):
@@ -236,7 +280,11 @@ class GlobalMenuDaemon(object):
         self.shortcuts_dir = shortcuts_dir
         self.verbose = verbose
         self.debug_flag = Path(data_dir) / 'debug.enabled'
-        self.debug = self.debug_flag.is_file()
+        try:
+            private_state.read(self.debug_flag, 64)
+            self.debug = True
+        except (OSError, ValueError):
+            self.debug = False
         self._stopping = self._ready = False
         self._initial_id = self._watch_id = self._resolve_id = 0
         self._death_watch = None
@@ -296,6 +344,7 @@ class GlobalMenuDaemon(object):
         self._discovery = None  # active cold-discovery metadata for the shield
         self._ipc_retries = {}
         self.config = {'accessibleMenus': False, 'shortcutMenus': True, 'fallbackMenus': True}
+        self._command_slots = threading.BoundedSemaphore(64)
         self._http = None
         self._heartbeat_id = 0
         self._probe_timer = 0
@@ -307,7 +356,11 @@ class GlobalMenuDaemon(object):
 
     def log(self, message):
         if self.verbose:
-            sys.stderr.write('[global-menu-daemon] %s\n' % message)
+            # Callers can see private paths, labels and exception text.
+            safe = message if message in ('local registrar', 'external registrar',
+                                          'command error', 'unknown command',
+                                          'wayland send failed') else 'backend event'
+            sys.stderr.write('[global-menu-daemon] %s\n' % safe)
             sys.stderr.flush()
 
     # ---------------------------------------------------------------- setup
@@ -358,7 +411,11 @@ class GlobalMenuDaemon(object):
                 apps = []
             for info in apps:
                 get_class = getattr(info, 'get_startup_wm_class', None)
-                wm_class = get_class() if get_class else None
+                try:
+                    wm_class = get_class() if get_class else None
+                except (TypeError, AttributeError):
+                    # Some GI versions expose an unbound method on AppInfo.
+                    continue
                 if wm_class:
                     label = info.get_display_name() or info.get_name() or ''
                     if label:
@@ -375,7 +432,7 @@ class GlobalMenuDaemon(object):
             self.session.call_on_disconnection(self._disconnected)
         except dbus.exceptions.DBusException as exc:
             self.out.line({'type': 'fatal', 'error':
-                           'no session bus: %s' % exc})
+                           'no session bus'})
             return False
 
         self._load_config()
@@ -451,6 +508,7 @@ class GlobalMenuDaemon(object):
         self.out.line({
             'type': 'hello', 'protocol': PROTOCOL, 'debug': self.debug,
             'port': self._http_port,
+            'pid': os.getpid(), 'started': compatibility._start_time(os.getpid()),
             'token': self.token,
             'features': self._features(),
         })
@@ -498,7 +556,7 @@ class GlobalMenuDaemon(object):
 
     def _start_http(self):
         CommandServer.daemon_ref = self
-        server = ThreadingHTTPServer(('127.0.0.1', 0), CommandServer)
+        server = LocalHTTPServer(('127.0.0.1', 0), CommandServer)
         self._http = server
         self._http_port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever,
@@ -526,7 +584,7 @@ class GlobalMenuDaemon(object):
         if self._stopping or self._workspace_watch:
             return False
         try:
-            if compatibility.focus_provider() != 'niri':
+            if compatibility.focus_provider() != 'niri' or not os.getenv('NIRI_SOCKET'):
                 return False
             sock = self._workspace_socket = socket.socket(socket.AF_UNIX)
             sock.settimeout(.35)
@@ -573,9 +631,13 @@ class GlobalMenuDaemon(object):
             self._workspace_attempts = 0
         self._workspace_since = None
         delays = (500, 2000, 5000)
-        if not self._stopping and not self._workspace_retry and self._workspace_attempts < len(delays):
-            delay = delays[self._workspace_attempts]
-            self._workspace_attempts += 1
+        if not self._stopping and not self._workspace_retry:
+            if self._workspace_attempts < len(delays):
+                delay = delays[self._workspace_attempts]
+                self._workspace_attempts += 1
+            else:
+                # IPC may restart independently of the display connection.
+                delay = 15000 + secrets.randbelow(5001)
             self._workspace_retry = GLib.timeout_add(delay, self._watch_workspaces)
 
     def _workspace_events(self, _fd, condition):
@@ -871,27 +933,37 @@ class GlobalMenuDaemon(object):
 
     def _load_config(self):
         try:
-            with open(self._config_path(), encoding='utf-8') as handle:
-                stored = json.load(handle)
+            stored = json.loads(private_state.read(self._config_path(), 16384))
             if isinstance(stored, dict):
                 self.config.update({k: bool(stored[k]) for k in
                                     ('shortcutMenus', 'fallbackMenus', 'accessibleMenus')
                                     if k in stored})
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
 
     def _save_config(self):
         try:
-            os.makedirs(self.data_dir, exist_ok=True)
-            with open(self._config_path(), 'w', encoding='utf-8') as handle:
-                json.dump(self.config, handle)
+            private_state.replace(self._config_path(), json.dumps(self.config).encode())
         except OSError:
             pass
 
     # ------------------------------------------------------------- commands
 
     def queue_command(self, request):
-        GLib.idle_add(self._run_command, request)
+        if self._stopping or not self._command_slots.acquire(blocking=False):
+            return False
+
+        def deliver():
+            try:
+                return self._run_command(request)
+            finally:
+                self._command_slots.release()
+        try:
+            GLib.idle_add(deliver)
+        except Exception:
+            self._command_slots.release()
+            raise
+        return True
 
     def _run_command(self, request):
         if not getattr(self, '_ready', True):
@@ -901,13 +973,13 @@ class GlobalMenuDaemon(object):
             try:
                 ok = bool(self.handle_command(request))
             except Exception as exc:      # never die from a bad command
-                self.log('command error: %s' % exc)
+                self.log('command error')
         request_id = request.get('requestId')
         if request_id is not None:
             self.out.line({
                 'type': 'command-result',
                 'id': str(request_id),
-                'label': str(request.get('label') or 'Menu action'),
+                'label': 'Menu action',
                 'ok': ok,
             })
         return False
@@ -918,9 +990,9 @@ class GlobalMenuDaemon(object):
             self.debug = request.get('enabled') is True
             try:
                 if self.debug:
-                    self.debug_flag.touch(mode=0o600)
+                    private_state.replace(self.debug_flag, b'')
                 else:
-                    self.debug_flag.unlink(missing_ok=True)
+                    private_state.remove(self.debug_flag)
             except OSError as exc:
                 self.out.line(dict(type='diagnostic', error='debug_flag', errno=exc.errno))
             self.trace('debug_started', socket=bool(os.getenv('NIRI_SOCKET')),
@@ -988,7 +1060,7 @@ class GlobalMenuDaemon(object):
             self._variants.clear()
             if cmd == 'retryMenu':
                 self._ipc_retries.pop(self.app_id, None)
-                cache.path.unlink(missing_ok=True)
+                private_state.remove(cache.path)
             else:
                 cache.write('Cleared')
             self.resolve()
@@ -1019,6 +1091,8 @@ class GlobalMenuDaemon(object):
             if self.wayland is None or not self.wayland.has_toplevels():
                 return False
             action = request.get('action', '')
+            if action == 'quit':
+                return False
             if action == 'unminimize_all':
                 return bool(self.wayland.window_action(action))
             window = self.window
@@ -1043,7 +1117,7 @@ class GlobalMenuDaemon(object):
                         GLib.timeout_add(50, restored, remaining - 1)
                     elif request.get('requestId') is not None:
                         self.out.line({'type': 'command-result', 'id': str(request['requestId']),
-                                       'label': request.get('label', 'Window action'), 'ok': False})
+                                       'label': 'Menu action', 'ok': False})
                 return False
 
             GLib.timeout_add(80, restored, 20)
@@ -1057,7 +1131,7 @@ class GlobalMenuDaemon(object):
             self.out.line({'type': 'pong'})
             return True
         else:
-            self.log('unknown command: %r' % cmd)
+            self.log('unknown command')
             return False
 
     # -------------------------------------------------------------- resolve
@@ -1269,6 +1343,8 @@ class GlobalMenuDaemon(object):
         bridge = self.wayland
         require(bridge is not None and hasattr(bridge, 'evidence_snapshot'), 'provider_disconnected')
         snap = bridge.evidence_snapshot()
+        require(self.window is not None and self.window is bridge.focused_window(),
+                'window_changed')
         require(isinstance(snap, EvidenceSnapshot) and snap.provider.name == 'wlr-foreign-toplevel'
                 and snap.provider.kind == 'wayland-protocol', 'unsupported_provider')
         win_life = getattr(self.window, 'lifetime', None)
@@ -1313,9 +1389,9 @@ class GlobalMenuDaemon(object):
         self.target = None
         self._target_observed_at = 0.0
         self.status = ''
-        self.app_id, self.app_title = (self.wayland.focused_summary()
-                                       if self.wayland and not empty else (None, None))
         self.window = self.wayland.focused_window() if self.wayland and not empty else None
+        self.app_id, self.app_title = ((self.window.app_id, self.window.title)
+                                       if self.window else (None, None))
         self.app_name = self._display_app_name(self.app_id)
         self.mapping = (self.store.match(self._shortcut_identifiers())
                         if self.app_id and self.config['shortcutMenus'] else None)
@@ -1357,7 +1433,7 @@ class GlobalMenuDaemon(object):
             match, gtk = result['match'], result['gtk']
             GLib.idle_add(self._cache_probe, token, result['caches'])
         except supervisor.WorkerError as exc:
-            self.trace('probe_failed', **exc.details)
+            self.trace('probe_failed')
         except Exception as exc:
             if token != self.generation:
                 return
@@ -1381,7 +1457,7 @@ class GlobalMenuDaemon(object):
         return False
 
     def _finish_probe(self, token, target, match, gtk):
-        if token != self.generation:
+        if token != self.generation or self._resolve_id:
             return False
         departed, self._departed = self._departed or (), None
         if match and match[0] in departed:
@@ -1395,17 +1471,44 @@ class GlobalMenuDaemon(object):
             self.target = None
             self._target_observed_at = 0.0
             return self.resolve_fallthrough()
+        # Without compositor proof allow read-only layouts, never lazy
+        # Event(opened) traffic. Prefer configured mappings in this case.
+        if not target and (self.mapping or gtk or self.window):
+            return self.resolve_fallthrough()
+        if target and (match or gtk):
+            try:
+                require(compatibility._start_time(target[2]) == target[3], 'process_changed')
+                self._verify_owner(match[0] if match else gtk['bus_name'])
+            except (Refused, OSError, dbus.exceptions.DBusException):
+                return self.resolve_fallthrough()
         reader = None
         if match:
             reader = DbusMenuReader(self.session, *match, on_changed=self._reader_changed)
         elif gtk:
             reader = GtkMenuReader(self.session, **gtk, on_changed=self._reader_changed)
         if reader:
+            if match:
+                reader.allow_lazy = bool(target)
+                pin = self.window
+
+                def still_bound():
+                    return (not self._resolve_id and self.reader is reader
+                            and pin is not None and pin is self.window
+                            and pin is self.wayland.focused_window()
+                            and self.target == target)
+
+                reader.lazy_guard = still_bound
             self.reader = reader
             self.native_source = 'dbusmenu' if match else 'gtk'
             try:
                 reader.start()
                 reader.refresh()
+                if not target:
+                    # A read-only probe can detect a registrar at startup.
+                    # Never publish its commands without a window owner.
+                    reader.stop()
+                    self.reader = None
+                    return self.resolve_fallthrough()
                 if not reader.empty():
                     return self._reader_changed_idle()
                 GLib.timeout_add(1200, self._late_check, reader)
@@ -1704,6 +1807,8 @@ class GlobalMenuDaemon(object):
         expected_ws = discovery_meta.get('workspaceId') if discovery_meta else None
 
         def guard():
+            require(token == self.generation and target and unique_process_window(target),
+                    'Ambiguous window')
             self._guard(token, target)
             self._authorize_reconciled(OperationKind.ACCESSIBILITY_ACTION)
             if expected_ws is not None:
@@ -1732,7 +1837,6 @@ class GlobalMenuDaemon(object):
                     break
                 time.sleep(.04)
             guard()
-            require(target and unique_process_window(target), 'Ambiguous window')
             request = dict(access=dict(target=target, learn=bool(cache), entry=entry))
             menus = supervisor.run(request, lambda: token == self.generation
                                    and self.window is not None
@@ -1785,7 +1889,7 @@ class GlobalMenuDaemon(object):
                         cooldown = 5.0 if retries == 1 else 30.0
                         self._ipc_retries[self.app_id] = (retries, time.monotonic() + cooldown)
                         if (existing := cache.read()) and existing.get('status') == 'Interrupted':
-                            cache.path.unlink(missing_ok=True)
+                            private_state.remove(cache.path)
                 else:
                     if status == 'Ready':
                         self._ipc_retries.pop(self.app_id, None)
@@ -1875,6 +1979,8 @@ class GlobalMenuDaemon(object):
         """Only internal codes and counts. Never request data, titles or keys."""
         if not self.debug:
             return
+        # Only static event names and numeric measurements reach disk.
+        fields = {k: v for k, v in fields.items() if type(v) in (bool, int, float)}
         identity = hashlib.sha256((self.app_id or '').encode()).hexdigest()[:10]
         record = dict(time=int(time.time()), monotonic_ms=round(time.monotonic()*1000),
                       event=event, app=identity,
@@ -1882,9 +1988,8 @@ class GlobalMenuDaemon(object):
                       revision=self.out.tree_seq, **fields)
         try:
             path = os.path.join(self.data_dir, 'menu-debug.jsonl')
-            fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, 'a') as stream:
-                if os.fstat(fd).st_size > 1024 * 1024:
+            with private_state.stream(path, 'a') as stream:
+                if os.fstat(stream.fileno()).st_size > 1024 * 1024:
                     stream.seek(0)
                     stream.truncate()
                 stream.write(json.dumps(record) + '\n')
@@ -1932,9 +2037,9 @@ class GlobalMenuDaemon(object):
             self.out.line({
                 'type': 'command-result',
                 'id': str(request_id),
-                'label': str(label or 'Menu action'),
+                'label': 'Menu action',
                 'ok': False,
-                'error': str(reason),
+                'error': 'activation_failed',
             })
 
         if self.source_name == 'atspi' and self.access_busy == 'passive' and enabled_key(self.last_tree, key):
@@ -1951,7 +2056,7 @@ class GlobalMenuDaemon(object):
             if token != self.generation:
                 self.trace('generation_changed')
                 return False
-            if isinstance(self.reader, DbusMenuReader) and self.reader.layout_dirty:
+            if getattr(self.reader, 'layout_dirty', False) is True:
                 self.trace('layout_pending' if remaining else 'layout_timeout')
                 if remaining:
                     GLib.timeout_add(50, restored, remaining-1)
@@ -2007,26 +2112,31 @@ class GlobalMenuDaemon(object):
                          36 if self.source_name in ('shortcut', 'atspi') else 14)
         return True
 
+    def _verify_owner(self, owner):
+        target = self.target
+        require(not self._resolve_id and target and target[3] and target[1] == self.app_id and
+                isinstance(owner, str) and owner.startswith(':') and self.registrar,
+                'native_owner_mismatch')
+        pid = self.registrar._sender_pid(owner, fresh=True)
+        require(matches(self.app_id, target[2], pid), 'native_owner_mismatch')
+
     def _dispatch(self, key):
         source = self.source_name
         if source in ('dbusmenu', 'gtk'):
             reader = self.reader
-            same_app = sum(w.app_id == self.app_id for w in list(
-                self.wayland.toplevels.values()))
-            if self.target and not comm(self.target[2]).startswith('xwayland-satell'):
-                owner = reader.sender if source == 'dbusmenu' else reader.bus_name
-                require(matches(self.app_id, self.target[2], self.registrar._sender_pid(owner)),
-                        'native_owner_mismatch')
-                if not unique_process_window(self.target):
-                    require(source == 'gtk', 'Ambiguous window')
-                    action = reader.actions.get(key, '')
-                    require(action.startswith('app.') or (
-                        action.startswith('win.') and reader.win_path and
-                        self.gtk_probe._find_window_path(owner, reader.app_path) == reader.win_path),
-                        'Ambiguous window')
-            else:
-                require(same_app == 1, 'Ambiguous window')
-            self.trace('owner_validated', windows=same_app)
+            owner = reader.sender if source == 'dbusmenu' else reader.bus_name
+            self._verify_owner(owner)
+            if not unique_process_window(self.target):
+                # A scoped application action is independent of a window.
+                # A window action must be explicitly active even if only one
+                # path was exported for a multi-window process.
+                require(source == 'gtk', 'Ambiguous window')
+                action = reader.actions.get(key, '')
+                require(action.startswith('app.') or (
+                    action.startswith('win.') and reader.win_path and
+                    self.gtk_probe._find_window_path(owner, reader.app_path, active_only=True)
+                    == reader.win_path), 'Ambiguous window')
+            self.trace('owner_validated')
             old = reader.actions.get(key)
             require(old is not None, 'missing_native_action')
             require(enabled_key(self.tree_payload(reader), key), 'native_disabled')
@@ -2035,6 +2145,9 @@ class GlobalMenuDaemon(object):
             self._authorize_reconciled(
                 OperationKind.NATIVE_DBUSMENU if source == 'dbusmenu' else OperationKind.GTK_ACTION
             )
+            require(self.reader is reader and not self._resolve_id
+                    and getattr(reader, 'layout_dirty', False) is not True
+                    and getattr(reader, 'stopped', False) is not True, 'reader_changed')
             accepted = reader.activate(key)
             self.trace('native_request', accepted=bool(accepted),
                        error=None if accepted else getattr(reader, 'dispatch_error', 'rejected'))
@@ -2069,8 +2182,15 @@ class GlobalMenuDaemon(object):
                 self.access_busy = True
                 self.pending = self.worker.submit(self._access, self.generation, self.target, None, entry)
             elif entry.get('action') and '.' in self.app_id:
-                accepted = self.keyer.activate_action(self.app_id, '/' + self.app_id.replace('.', '/'),
-                                           entry['action'], target=entry.get('target'), guard=before_input)
+                owner = str(self.session.get_name_owner(self.app_id))
+
+                def guarded_action():
+                    require(str(self.session.get_name_owner(self.app_id)) == owner, 'owner_changed')
+                    self._verify_owner(owner)
+                    before_input()
+
+                accepted = self.keyer.activate_action(owner, '/' + self.app_id.replace('.', '/'),
+                                           entry['action'], target=entry.get('target'), guard=guarded_action)
                 self.trace('gtk_mapping_request', accepted=bool(accepted))
                 require(accepted, 'gtk_mapping_failed')
             elif entry.get('accel'):
@@ -2187,13 +2307,12 @@ def main():
     parser.add_argument('--shortcuts', required=True,
                         help='directory with built-in shortcut mappings')
     parser.add_argument('--plugin', default='amancode22/global-menu',
-                        help='plugin marker used for pkill cleanup')
+                        help='plugin identifier')
     parser.add_argument('--verbose', action='store_true')
     args = parser.parse_args()
 
     data = Path(args.data)
-    data.mkdir(parents=True, exist_ok=True)
-    with (data / 'daemon.lock').open('a') as lock:
+    with private_state.stream(data / 'daemon.lock', 'a') as lock:
         # Noctalia sends TERM asynchronously and allows three seconds to exit.
         for attempt in range(41):
             try:
@@ -2206,7 +2325,7 @@ def main():
                 time.sleep(.1)
         pid = data / 'daemon.pid'
         daemon = GlobalMenuDaemon(args.data, args.shortcuts, args.verbose)
-        pid.write_text(str(os.getpid()))
+        private_state.replace(pid, str(os.getpid()).encode())
         try:
             if not daemon.setup():
                 return 1
@@ -2215,7 +2334,7 @@ def main():
             try:
                 daemon.shutdown()
             finally:
-                pid.unlink(missing_ok=True)
+                private_state.remove(pid)
     return 0
 
 
@@ -2299,5 +2418,13 @@ def _node_to_dict(tree, node):
     return d
 
 
+def _report_unhandled(*_):
+    # GLib callback exceptions can contain private D-Bus data. Keep the
+    # diagnostic useful without forwarding tracebacks to the shell stream.
+    sys.stderr.write('[global-menu-daemon] unhandled backend error\n')
+
+
 if __name__ == '__main__':
+    sys.excepthook = _report_unhandled
+    threading.excepthook = _report_unhandled
     sys.exit(main())

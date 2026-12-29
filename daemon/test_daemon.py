@@ -299,7 +299,7 @@ command_daemon.log = lambda message: None
 command_daemon._run_command({
     'cmd': 'activate', 'requestId': 'test-1', 'label': 'Save'})
 assert command_results == [{
-    'type': 'command-result', 'id': 'test-1', 'label': 'Save', 'ok': False}], \
+    'type': 'command-result', 'id': 'test-1', 'label': 'Menu action', 'ok': False}], \
     command_results
 print('failed activation result reporting OK')
 
@@ -309,11 +309,11 @@ command_daemon.handle_command = lambda request: (_ for _ in ()).throw(
 command_daemon._run_command({
     'cmd': 'activate', 'requestId': 'test-2', 'label': 'Save'})
 assert command_results == [{
-    'type': 'command-result', 'id': 'test-2', 'label': 'Save', 'ok': False}], \
+    'type': 'command-result', 'id': 'test-2', 'label': 'Menu action', 'ok': False}], \
     command_results
 print('command exception reporting OK')
 
-# --- failed synthesized keystrokes surface their actual error ---------------
+# --- failed synthesized keystrokes report failure without raw child output ---------------
 import keyer as keyer_module
 
 failed_keystrokes = []
@@ -325,7 +325,7 @@ try:
             '<Ctrl>x', on_failure=failed_keystrokes.append) is False
 finally:
     keyer_module.subprocess.run = original_run
-assert len(failed_keystrokes) == 1 and 'synthetic failure' in \
+assert len(failed_keystrokes) == 1 and 'synthetic failure' not in \
         failed_keystrokes[0], failed_keystrokes
 print('keystroke failure reporting OK')
 

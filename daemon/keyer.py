@@ -103,8 +103,7 @@ class Keyer(object):
         try:
             from gi.repository import Gio, GLib
         except ImportError:
-            self._log('gio unavailable; typing accelerator instead of '
-                      'activating %r' % action)
+            self._log('gio unavailable')
             if fallback_accel:
                 return self.send(fallback_accel, on_failure, guard=guard)
             if on_failure:
@@ -122,7 +121,7 @@ class Keyer(object):
                           None, Gio.DBusCallFlags.NONE, 2000, None)
             return True
         except Exception as exc:
-            message = 'action %r failed on %s: %s' % (action, bus_name, exc)
+            message = 'Application action failed'
             self._log(message)
             if on_failure:
                 on_failure(message)
@@ -137,7 +136,7 @@ class Keyer(object):
             with self._lock:
                 guard()
                 result = subprocess.run([self._command()] + ['-k', 'Down'] * count,
-                                        capture_output=True, timeout=4)
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
                 return result.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
@@ -154,7 +153,7 @@ class Keyer(object):
                 if guard:
                     guard()
                 result = subprocess.run(
-                        argv, capture_output=True, timeout=5)
+                        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         except FileNotFoundError:
             self.last_error = 'Keyboard input unavailable: install wtype'
             self._log(self.last_error)
@@ -165,13 +164,12 @@ class Keyer(object):
             self.last_error = 'Keyboard input failed'
             self._log(self.last_error)
             if on_failure:
-                on_failure('%s: %s' % (self.last_error, exc))
+                on_failure(self.last_error)
             return False
         if result.returncode != 0:
             self.last_error = 'Keyboard input rejected or unavailable'
             self._log(self.last_error)
             if on_failure:
-                detail = result.stderr.decode('utf-8', 'replace').strip()
-                on_failure('%s: %s' % (self.last_error, detail))
+                on_failure(self.last_error)
             return False
         return True

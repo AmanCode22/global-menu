@@ -118,9 +118,20 @@ class Activation(unittest.TestCase):
             self.assertNotIn(value,log)
         self.assertIn('keyboard_request',log)
 
+    def verified_exporter(self):
+        d = self.d
+        d.target = self.focus.return_value = (14, d.app_id, 42, '123')
+        d.registrar = Mock()
+        d.registrar._sender_pid.return_value = 42
+        for binding in (patch('compatibility.comm', return_value='editor'),
+                        patch.object(gmd, 'unique_process_window', return_value=True)):
+            binding.start()
+            self.addCleanup(binding.stop)
+
     def native(self):
         d = self.d
         d.app_id = d.window.app_id = 'org.xfce.mousepad'
+        self.verified_exporter()
         d.source_name = 'dbusmenu'
         r = d.reader = gmd.DbusMenuReader(None,':1.123','/MenuBar/1')
         r.interface = Mock()
@@ -157,7 +168,7 @@ class Activation(unittest.TestCase):
         import compatibility
         with patch.dict(compatibility.os.environ, {'NIRI_SOCKET': ''}), patch.object(
                 compatibility,'focus_provider',return_value='niri'), patch.object(
-                compatibility.subprocess,'check_output',side_effect=FileNotFoundError):
+                compatibility,'bounded_output',side_effect=FileNotFoundError):
             self.assertIsNone(compatibility.focus())
             self.focus.side_effect = compatibility.focus
             key = self.mapped('google-chrome')
@@ -176,6 +187,7 @@ class Activation(unittest.TestCase):
         d = self.d
         d.source_name = 'gtk'
         d.app_id = d.window.app_id = 'org.xfce.mousepad'
+        self.verified_exporter()
         r = d.reader = gmd.GtkMenuReader(Mock(),':1.90','/app','/app/window/3','/bar',None)
         r.results['/bar'] = {(0,0):[{'label':'File',':submenu':(0,1)}],
                              (0,1):[{'label':'New','action':'win.new'}]}

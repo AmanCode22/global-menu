@@ -17,6 +17,8 @@ Wire protocol notes:
     by the server are >= 0xff000000
 """
 
+from copy import copy
+from dataclasses import replace
 import os
 import random
 import select
@@ -146,6 +148,7 @@ REQ_SET_MINIMIZED = 2
 REQ_UNSET_MINIMIZED = 3
 REQ_ACTIVATE = 4
 REQ_CLOSE = 5
+REQ_DESTROY = 7
 REQ_SET_FULLSCREEN = 8
 REQ_UNSET_FULLSCREEN = 9
 
@@ -364,6 +367,8 @@ class WaylandBridge(object):
     def focused_window(self):
         with self._lock:
             if self.connection_epoch and not self.has_toplevels():
+                return None
+            if self._pending.get(self.focused_wid, {}).get('_revoked'):
                 return None
             return self.toplevels.get(self.focused_wid)
 
@@ -656,20 +661,36 @@ class WaylandBridge(object):
         if not self.has_toplevels():
             return frozenset()
         actions = {'minimize', 'unminimize', 'maximize', 'unmaximize',
-                   'close', 'quit', 'unminimize_all', 'restore'}
+                   'close', 'unminimize_all', 'restore'}
         if self.manager_version >= 2:
             actions.update(('fullscreen', 'unset_fullscreen'))
         return frozenset(actions)
 
+    def _ext_snapshot(self, attr, tracker):
+        snapshot = getattr(self, attr)
+        if not self._running or self.state != 'ready':
+            return snapshot
+        connection = self.connection_epoch
+
+        def current(epoch, revision):
+            with self._lock:
+                return (not self._stop.is_set() and self._running and self.state == 'ready'
+                        and self.connection_epoch == connection and tracker.bound
+                        and tracker.health_state is EvidenceState.KNOWN
+                        and getattr(self, attr) is snapshot
+                        and tracker.epoch == epoch and snapshot.revision == revision)
+
+        return replace(snapshot, live_revision=current)
+
     def workspace_topology(self):
         """Return the latest atomically committed ext-workspace-v1 snapshot."""
         with self._lock:
-            return self._topology_snapshot
+            return self._ext_snapshot('_topology_snapshot', self._ext_ws)
 
     def toplevel_list(self):
         """Return the independent ext-foreign-toplevel-list-v1 snapshot."""
         with self._lock:
-            return self._toplevel_list_snapshot
+            return self._ext_snapshot('_toplevel_list_snapshot', self._ext_list)
 
     def capabilities(self):
         """Explicit protocol-first capability report for the active session."""
@@ -754,6 +775,7 @@ class WaylandBridge(object):
                 )
                 return EvidenceSnapshot(
                     provider=tl_snap.provider,
+                    live_revision=self.toplevel_list().live_revision,
                     epoch=tl_snap.epoch,
                     revision=tl_snap.revision,
                     timestamp=tl_snap.timestamp,
@@ -976,7 +998,10 @@ class WaylandBridge(object):
                 if len(payload) != 4 or len(self.toplevels) >= 4096:
                     raise ValueError('truncated toplevel event')
                 new_id = struct.unpack_from('<I', payload, 0)[0]
-                if new_id == 0:
+                if (new_id in (0, 1, self._registry_id, self.manager_id,
+                               self._initial_sync_id, self._wlr_sync_id, self._list_sync_id)
+                        or self._ext_ws.owns_object(new_id)
+                        or self._ext_list.owns_object(new_id)):
                     raise ValueError('invalid_object_id')
                 self._pending.pop(new_id, None)
                 if new_id in self.toplevels:
@@ -1003,6 +1028,13 @@ class WaylandBridge(object):
             staged['title'] = self._parse_args('s', payload)[0]
         elif opcode == H_APP_ID:
             staged['app_id'] = self._parse_args('s', payload)[0]
+            # Revoke immediately, but publish properties only at done. A
+            # second app_id in this batch must not resurrect an old pin.
+            if (staged['app_id'] != win.app_id and not staged.get('_revoked')
+                    and (win.observed_ts or self.focused_wid == obj_id)):
+                self._renew_pin(win)
+                self._epochs.next_revision()
+                staged['_revoked'] = True
         elif opcode == H_STATE:
             states = self._parse_args('a', payload)[0]
             if len(states) % 4 != 0:
@@ -1019,6 +1051,7 @@ class WaylandBridge(object):
             was_activated = win.activated
             was_app_id = win.app_id
             was_state = (win.maximized, win.minimized, win.fullscreen)
+            revoked = staged.pop('_revoked', False)
             for attr, val in staged.items():
                 setattr(win, attr, val)
             _ep, rev = self._epochs.next_revision()
@@ -1036,6 +1069,8 @@ class WaylandBridge(object):
                 win.state_ts = now_ts
             self._last_snapshot_ts = now_ts
             self._last_health_ts = now_ts
+            if (revoked or win.app_id != was_app_id) and self.focused_wid == obj_id:
+                self._enqueue('focus', None)
             if win.activated and (not was_activated or self.focused_wid != win.wid):
                 self._maybe_focus(win)
             self._enqueue('update', None)
@@ -1052,12 +1087,24 @@ class WaylandBridge(object):
                 self.focused_wid = None
                 self._enqueue('focus', None)
             self.toplevels.pop(obj_id, None)
+            self._send(obj_id, REQ_DESTROY)
+
+    def _renew_pin(self, win):
+        # A handle is still mapped, but old commands must never become current
+        # again after A -> B -> A, even when GLib coalesces both notifications.
+        replacement = copy(win)
+        replacement.lifetime = self._lifetimes.register(win.wid)
+        self.toplevels[win.wid] = replacement
+        return replacement
 
     def _maybe_focus(self, win):
         # Only follow activation. Opening the plugin's own popup takes
         # keyboard focus away from the app, so clearing focus on
         # deactivation would hide the menus while the user is using them.
         if win.activated and self.focused_wid != win.wid:
+            old = self.toplevels.get(self.focused_wid)
+            if old is not None:
+                self._renew_pin(old)
             self.focused_wid = win.wid
             self._enqueue('focus', None)
 
@@ -1206,11 +1253,10 @@ class WaylandBridge(object):
             if self.manager_version >= 2:
                 self._send(wid, REQ_UNSET_FULLSCREEN)
         elif action == 'close':
-            self._send(wid, REQ_CLOSE)
-        elif action == 'quit':
-            # macOS-style Quit: close every window of the focused app,
-            # not just the one in front
-            return self._quit_app(win.app_id)
+            if (pinned is not win or self.toplevels.get(wid) is not win
+                    or not self._lifetimes.is_live(win.lifetime)):
+                return False
+            return self._send(wid, REQ_CLOSE)
         else:
             return False
         return self.has_toplevels()
@@ -1227,15 +1273,6 @@ class WaylandBridge(object):
         except OSError as exc:
             self._log('umbriel msg %s failed: %s' % (action, exc))
             return False
-
-    def _quit_app(self, app_id):
-        if not app_id:
-            return False
-        closed = False
-        for other_id, other in list(self.toplevels.items()):
-            if other.app_id == app_id:
-                closed = bool(self._send(other_id, REQ_CLOSE)) or closed
-        return closed
 
     def has_toplevels(self):
         with self._lock:

@@ -20,6 +20,7 @@ local pendingChunks = nil      -- { id, part, chunks, body }
 local features = {}
 local port = nil
 local token = nil
+local daemonPid, daemonStarted
 local killed = false
 local activeDiscovery = nil
 local dismissedThrough = -1
@@ -201,16 +202,15 @@ local function onLine(line)
     if line == nil or line == "" then return end
     local ok, msg = pcall(function() return noctalia.json.decode(line) end)
     if not ok or type(msg) ~= "table" then
-        -- stderr arrives here too: keep the last line, the one a Python
-        -- traceback ends with ("ModuleNotFoundError: No module named ...")
-        log("unparseable daemon line: " .. tostring(line):sub(1, 120))
-        lastErrorLine = tostring(line):sub(1, 200)
+        -- A malformed line may contain menu content or a traceback.
+        lastErrorLine = "Invalid daemon output"
         return
     end
 
     local kind = msg.type
     if kind == "hello" then
         lastErrorLine = nil
+        daemonPid, daemonStarted = msg.pid, msg.started
         port = tonumber(msg.port)
         token = tostring(msg.token or "")
         features = msg.features or {}
@@ -323,24 +323,17 @@ local function onLine(line)
             if dstate == "done" and wasActive then
                 noctalia.notify("Global Menu", "Menu ready for " .. label .. ".")
             elseif dstate == "failed" and wasActive then
-                local reason = tostring(msg.reason or msg.detail or "Discovery failed")
+                local reason = msg.reason == "Timeout" and "Timeout" or "Discovery failed"
                 noctalia.notifyError("Global Menu",
-                    "Could not discover menu for " .. label .. ": " .. reason .. ".")
+                    "Could not discover menu for " .. label .. ". " .. reason .. ".")
             end
         end
     elseif kind == "ping" then
         lastPingMs = noctalia.nowMs()
     elseif kind == "command-result" then
         if msg.ok ~= true then
-            local label = tostring(msg.label or "Menu action")
-            local detail = tostring(msg.error or "")
-            log("action failed: " .. label .. " (request " ..
-                tostring(msg.id or "?") .. "): " .. detail)
-            if detail ~= "" then
-                detail = " " .. detail:sub(1, 180)
-            end
-            noctalia.notifyError("Global Menu",
-                label .. " could not be activated." .. detail)
+            log("action failed")
+            noctalia.notifyError("Global Menu", "Menu action could not be activated.")
         end
     elseif kind == "window" then
         -- live state of the focused window (maximized/minimized/fullscreen);
@@ -354,10 +347,10 @@ local function onLine(line)
         noctalia.state.set("desktopState", reliability)
         noctalia.state.set("desktop", features.toplevels == true and msg.desktop == true)
     elseif kind == "diagnostic" then
-        log("diagnostic failure " .. tostring(msg.error) .. " errno " .. tostring(msg.errno))
+        log("diagnostic failure")
     elseif kind == "fatal" then
-        noctalia.notifyError("Global Menu", tostring(msg.error or "daemon failed"))
-        log("fatal: " .. tostring(msg.error))
+        noctalia.notifyError("Global Menu", "The menu service stopped.")
+        log("daemon stopped")
     end
 end
 
@@ -379,6 +372,7 @@ local function spawnDaemon()
     clearDiscovery("daemon_restart")
     retireMenu()
     dismissedThrough = -1
+    daemonPid, daemonStarted = nil, nil
     local current = streamId
     local ok = noctalia.runStream(cmd, function(line)
         if killed or current ~= streamId then return end
@@ -404,27 +398,11 @@ local function killDaemon()
     killed = true
     streamId = streamId + 1
     retireMenu()
-    local raw = noctalia.readFile(dataDir .. "/daemon.pid")
-    if raw == nil then return end
-    local pid = tonumber(tostring(raw):match("^%s*(%d+)"))
-    if pid == nil or pid <= 1 then return end
-    -- never signal a pid that has been reused by an unrelated process
-    local cmdline = noctalia.readFile("/proc/" .. tostring(pid) .. "/cmdline")
-    if cmdline == nil or
-            string.find(tostring(cmdline), "globalmenu_daemon.py", 1, true) == nil then
-        log("ignoring stale daemon.pid " .. tostring(pid))
-        return
+    if daemonPid and daemonStarted then
+        noctalia.runAsync({ "python3", pluginDir .. "/daemon/stop_daemon.py",
+                            dataDir, tostring(daemonPid), tostring(daemonStarted) })
     end
-    -- TERM first; a daemon with a wedged main loop cannot handle it, so
-    -- escalate to KILL after three seconds
-    local script = string.format(
-        "kill -TERM %d 2>/dev/null; " ..
-        "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do " ..
-        "kill -0 %d 2>/dev/null || exit 0; sleep 0.2; done; " ..
-        "kill -KILL %d 2>/dev/null",
-        pid, pid, pid)
-    noctalia.runAsync({ "sh", "-c", script })
-    log("stopped daemon pid " .. tostring(pid))
+    daemonPid, daemonStarted = nil, nil
 end
 
 -- ---------------------------------------------------------------- lifecycle

@@ -134,7 +134,9 @@ class Backend(unittest.TestCase):
                 sock.close.assert_not_called()
                 d._snapshot_expired(sock)
                 sock.close.assert_called_once()
-            self.assertEqual([c.args[0] for c in timer.call_args_list], [500, 2000, 5000])
+            delays = [c.args[0] for c in timer.call_args_list]
+            self.assertEqual(delays[:3], [500, 2000, 5000])
+            self.assertTrue(15000 <= delays[3] <= 20000)
             d._stopping = True
             self.assertFalse(d._watch_workspaces())
 
@@ -209,11 +211,17 @@ class Backend(unittest.TestCase):
         self.d.worker.submit.assert_not_called()
 
     def test_native_priority(self):
-        for match, gtk, source in [(('s','/bar'),{},'dbusmenu'),(None,{'bus_name':'s'},'gtk')]:
+        import os
+        import compatibility
+        pid = os.getpid()
+        target = (2, 'example', pid, compatibility._start_time(pid))
+        self.d.registrar = Mock()
+        self.d.registrar._sender_pid.return_value = pid
+        for match, gtk, source in [((':1.4','/bar'),{},'dbusmenu'),(None,{'bus_name':':1.4'},'gtk')]:
             with patch.object(gmd,'DbusMenuReader') as db, patch.object(gmd,'GtkMenuReader') as gm:
                 self.d.tree_payload = Mock(return_value=tree())
                 db.return_value.empty.return_value = gm.return_value.empty.return_value = False
-                self.d._finish_probe(self.d.generation,None,match,gtk)
+                self.d._finish_probe(self.d.generation,target,match,gtk)
                 self.assertEqual(self.d.source_name,source)
                 if match:
                     gm.assert_not_called()

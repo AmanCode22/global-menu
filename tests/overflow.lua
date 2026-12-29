@@ -284,6 +284,9 @@ stream({type="discovery", state="active", generation=4, app="notion", appName="N
 stream({type="discovery", state="failed", generation=4, app="notion", appName="Notion", reason="Timeout"})
 assert(not sLayerShown and #sErrs==1 and sErrs[1][2]:find("Timeout", 1, true))
 
+stream({type="command-result",ok=false,label="PRIVATE_CANARY",error="PRIVATE_CANARY"})
+assert(#sErrs==2 and not sErrs[2][2]:find("PRIVATE_CANARY",1,true))
+
 -- Unrelated workspace notifications require daemon-side focus proof.
 
 stream({type="discovery", state="active", generation=5, app="notion", appName="Notion", windowId=1, workspaceId=1, output="winit", stage="scanning", detail="Scan"})

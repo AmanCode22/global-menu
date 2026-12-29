@@ -81,6 +81,7 @@ class Registrar(object):
         self.owned = False
         self.external = False
         self.registrations = {}      # window_id -> Registration
+        self._claims = {}  # window ID -> unique sender -> Registration
         self._pid_cache = {}         # sender -> pid
         self._no_menubar = {}        # sender -> time its probe failed
         self._discovered = {}        # app id -> (time, (sender, path))
@@ -129,6 +130,7 @@ class Registrar(object):
         if self._service is not None:
             self._service.remove_from_connection()
             self._service = None
+        self._claims.clear()
         if self.registrations:
             self._rebuild({})
 
@@ -188,6 +190,8 @@ class Registrar(object):
         def failed(_error):
             if epoch == self._epoch:
                 self._pending = False
+                if self.registrations:
+                    self._rebuild({})
                 self._changed()
 
         def received(menus):
@@ -197,8 +201,15 @@ class Registrar(object):
             try:
                 rows = ((w, *pair) for w, pair in menus.items()) if isinstance(
                     menus, dict) else menus
-                fresh = {int(w): (str(s), str(p)) for w, s, p in rows}
+                fresh = {}
+                for w, s, p in rows:
+                    if (int(w) in fresh or not str(s).startswith(':')
+                            or len(fresh) >= 4096 or len(str(p)) > 1024):
+                        self._rebuild({})
+                        return
+                    fresh[int(w)] = (str(s), str(p))
             except (TypeError, ValueError):
+                self._rebuild({})
                 return
             if fresh != {w: (r.sender, r.menu_path)
                          for w, r in self.registrations.items()}:
@@ -214,18 +225,33 @@ class Registrar(object):
 
     # -------------------------------------------------- registrar service
 
-    def register_window(self, window_id, menu_path, sender):
-        self.registrations[int(window_id)] = Registration(
-                int(window_id), str(sender), str(menu_path))
-        self._log('registered window %s -> %s (%s)' %
-                  (window_id, menu_path, sender))
+    def _publish_claims(self, wid):
+        claims = self._claims.get(wid, {})
+        if len(claims) == 1:
+            self.registrations[wid] = next(iter(claims.values()))
+        else:
+            # A synthetic ID (including zero) can be shared by several clients.
+            # Never select one by order. Wait for unambiguous ownership.
+            self.registrations.pop(wid, None)
+        if not claims:
+            self._claims.pop(wid, None)
         self.on_change()
 
-    def unregister_window(self, window_id):
-        if int(window_id) in self.registrations:
-            del self.registrations[int(window_id)]
-            self._log('unregistered window %s' % window_id)
-            self.on_change()
+    def register_window(self, window_id, menu_path, sender):
+        wid = int(window_id)
+        if (not str(sender).startswith(':') or len(str(menu_path)) > 1024
+                or self.external or (wid not in self._claims and len(self._claims) >= 4096)):
+            return
+        claims = self._claims.setdefault(wid, {})
+        if len(claims) >= 64 and sender not in claims:
+            return
+        claims[str(sender)] = Registration(wid, str(sender), str(menu_path))
+        self._publish_claims(wid)
+
+    def unregister_window(self, window_id, sender):
+        wid = int(window_id)
+        if self._claims.get(wid, {}).pop(str(sender), None) is not None:
+            self._publish_claims(wid)
 
     def registrations_died(self, sender):
         # a bus name vanished; drop its registrations and everything
@@ -235,6 +261,8 @@ class Registrar(object):
         for app_id in [a for a, (_t, hit) in self._discovered.items()
                        if hit[0] == sender]:
             del self._discovered[app_id]
+        for wid in list(self._claims):
+            self.unregister_window(wid, sender)
         dead = [w for w, r in self.registrations.items() if r.sender == sender]
         for window_id in dead:
             del self.registrations[window_id]
@@ -250,14 +278,14 @@ class Registrar(object):
 
     # -------------------------------------------------------- identities
 
-    def _sender_pid(self, sender):
-        if sender in self._pid_cache:
+    def _sender_pid(self, sender, *, fresh=False):
+        if not fresh and sender in self._pid_cache:
             return self._pid_cache[sender]
         pid = None
         try:
             obj = self.session.get_object('org.freedesktop.DBus',
                                           '/org/freedesktop/DBus')
-            pid = int(obj.GetConnectionUnixProcessID(sender, timeout=2))
+            pid = int(obj.GetConnectionUnixProcessID(sender, timeout=.35 if fresh else 2))
         except dbus.exceptions.DBusException:
             pid = None
         self._pid_cache[sender] = pid
@@ -466,9 +494,9 @@ class _RegistrarService(dbus.service.Object):
         self.owner.register_window(int(windowId), str(menuObjectPath),
                                    str(sender))
 
-    @dbus.service.method(REGISTRAR_NAME, in_signature='u')
-    def UnregisterWindow(self, windowId):
-        self.owner.unregister_window(windowId)
+    @dbus.service.method(REGISTRAR_NAME, in_signature='u', sender_keyword='sender')
+    def UnregisterWindow(self, windowId, sender=None):
+        self.owner.unregister_window(windowId, sender)
 
     @dbus.service.method(REGISTRAR_NAME, in_signature='u', out_signature='so')
     def GetMenuForWindow(self, windowId):
@@ -564,7 +592,7 @@ class GtkProbe(object):
         xml = self._introspect(bus_name, path)
         return xml is not None and 'org.gtk.Actions' in xml
 
-    def _find_window_path(self, bus_name, app_path):
+    def _find_window_path(self, bus_name, app_path, *, active_only=False):
         xml = self._introspect(bus_name, app_path)
         if not xml or '/window"' not in xml and "name='window'" not in xml \
                 and 'name="window"' not in xml:
@@ -574,6 +602,8 @@ class GtkProbe(object):
         if not xml:
             return None
         numbers = re.findall(r'name=["\'](\d+)["\']', xml)
+        if active_only:
+            return self.active_window(bus_name, win_dir, numbers) if 1 <= len(numbers) <= 12 else None
         if len(numbers) == 1:
             candidate = win_dir + '/' + numbers[0]
             if self._introspect(bus_name, candidate) is not None:
@@ -611,7 +641,10 @@ class GtkProbe(object):
             sub = self._introspect(bus_name, menus_dir)
             if sub:
                 for child in re.findall(r'name=["\']([^"\']+)["\']', sub):
-                    candidates.append(menus_dir + '/' + child)
+                    if child in ('menubar', 'appmenu'):
+                        path = menus_dir + '/' + child
+                        if path not in candidates:
+                            candidates.append(path)
         if not candidates:
             # standard GtkApplication layout, verified anyway
             candidates = [app_path + '/menus/menubar',
@@ -632,7 +665,8 @@ class GtkProbe(object):
         try:
             obj = self.session.get_object(bus_name, path, introspect=False)
             iface = dbus.Interface(obj, INTROSPECT_IFACE)
-            return str(iface.Introspect(timeout=.5))
+            xml = str(iface.Introspect(timeout=.5))
+            return xml if len(xml) <= 262144 else None
         except (dbus.exceptions.DBusException, ValueError):
             # ValueError: the app id yields an invalid object path
             return None

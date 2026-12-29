@@ -501,6 +501,8 @@ class Session:
         self.guard()
         if verify:
             verify()
+            # Verification can issue several bus calls. Re-attest the target.
+            self.guard()
         if not heading:
             # A timeout can mean a dialog already owns focus. Do not
             # send cleanup input after dispatching a leaf.

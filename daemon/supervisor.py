@@ -9,6 +9,10 @@ import time
 from compatibility import Refused, require
 
 
+MAX_FRAME = 2 * 1024 * 1024
+MAX_OUTPUT = 4 * 1024 * 1024
+
+
 class WorkerError(Exception):
     def __init__(self, result):
         self.details = result
@@ -27,7 +31,7 @@ def run(request, current, guard=None, on_progress=None):
     script = os.path.join(os.path.dirname(__file__), 'bus_worker.py')
     require(current(), 'Cancelled')
     with subprocess.Popen([sys.executable, '-X', 'faulthandler', script],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
         try:
             # A large snapshot can fill a pipe while the interpreter starts.
             # Keep cancellation and the deadline active during the write too.
@@ -41,6 +45,7 @@ def run(request, current, guard=None, on_progress=None):
                 if select.select([], [fd], [], .05)[1]:
                     remaining = remaining[os.write(fd, remaining):]
             os.set_blocking(fd, True)
+            total = 0
             buffer = bytearray()
             while True:
                 require(current(), 'Cancelled')
@@ -51,9 +56,13 @@ def run(request, current, guard=None, on_progress=None):
                 chunk = os.read(child.stdout.fileno(), 65536)
                 if not chunk:
                     raise ChildProcessError(child.wait(timeout=1))
+                total += len(chunk)
+                require(total <= MAX_OUTPUT, 'Menu too large')
                 buffer.extend(chunk)
+                require(len(buffer) <= MAX_FRAME + 65536, 'Menu too large')
                 while b'\n' in buffer:
                     raw_line, rest = buffer.split(b'\n', 1)
+                    require(len(raw_line) <= MAX_FRAME, 'Menu too large')
                     buffer = bytearray(rest)
                     line = raw_line + b'\n'
                     if line == b'guard\n' and guard:
@@ -74,6 +83,7 @@ def run(request, current, guard=None, on_progress=None):
                     if 'error' in result:
                         raise WorkerError(result)
                     return result
+                require(len(buffer) <= MAX_FRAME, 'Menu too large')
         finally:
             if child.poll() is None:
                 child.kill()

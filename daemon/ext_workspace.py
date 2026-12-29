@@ -121,7 +121,10 @@ def parse_wl_args(signature, payload):
             offset += 4
             if length == 0 or offset + length > total:
                 raise ValueError('truncated wayland string')
-            values.append(payload[offset:offset + length - 1].decode('utf-8', 'replace'))
+            raw = payload[offset:offset + length]
+            if raw[-1] != 0 or 0 in raw[:-1]:
+                raise ValueError('invalid wayland string terminator')
+            values.append(raw[:-1].decode('utf-8'))
             offset += length
             offset += (-offset) % 4
         elif kind == 'a':
@@ -136,6 +139,8 @@ def parse_wl_args(signature, payload):
             offset += (-offset) % 4
         else:
             raise ValueError('unsupported wayland signature char')
+    if offset != total:
+        raise ValueError('invalid wayland argument length')
     return values
 
 

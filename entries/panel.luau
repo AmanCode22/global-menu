@@ -168,7 +168,7 @@ local function postCommand(body, label)
     body = copied
     commandSeq = commandSeq + 1
     body.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSeq)
-    body.label = label or "Menu action"
+    body.label = "Menu action"
     body.id = data and data.id
     if body.cmd == "activate" or (body.cmd == "window" and body.action ~= "unminimize_all") then
         if data == nil or data.windowId == nil or noctalia.state.get("finder") == true then
@@ -194,15 +194,15 @@ local function postCommand(body, label)
         body = noctalia.json.encode(body),
     }, function(response)
         if response == nil or response.ok ~= true then
-            noctalia.log("command request failed: " .. tostring(body.label))
+            noctalia.log("command request failed")
             noctalia.notifyError("Global Menu",
-                tostring(body.label) .. " could not be sent to the menu service.")
+                "The command could not be sent to the menu service.")
         end
     end)
     if not accepted then
-        noctalia.log("command request was not queued: " .. tostring(body.label))
+        noctalia.log("command request was not queued")
         noctalia.notifyError("Global Menu",
-            tostring(body.label) .. " could not be sent to the menu service.")
+            "The command could not be sent to the menu service.")
     end
     return accepted
 end
@@ -276,7 +276,9 @@ end
 -- look for the application's own Quit/Exit item (top-level menus only);
 -- activating it quits the app even when it hides to a tray on close
 local function findQuitKey()
-    if data == nil or data.tree == nil then return nil end
+    -- A shortcut labelled Quit is not proof of a native application action.
+    if data == nil or data.tree == nil or
+            (data.source ~= "gtk" and data.source ~= "dbusmenu") then return nil end
     for _, top in ipairs(data.tree) do
         if type(top) == "table" and top.children ~= nil then
             for _, child in ipairs(top.children) do
@@ -360,8 +362,8 @@ local function buildAppMenu()
         items[#items + 1] = { label = "Quit " .. name,
                               action = { cmd = "activate", key = quitKey } }
     else
-        items[#items + 1] = { label = "Quit " .. name,
-                              action = { cmd = "window", action = "quit" },
+        items[#items + 1] = { label = "Close Window",
+                              action = { cmd = "window", action = "close" },
                               enabled = tl }
     end
     return items
@@ -548,7 +550,7 @@ local function activate(item, index)
         if noctalia.runAsync(item.run) then
             panel.close()
         else
-            noctalia.notifyError("Global Menu", tostring(item.label) .. " could not be started.")
+            noctalia.notifyError("Global Menu", "The command could not be started.")
         end
         return
     end

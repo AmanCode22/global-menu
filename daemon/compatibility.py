@@ -8,11 +8,12 @@ import re
 import socket
 import struct
 import subprocess
-import tempfile
+import private_state
 import threading
 import time
 
 from providers import (
+    bounded_output,
     Capability,
     FOCUS_ADAPTER_ENV,
     Refused,
@@ -112,7 +113,7 @@ def _read_json(argv):
             return sway_ipc_request(sway_path, 4, deadline=current_deadline(_niri_ipc_timeout()))
         if hypr_path:
             return hyprland_ipc_request(hypr_path, 'j/' + argv[2], deadline=current_deadline(_niri_ipc_timeout()))
-        raw = subprocess.check_output(argv, timeout=.35, stderr=subprocess.DEVNULL)
+        raw = bounded_output(argv, timeout=.35)
         return json.loads(raw)
     except FileNotFoundError:
         require(not niri_path and not sway_path, 'ipc_unavailable')
@@ -253,13 +254,13 @@ class Cache:
     def __init__(self, directory, app, build=None):
         self.build = build
         folder = Path(directory) / 'accessible'
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        folder.chmod(0o700)
+        with private_state.folder(folder) as fd:
+            os.fchmod(fd, 0o700)
         self.path = folder / (hashlib.sha256(app.encode()).hexdigest() + '.json')
 
     def read(self):
         try:
-            with self.path.open('rb') as stream:
+            with private_state.stream(self.path) as stream:
                 raw = stream.read(LIMIT + 1)
                 require(len(raw) <= LIMIT)
                 data = json.loads(raw)
@@ -302,15 +303,7 @@ class Cache:
                 raw = encoded
                 break
             del saved_pages[next(iter(saved_pages))]
-        fd, path = tempfile.mkstemp(dir=self.path.parent)
-        try:
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(path, self.path)
-        finally:
-            Path(path).unlink(missing_ok=True)
+        private_state.replace(self.path, raw)
 
 
 REASONS = {'ipc_unavailable', 'probe_pending', 'inactive', 'process_changed',

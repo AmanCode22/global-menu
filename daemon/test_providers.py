@@ -646,15 +646,15 @@ class MalformedIPCResponses(unittest.TestCase):
         _, sway_sock, sway_cleanup = _unix_server(lambda conn, _: conn.sendall(sway_frame))
         try:
             with patch.dict(os.environ, {'SWAYSOCK': sway_sock}, clear=True), \
-                    patch.object(c.subprocess, 'check_output', side_effect=AssertionError('forked!')):
+                    patch.object(c, 'bounded_output', side_effect=AssertionError('forked!')):
                 self.assertEqual(c._read_json(['swaymsg', '-r', '-t', 'get_tree']), tree)
         finally:
             sway_cleanup()
 
     def test_umbriel_malformed_output_returns_none(self):
-        with patch.object(p.subprocess, 'run', return_value=Mock(stdout=b'not-json')):
+        with patch.object(p, 'bounded_output', return_value=b'not-json'):
             self.assertIsNone(p.UmbrielAdapter().query_occupancy())
-        with patch.object(p.subprocess, 'run', return_value=Mock(stdout=b'{"data": "bad"}')):
+        with patch.object(p, 'bounded_output', return_value=b'{"data": "bad"}'):
             self.assertIsNone(p.UmbrielAdapter().query_occupancy())
 
     def test_window_placement_shares_deadline(self):

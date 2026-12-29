@@ -20,6 +20,7 @@ from enum import Enum
 import json
 import os
 import shutil
+import select
 import socket
 import struct
 import subprocess
@@ -293,6 +294,8 @@ class ToplevelListSnapshot:
     initial_complete: bool = False
     reason: str = ''
 
+    live_revision: Callable[[int, int], bool] | None = field(default=None, repr=False, compare=False)
+
     def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
         if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
             return False
@@ -300,6 +303,9 @@ class ToplevelListSnapshot:
             return False
         current = time.monotonic() if now is None else float(now)
         age = current - self.timestamp
+        if self.live_revision is not None:
+            return (self.timestamp > 0 and age >= -0.001
+                    and self.live_revision(self.epoch, self.revision))
         return age >= -0.001 and age <= max_age
 
     @classmethod
@@ -434,11 +440,16 @@ class WorkspaceTopologySnapshot:
                     out[key] = active_in_group
         return out
 
+    live_revision: Callable[[int, int], bool] | None = field(default=None, repr=False, compare=False)
+
     def is_fresh(self, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
         if self.health.state is not EvidenceState.KNOWN or not self.health.connected:
             return False
         current = time.monotonic() if now is None else float(now)
         age = current - self.timestamp
+        if self.live_revision is not None:
+            return (self.timestamp > 0 and age >= -0.001
+                    and self.live_revision(self.epoch, self.revision))
         return age >= -0.001 and age <= max_age
 
     @classmethod
@@ -1768,6 +1779,29 @@ class HyprlandAdapter(CompositorAdapter):
             return None
 
 
+def bounded_output(argv, timeout, limit=MAX_IPC_BYTES):
+    """Bound CLI fallback output while reading, with one absolute deadline."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as child:
+        data = bytearray()
+        try:
+            while True:
+                remaining = remaining_timeout(deadline)
+                if not select.select([child.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                chunk = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                if not chunk:
+                    if child.wait(timeout=remaining_timeout(deadline)):
+                        raise subprocess.CalledProcessError(child.returncode, argv)
+                    return bytes(data)
+                data.extend(chunk)
+                require(len(data) <= limit, 'ipc_unavailable')
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 class UmbrielAdapter(CompositorAdapter):
     spec = ADAPTER_SPECS['umbriel']
 
@@ -1776,12 +1810,8 @@ class UmbrielAdapter(CompositorAdapter):
         try:
             found = []
             for what in ('windows', 'workspaces'):
-                out = subprocess.run(
-                    ['umbriel', what, '--json'],
-                    capture_output=True,
-                    timeout=remaining_timeout(dl, 'umbriel'),
-                    check=True,
-                ).stdout
+                out = bounded_output(['umbriel', what, '--json'],
+                                     remaining_timeout(dl, 'umbriel'))
                 data = json.loads(out)
                 found.append(data.get('data', data) if isinstance(data, dict) else data)
             return umbriel_desktop(*found, target=target)
