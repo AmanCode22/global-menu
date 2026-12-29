@@ -70,6 +70,7 @@ from providers import (
     EvidenceSnapshot,
     EvidenceState,
     NONE_PROVIDER,
+    ObjectLifetime,
     OperationKind,
     OutputPlacementEvidence,
     ProcessIdentityEvidence,
@@ -1756,11 +1757,24 @@ class GlobalMenuDaemon(object):
         self.pending = self.worker.submit(self._access, self.generation, self.target,
                                           None, payload)
 
+    @staticmethod
+    def _same_window(a, b):
+        """Compare window handles by verified ObjectLifetime when present, else identity."""
+        if a is None or b is None:
+            return False
+        if a is b:
+            return True
+        la = getattr(a, 'lifetime', None)
+        lb = getattr(b, 'lifetime', None)
+        if isinstance(la, ObjectLifetime) and isinstance(lb, ObjectLifetime):
+            return la.matches(lb)
+        return False
+
     def _guard(self, token, target, native_dispatch=False):
         require(token == self.generation, 'generation_changed')
         window = self.window
         live_window = self.wayland.focused_window()
-        require(window and window is live_window and not self._empty_workspace, 'window_changed')
+        require(window and self._same_window(window, live_window) and not self._empty_workspace, 'window_changed')
         win_life = getattr(window, 'lifetime', None)
         live_life = getattr(live_window, 'lifetime', None)
         if win_life is not None:
@@ -1778,7 +1792,7 @@ class GlobalMenuDaemon(object):
             name = comm(target[2])
             native_identity = bool(name and not name.startswith(
                 ('xwayland-satell', 'xdg-dbus-proxy')))
-        require(window.activated or native_identity, 'inactive')
+        require(live_window.activated or native_identity, 'inactive')
         try:
             live = focus()
         except Refused as exc:
@@ -1796,10 +1810,10 @@ class GlobalMenuDaemon(object):
             require(live[1] == target[1], 'app_changed')
             require(live[2:] == target[2:], 'process_changed')
         current = self.wayland.focused_window()
-        require(token == self.generation and window is self.window
-                and window is current and not self._empty_workspace
+        require(token == self.generation and self._same_window(window, self.window)
+                and self._same_window(window, current) and not self._empty_workspace
                 and (win_life is None or win_life.matches(current.lifetime))
-                and (window.activated or (native_identity and source == self.source_name)),
+                and (current.activated or (native_identity and source == self.source_name)),
                 'focus_changed')
 
     def _access(self, token, target, cache, entry):
@@ -2082,7 +2096,7 @@ class GlobalMenuDaemon(object):
                         require(self.wayland.window_action(action[1], expected=requested_window),
                                 'window_changed')
                         return False
-                require(self.window is requested_window and
+                require(self._same_window(self.window, requested_window) and
                         (requested_target is None or requested_target == self.target),
                         'window_changed')
                 self._guard(token, self.target,

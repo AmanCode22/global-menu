@@ -50,6 +50,7 @@ from providers import (
     LifetimeTable,
     MAX_IPC_BYTES,
     NiriAdapter,
+    ObjectLifetime,
     OutputPlacementEvidence,
     ProcessIdentityEvidence,
     ProviderId,
@@ -237,9 +238,11 @@ class WaylandBridge(object):
         self._globals = {}
         self._recover = {}
         self._recover_attempts = {}
+        self._manager_healthy_since = {}
+        self._manager_deadlines = {}
+        self._connection_healthy_since = None
         self._wlr_sync_id = None
         self._sync_deadline = None
-        self._manager_deadline = None
         self._next_id = 2
         self._initial_sync_id = None
         self._registry_id = None
@@ -268,15 +271,18 @@ class WaylandBridge(object):
         self._ext_ws = ExtWorkspaceTracker(
             lambda oid, op, payload=b'': self._send(oid, op, payload),
             self._alloc_id,
+            id_in_use=self._external_id_in_use_by_ws,
         )
         self._ext_list = ExtToplevelListTracker(
             lambda oid, op, payload=b'': self._send(oid, op, payload),
             self._alloc_id,
+            id_in_use=self._external_id_in_use_by_list,
         )
         self._topology_snapshot = self._ext_ws.snapshot
         self._toplevel_list_snapshot = self._ext_list.snapshot
 
         self._rfd, self._wfd = os.pipe()
+        self._pipe_lock = threading.Lock()
         # drain() is called from the GLib main loop and must never block:
         # a blocking read here would stall heartbeats and SIGTERM handling.
         os.set_blocking(self._rfd, False)
@@ -321,13 +327,37 @@ class WaylandBridge(object):
         if events and self.on_update:
             self.on_update()
 
-    def _retire_wlr(self, reason):
+    def _shared_reserved_ids(self):
+        return (0, 1, self._registry_id, self.manager_id,
+                self._initial_sync_id, self._wlr_sync_id, self._list_sync_id)
+
+    def _external_id_in_use_by_ws(self, oid):
+        return (oid in self._shared_reserved_ids()
+                or oid in self.toplevels
+                or self._ext_list.owns_object(oid))
+
+    def _external_id_in_use_by_list(self, oid):
+        return (oid in self._shared_reserved_ids()
+                or oid in self.toplevels
+                or self._ext_ws.owns_object(oid))
+
+    def _retire_wlr(self, reason, *, send_destroy=False):
+        old_global = self.manager_global
+        if send_destroy and self._sock is not None:
+            for tid in list(self.toplevels):
+                try:
+                    self._send(tid, REQ_DESTROY)
+                except WaylandError:
+                    break
         self._lifetimes.reset(self._epochs.next_epoch())
         self._pending.clear()
         self.toplevels.clear()
         self.focused_wid = self.manager_global = self.manager_id = None
         self.manager_version = 0
         self._wlr_sync_id = None
+        self._manager_deadlines.pop('wlr', None)
+        if old_global is not None:
+            self._manager_healthy_since.pop(old_global, None)
         self._health_state = EvidenceState.DISCONNECTED
         self._health_reason = reason
         self._last_health_ts = time.monotonic()
@@ -339,9 +369,12 @@ class WaylandBridge(object):
             self._globals.clear()
             self._recover.clear()
             self._recover_attempts.clear()
+            self._manager_healthy_since.clear()
+            self._manager_deadlines.clear()
+            self._connection_healthy_since = None
             self.protocols.clear()
             self._registry_id = self._list_sync_id = self._sync_deadline = None
-            self._initial_sync_id = self._manager_deadline = None
+            self._initial_sync_id = None
             self._initial_messages.clear()
             self._initial_buf = b''
             self._next_id = 2
@@ -396,17 +429,26 @@ class WaylandBridge(object):
             except OSError:
                 pass
         if self._thread is not None:
-            self._thread.join()
-            self._thread = None
-        elif sock is not None:
+            self._thread.join(timeout=1.5)
+            alive = self._thread.is_alive()
+            if not alive:
+                self._thread = None
+        else:
+            alive = False
+        if not alive and sock is not None:
             with self._lock:
                 if self._sock is sock:
                     self._sock = None
-                sock.close()
-        if self._rfd is not None:
-            os.close(self._rfd)
-            os.close(self._wfd)
-            self._rfd = self._wfd = None
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if not alive:
+            with self._pipe_lock:
+                if self._rfd is not None:
+                    os.close(self._rfd)
+                    os.close(self._wfd)
+                    self._rfd = self._wfd = None
 
     # ------------------------------------------------------------------ wire
 
@@ -490,7 +532,8 @@ class WaylandBridge(object):
             except Exception as exc:
                 self._log('wayland connection failed (%s)' % type(exc).__name__)
             finally:
-                if self._ready_since is not None and time.monotonic() - self._ready_since >= 30:
+                healthy_since = self._connection_healthy_since
+                if healthy_since is not None and time.monotonic() - healthy_since >= 30:
                     failures = 0
                 self._invalidate('socket_lost', notify_loss=self._ready_since is not None)
                 with self._lock:
@@ -512,9 +555,8 @@ class WaylandBridge(object):
             raise WaylandError('sync timeout')
         return remaining
 
-    def _manager_sync(self):
-        if self._manager_deadline is None:
-            self._manager_deadline = time.monotonic() + 5
+    def _manager_sync(self, role):
+        self._manager_deadlines[role] = time.monotonic() + 5
         return self._sync()
 
     def _sync(self):
@@ -581,6 +623,9 @@ class WaylandBridge(object):
             return
         if interface == EXT_WORKSPACE_MANAGER_IFACE:
             if self._ext_ws.bind_manager(reg_id, name, version):
+                self._manager_healthy_since.pop(name, None)
+                if self._running:
+                    self._manager_deadlines['ext_ws'] = time.monotonic() + 5
                 # Recreate bindings discarded by malformed output events.
                 for data in self._globals.values():
                     output, iface, ver = self._parse_args('usu', data)
@@ -590,7 +635,8 @@ class WaylandBridge(object):
             return
         if interface == EXT_TOPLEVEL_LIST_IFACE:
             if self._ext_list.bind_manager(reg_id, name, version):
-                self._list_sync_id = self._manager_sync() if self._running else None
+                self._manager_healthy_since.pop(name, None)
+                self._list_sync_id = self._manager_sync('ext_list') if self._running else None
                 self._log('bound %s v%d' % (EXT_TOPLEVEL_LIST_IFACE, self._ext_list.manager_version))
             return
         if interface != MANAGER_IFACE or self.manager_id is not None:
@@ -603,8 +649,9 @@ class WaylandBridge(object):
                    self._pack_uint(self.manager_version) + self._pack_uint(wid))
         self._send(reg_id, 0, payload)                        # registry.bind
         if self._running:
+            self._manager_healthy_since.pop(name, None)
             self._health_state = EvidenceState.UNKNOWN
-            self._wlr_sync_id = self._manager_sync()
+            self._wlr_sync_id = self._manager_sync('wlr')
         self._log('bound %s v%d' % (MANAGER_IFACE, self.manager_version))
 
     def _on_global_remove(self, payload):
@@ -612,18 +659,21 @@ class WaylandBridge(object):
         self._globals.pop(name, None)
         self._recover.pop(name, None)
         self._recover_attempts.pop(name, None)
+        self._manager_healthy_since.pop(name, None)
         if self.manager_global is not None and name == self.manager_global:
             self._enqueue('wlr_lost', 'toplevel_global_removed')
             return
         tl_result = self._ext_list.on_global_remove(name)
         if tl_result is not None:
             self._list_sync_id = None
+            self._manager_deadlines.pop('ext_list', None)
             self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
             self._enqueue('toplevel_list', tl_result)
             return
         result = self._ext_ws.on_global_remove(name)
         if result is not None:
             if result[1].disconnected:
+                self._manager_deadlines.pop('ext_ws', None)
                 self.protocols.pop(EXT_WORKSPACE_IFACE, None)
             self._enqueue('topology', result)
 
@@ -922,13 +972,10 @@ class WaylandBridge(object):
                         del self._recover[name]
                         with self._lock:
                             self._on_global(self._globals[name])
-                deadlines = list(self._recover.values())
-                if self._wlr_sync_id is None and self._list_sync_id is None:
-                    self._manager_deadline = None
-                elif self._manager_deadline is not None:
-                    if now >= self._manager_deadline:
-                        raise WaylandError('display sync timeout')
-                    deadlines.append(self._manager_deadline)
+                for role, deadline in list(self._manager_deadlines.items()):
+                    if now >= deadline:
+                        self._expire_manager(role)
+                deadlines = list(self._recover.values()) + list(self._manager_deadlines.values())
                 if deadlines:
                     timeout = max(0, min(deadlines) - time.monotonic())
                     if not select.select([self._sock], [], [], timeout)[0]:
@@ -943,6 +990,42 @@ class WaylandBridge(object):
                 with self._lock:
                     self._dispatch(*message)
 
+    def _expire_manager(self, role):
+        """Time out only the stalled manager without tearing down healthy siblings."""
+        with self._lock:
+            self._manager_deadlines.pop(role, None)
+            if role == 'wlr' and self._wlr_sync_id is not None:
+                name = self.manager_global
+                self._retry_manager(name)
+                self._retire_wlr('sync_timeout', send_destroy=True)
+                self._notify('lost', None)
+            elif role == 'ext_list' and self._list_sync_id is not None:
+                name = self._ext_list.manager_global
+                self._list_sync_id = None
+                result = self._ext_list.disconnect('sync_timeout', send_destroy=True)
+                self._retry_manager(name)
+                self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
+                self._notify('toplevel_list', result)
+            elif role == 'ext_ws' and self._ext_ws.bound and self._ext_ws.health_state is not EvidenceState.KNOWN:
+                name = self._ext_ws.manager_global
+                result = self._ext_ws.disconnect('sync_timeout', keep_outputs=True, send_destroy=True)
+                self._retry_manager(name)
+                self.protocols.pop(EXT_WORKSPACE_IFACE, None)
+                self._notify('topology', result)
+            self._update_connection_health()
+
+    def _update_connection_health(self):
+        any_healthy = (
+            (self.manager_id is not None and self._health_state is EvidenceState.KNOWN)
+            or (self._ext_list.bound and self._ext_list.health_state is EvidenceState.KNOWN)
+            or (self._ext_ws.bound and self._ext_ws.health_state is EvidenceState.KNOWN)
+        )
+        if any_healthy and self.state == 'ready':
+            if self._connection_healthy_since is None:
+                self._connection_healthy_since = time.monotonic()
+        else:
+            self._connection_healthy_since = None
+
     def _dispatch(self, obj_id, opcode, payload):
         if self._sync_deadline is not None:
             self._remaining()
@@ -956,21 +1039,31 @@ class WaylandBridge(object):
             self._sock.settimeout(None)
             self._ready_since = time.monotonic()
             self._transition('ready')
+            self._update_connection_health()
             self._enqueue('focus', None)
             return
         if obj_id == self._wlr_sync_id and opcode == 0:
             self._parse_args('u', payload)
             self._wlr_sync_id = None
+            self._manager_deadlines.pop('wlr', None)
             self._health_state = EvidenceState.KNOWN
             self._health_reason = ''
-            self._last_health_ts = self._last_wm_ts = time.monotonic()
+            now_ts = time.monotonic()
+            self._last_health_ts = self._last_wm_ts = now_ts
+            if self.manager_global is not None:
+                self._manager_healthy_since[self.manager_global] = now_ts
+            self._update_connection_health()
             self._epochs.next_revision()
             self._enqueue('focus', None)
             return
         if self._list_sync_id is not None and obj_id == self._list_sync_id and opcode == 0:
             self._parse_args('u', payload)
             self._list_sync_id = None
+            self._manager_deadlines.pop('ext_list', None)
             synced = self._ext_list.mark_synced()
+            if self._ext_list.manager_global is not None and self._ext_list.health_state is EvidenceState.KNOWN:
+                self._manager_healthy_since[self._ext_list.manager_global] = time.monotonic()
+            self._update_connection_health()
             if synced is not None:
                 self._enqueue('toplevel_list', synced)
             return
@@ -985,8 +1078,15 @@ class WaylandBridge(object):
             result = self._ext_ws.dispatch(obj_id, opcode, payload)
             if result is not None:
                 if result[1].disconnected:
+                    self._manager_deadlines.pop('ext_ws', None)
                     self._retry_manager(name)
                     self.protocols.pop(EXT_WORKSPACE_IFACE, None)
+                    self._update_connection_health()
+                elif result[0].health.state is EvidenceState.KNOWN:
+                    self._manager_deadlines.pop('ext_ws', None)
+                    if name is not None and name not in self._manager_healthy_since:
+                        self._manager_healthy_since[name] = time.monotonic()
+                    self._update_connection_health()
                 self._enqueue('topology', result)
             return
         if self._ext_list.owns_object(obj_id):
@@ -994,9 +1094,11 @@ class WaylandBridge(object):
             result = self._ext_list.dispatch(obj_id, opcode, payload)
             if result is not None:
                 if result[1].disconnected:
+                    self._manager_deadlines.pop('ext_list', None)
                     self._retry_manager(name)
                     self._list_sync_id = None
                     self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
+                    self._update_connection_health()
                 self._enqueue('toplevel_list', result)
             return
         if obj_id == self.manager_id:
@@ -1056,35 +1158,38 @@ class WaylandBridge(object):
                 staged['_focus_changed'] = True
                 self._epochs.next_revision()
         elif opcode == H_DONE:
-            # Publish staged properties coherently only on H_DONE with
-            # independent per-evidence observation timestamps.
+            # Copy-on-write immutable Toplevel snapshot; never mutate in place.
+            # Preserve per-evidence observation timestamps on empty commits.
             staged = self._pending.pop(obj_id, {})
             was_activated = win.activated
             was_app_id = win.app_id
             was_state = (win.maximized, win.minimized, win.fullscreen)
             staged.pop('_focus_changed', None)
             revoked = staged.pop('_revoked', False)
+            if not staged and win.observed_ts > 0 and not revoked:
+                return
+            next_win = copy(win)
             for attr, val in staged.items():
-                setattr(win, attr, val)
+                setattr(next_win, attr, val)
             _ep, rev = self._epochs.next_revision()
             now_ts = time.monotonic()
-            win.observed_ts = now_ts
-            win.wm_rev = rev
-            if win.app_id != was_app_id or ('app_id' in staged and win.identity_ts == 0.0):
-                win.identity_ts = now_ts
-            if win.activated != was_activated or ('activated' in staged and win.activation_ts == 0.0):
-                win.activation_ts = now_ts
-                win.activation_rev = rev
-            elif win.activation_rev == 0:
-                win.activation_rev = rev
-            if (win.maximized, win.minimized, win.fullscreen) != was_state or win.state_ts == 0.0:
-                win.state_ts = now_ts
+            next_win.observed_ts = now_ts
+            next_win.wm_rev = rev
+            if next_win.app_id != was_app_id or ('app_id' in staged and next_win.identity_ts == 0.0):
+                next_win.identity_ts = now_ts
+            if next_win.activated != was_activated or ('activated' in staged and next_win.activation_ts == 0.0):
+                next_win.activation_ts = now_ts
+                next_win.activation_rev = rev
+            elif next_win.activation_rev == 0:
+                next_win.activation_rev = rev
+            if (next_win.maximized, next_win.minimized, next_win.fullscreen) != was_state or next_win.state_ts == 0.0:
+                next_win.state_ts = now_ts
+            self.toplevels[obj_id] = next_win
             self._last_snapshot_ts = now_ts
-            self._last_health_ts = now_ts
-            if (revoked or win.app_id != was_app_id) and self.focused_wid == obj_id:
+            if (revoked or next_win.app_id != was_app_id) and self.focused_wid == obj_id:
                 self._enqueue('focus', None)
-            if win.activated and (not was_activated or self.focused_wid != win.wid):
-                self._maybe_focus(win)
+            if next_win.activated and (not was_activated or self.focused_wid != next_win.wid):
+                self._maybe_focus(next_win)
             self._enqueue('update', None)
         elif opcode == H_CLOSED:
             # Immediately invalidate and retire handle on closure; never wait for H_DONE.
@@ -1129,19 +1234,23 @@ class WaylandBridge(object):
     def _retry_manager(self, name):
         if name in self._globals:
             now = time.monotonic()
-            attempt, last_failure = self._recover_attempts.get(name, (0, 0.0))
-            if now - last_failure > 30:
+            healthy_since = self._manager_healthy_since.pop(name, None)
+            attempt, _last_failure = self._recover_attempts.get(name, (0, 0.0))
+            # Reset backoff ONLY after actual synchronized healthy uptime >= 30s.
+            if healthy_since is not None and now - healthy_since >= 30.0:
                 attempt = 0
             delay = min(8.0, .25 * 2 ** min(attempt, 5)) * random.uniform(.75, 1.)
             self._recover_attempts[name] = (attempt + 1, now)
             self._recover[name] = now + delay
+            self._update_connection_health()
 
     def _enqueue(self, kind, payload):
         if kind == 'lost':
             self._invalidate(payload or 'socket_lost')
             return
         if kind == 'wlr_lost':
-            self._retire_wlr(payload)
+            self._retire_wlr(payload, send_destroy=True)
+            self._update_connection_health()
             kind = 'lost'
         self._notify(kind, payload)
 
@@ -1151,15 +1260,34 @@ class WaylandBridge(object):
         elif kind == 'toplevel_list':
             self._toplevel_list_snapshot = payload[0]
         with self._queue_lock:
-            if len(self._queue) >= 512:
-                raise WaylandError('notification overflow')
-            if kind in ('update', 'focus') and any(k == kind for _, k, _ in self._queue):
-                return
+            if kind in ('update', 'focus'):
+                if any(k == kind for _, k, _ in self._queue):
+                    return
+            elif kind in ('topology', 'toplevel_list') and not payload[1].disconnected:
+                # Coalesce intermediate non-disconnect snapshots so bursts never
+                # tear down a healthy Wayland connection.
+                for idx in range(len(self._queue) - 1, -1, -1):
+                    ep, k, pl = self._queue[idx]
+                    if ep == self.connection_epoch and k == kind and not pl[1].disconnected:
+                        self._queue[idx] = (self.connection_epoch, kind, payload)
+                        return
+            if len(self._queue) >= 128:
+                # Drop oldest non-loss entry to stay strictly bounded.
+                drop = next((i for i, (_, k, pl) in enumerate(self._queue)
+                             if k != 'lost' and not (k in ('topology', 'toplevel_list') and pl[1].disconnected)),
+                            None)
+                if drop is not None:
+                    del self._queue[drop]
+                else:
+                    return
             self._queue.append((self.connection_epoch, kind, payload))
-        try:
-            os.write(self._wfd, b'\x01')
-        except OSError:
-            pass
+        with self._pipe_lock:
+            if self._wfd is None:
+                return
+            try:
+                os.write(self._wfd, b'\x01')
+            except OSError:
+                pass
 
     # ------------------------------------------------------ window actions
 
@@ -1196,17 +1324,16 @@ class WaylandBridge(object):
             return self._window_action(action, expected, pinned)
 
     def _window_action(self, action, expected, pinned):
-        def _same_lifetime(live, ref):
+        def _same_ref(live, ref):
             ref_life = getattr(ref, 'lifetime', None)
-            if ref_life is None:
-                return True
+            if not isinstance(ref_life, ObjectLifetime):
+                return live is ref
             live_life = getattr(live, 'lifetime', None)
-            return live_life is not None and live_life.matches(ref_life)
+            return isinstance(live_life, ObjectLifetime) and live_life.matches(ref_life)
 
         if expected is not None:
             win = self.focused_window()
-            if (action not in ('maximize', 'minimize') or win is not expected
-                    or not _same_lifetime(win, expected)
+            if (action not in ('maximize', 'minimize') or not _same_ref(win, expected)
                     or not win.activated or self.toplevels.get(win.wid) is not win):
                 return False
             # Preserve Phase 6's pinned reversible action path.
@@ -1223,8 +1350,7 @@ class WaylandBridge(object):
             return restored
         win = self.focused_window()
         if win is None or (pinned is not None and
-                           (win is not pinned or not _same_lifetime(win, pinned)
-                            or not win.activated)):
+                           (not _same_ref(win, pinned) or not win.activated)):
             return False
         wid = win.wid
         if self.umbriel:
@@ -1267,7 +1393,7 @@ class WaylandBridge(object):
             if self.manager_version >= 2:
                 self._send(wid, REQ_UNSET_FULLSCREEN)
         elif action == 'close':
-            if (pinned is not win or self.toplevels.get(wid) is not win
+            if (not _same_ref(win, pinned) or self.toplevels.get(wid) is not win
                     or not self._lifetimes.is_live(win.lifetime)):
                 return False
             return self._send(wid, REQ_CLOSE)

@@ -94,10 +94,11 @@ class _StagedToplevel:
 class ExtToplevelListTracker:
     """Stateful wire decoder for ext_foreign_toplevel_list_v1."""
 
-    def __init__(self, send, alloc_id, clock=time.monotonic):
+    def __init__(self, send, alloc_id, clock=time.monotonic, id_in_use=None):
         self._send = send
         self._alloc_id = alloc_id
         self._clock = clock
+        self._id_in_use = id_in_use
 
         self._epochs = EpochTracker(initial_epoch=1)
         self._lifetimes = LifetimeTable('ext-foreign-toplevel-list', epoch=self._epochs.epoch)
@@ -246,7 +247,8 @@ class ExtToplevelListTracker:
     def _dispatch_manager(self, opcode, payload):
         if opcode == LIST_TOPLEVEL:
             (hid,) = parse_wl_args('n', payload)
-            if hid == 0:
+            if (hid in (0, 1, self.manager_id)
+                    or (self._id_in_use is not None and self._id_in_use(hid))):
                 raise ValueError('invalid_object_id')
             if hid not in self._handles and len(self._handles) >= MAX_TOPLEVELS:
                 raise ValueError('toplevel_limit_exceeded')
@@ -294,6 +296,11 @@ class ExtToplevelListTracker:
             return None
         if opcode == TL_DONE:
             was_committed = handle.committed
+            dirty = (handle.pending_identifier is not None
+                     or handle.pending_app_id is not None
+                     or handle.pending_title is not None)
+            if not dirty and was_committed:
+                return None
             if handle.pending_identifier is not None:
                 handle.identifier = handle.pending_identifier
                 handle.pending_identifier = None

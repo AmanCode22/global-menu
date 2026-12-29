@@ -207,10 +207,11 @@ class ExtWorkspaceTracker:
     machine runs identically over a live Wayland socket or fake wire fixtures.
     """
 
-    def __init__(self, send, alloc_id, clock=time.monotonic):
+    def __init__(self, send, alloc_id, clock=time.monotonic, id_in_use=None):
         self._send = send
         self._alloc_id = alloc_id
         self._clock = clock
+        self._id_in_use = id_in_use
 
         self._epochs = EpochTracker(initial_epoch=1)
         self._group_lifetimes = LifetimeTable('ext-workspace-group', epoch=self._epochs.epoch)
@@ -304,7 +305,7 @@ class ExtWorkspaceTracker:
         """Handle wl_registry.global_remove(name). Returns (snapshot, delta) or None."""
         gname = int(global_name)
         if self.manager_global is not None and gname == self.manager_global:
-            return self.disconnect('global_removed', keep_outputs=True)
+            return self.disconnect('global_removed', keep_outputs=True, send_destroy=True)
         oid = self._output_globals.pop(gname, None)
         if oid is None:
             return None
@@ -327,8 +328,18 @@ class ExtWorkspaceTracker:
             self._stopped = True
             self._send(self.manager_id, WS_MGR_REQ_STOP, b'')
 
-    def disconnect(self, reason='disconnected', *, keep_outputs=False):
+    def disconnect(self, reason='disconnected', *, keep_outputs=False,
+                   send_destroy=False, release_outputs=False):
         """Immediately retire all live objects, bump epoch, and publish DISCONNECTED."""
+        if send_destroy:
+            for gid in list(self._groups):
+                self._send(gid, WS_GRP_REQ_DESTROY, b'')
+            for wid in list(self._workspaces):
+                self._send(wid, WS_REQ_DESTROY, b'')
+        if release_outputs and not keep_outputs:
+            for oid, out in list(self._outputs.items()):
+                if out.version >= 3:
+                    self._send(oid, OUT_REQ_RELEASE, b'')
         self.manager_global = None
         self.manager_id = None
         self.manager_version = 0
@@ -394,13 +405,20 @@ class ExtWorkspaceTracker:
         except (ValueError, struct.error) as exc:
             msg = str(exc)
             reason = msg if msg == 'invalid_object_id' else 'malformed_event'
-            return self.disconnect(reason)
+            return self.disconnect(reason, keep_outputs=True, send_destroy=True)
         return None
+
+    def _external_id_in_use(self, oid):
+        if oid in (0, 1, self.manager_id) or oid in self._outputs:
+            return True
+        if self._id_in_use is not None and self._id_in_use(oid):
+            return True
+        return False
 
     def _dispatch_manager(self, opcode, payload):
         if opcode == WS_MGR_WORKSPACE_GROUP:
             (gid,) = parse_wl_args('n', payload)
-            if gid == 0:
+            if self._external_id_in_use(gid) or gid in self._workspaces:
                 raise ValueError('invalid_object_id')
             if gid not in self._groups and len(self._groups) >= MAX_GROUPS:
                 raise ValueError('workspace group limit exceeded')
@@ -416,7 +434,7 @@ class ExtWorkspaceTracker:
             return None
         if opcode == WS_MGR_WORKSPACE:
             (wid,) = parse_wl_args('n', payload)
-            if wid == 0:
+            if self._external_id_in_use(wid) or wid in self._groups:
                 raise ValueError('invalid_object_id')
             if wid not in self._workspaces and len(self._workspaces) >= MAX_WORKSPACES:
                 raise ValueError('workspace limit exceeded')
@@ -431,7 +449,7 @@ class ExtWorkspaceTracker:
         if opcode == WS_MGR_DONE:
             return self._commit()
         if opcode == WS_MGR_FINISHED:
-            return self.disconnect('manager_finished', keep_outputs=True)
+            return self.disconnect('manager_finished', keep_outputs=True, send_destroy=True)
         return None
 
     def _dispatch_group(self, group, opcode, payload):
