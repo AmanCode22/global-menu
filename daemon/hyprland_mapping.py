@@ -17,12 +17,13 @@ disconnected. Resolved mappings are scoped strictly to live ObjectLifetimes
 and the current manager/connection epoch.
 """
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import struct
 import time
 
 from ext_workspace import parse_wl_args
-from providers import EpochTracker, EvidenceState, ObjectLifetime
+from providers import DEFAULT_SNAPSHOT_MAX_AGE_SEC, EpochTracker, EvidenceState, ObjectLifetime
 
 HYPR_MAP_MANAGER_IFACE = 'hyprland_toplevel_mapping_manager_v1'
 HYPR_MAP_VERSION = 1
@@ -42,6 +43,7 @@ HYPR_HANDLE_FAILED = 1
 MAX_PENDING_MAPPINGS = 1024
 MAX_RESOLVED_MAPPINGS = 2048
 MAX_RETIRED_HANDLES = 512
+DEFAULT_MAPPING_TIMEOUT_SEC = 5.0
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,23 @@ class HyprlandMappingSnapshot:
     connected: bool
     state: EvidenceState
     mappings: tuple = ()
+    pending_count: int = 0
+    conflicted_count: int = 0
     reason: str = ''
+    live_revision: Callable[[int, int], bool] | None = field(default=None, repr=False, compare=False)
+
+    def is_fresh(self, rec=None, now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+        if not self.connected or self.state is not EvidenceState.KNOWN:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        ts = rec.timestamp if rec is not None else (
+            min((m.timestamp for m in self.mappings if m.timestamp > 0), default=0.0)
+        )
+        if ts <= 0 or (current - ts) < -0.001:
+            return False
+        if self.live_revision is not None:
+            return self.live_revision(self.epoch, self.revision)
+        return (current - ts) <= max_age
 
     def by_lifetime(self, lifetime):
         for rec in self.mappings:
@@ -76,23 +94,26 @@ class HyprlandMappingSnapshot:
 
 
 class _PendingMapping:
-    __slots__ = ('hid', 'source_kind', 'lifetime', 'requested_ts')
+    __slots__ = ('hid', 'source_kind', 'lifetime', 'requested_ts', 'deadline')
 
-    def __init__(self, hid, source_kind, lifetime, requested_ts):
+    def __init__(self, hid, source_kind, lifetime, requested_ts, deadline):
         self.hid = hid
         self.source_kind = source_kind
         self.lifetime = lifetime
         self.requested_ts = requested_ts
+        self.deadline = deadline
 
 
 class HyprlandToplevelMappingTracker:
     """Stateful wire decoder for hyprland-toplevel-mapping-v1."""
 
-    def __init__(self, send, alloc_id, clock=time.monotonic, id_in_use=None):
+    def __init__(self, send, alloc_id, clock=time.monotonic, id_in_use=None,
+                 mapping_timeout=DEFAULT_MAPPING_TIMEOUT_SEC):
         self._send = send
         self._alloc_id = alloc_id
         self._clock = clock
         self._id_in_use = id_in_use
+        self._mapping_timeout = float(mapping_timeout)
 
         self._epochs = EpochTracker(initial_epoch=1)
         self.manager_global = None
@@ -105,6 +126,7 @@ class HyprlandToplevelMappingTracker:
         self._pending_by_life = {}  # (source_kind, lifetime) -> mapping handle oid
         self._by_life = {}       # (source_kind, lifetime) -> HyprlandMappingRecord
         self._by_addr = {}       # (source_kind, address) -> HyprlandMappingRecord
+        self._conflicted_addrs = {}  # (source_kind, address) -> set[ObjectLifetime]
         self._retired_handles = OrderedDict()  # retired handle oid -> True
 
     @property
@@ -122,7 +144,30 @@ class HyprlandToplevelMappingTracker:
     def owns_object(self, obj_id):
         return obj_id == self.manager_id or obj_id in self._pending
 
-    def snapshot(self):
+    def next_deadline(self):
+        if not self._pending:
+            return None
+        return min(p.deadline for p in self._pending.values())
+
+    def expire_pending(self, now=None):
+        """Cancel and destroy mapping requests that exceeded their deadline."""
+        if not self._pending:
+            return 0
+        current = float(self._clock()) if now is None else float(now)
+        expired = [hid for hid, pend in list(self._pending.items()) if pend.deadline <= current]
+        for hid in expired:
+            pend = self._pending.pop(hid, None)
+            if pend is None:
+                continue
+            self._pending_by_life.pop((pend.source_kind, pend.lifetime), None)
+            self._remember_retired(hid)
+            self._send(hid, HYPR_HANDLE_REQ_DESTROY, b'')
+        if expired:
+            self._health_reason = 'mapping_timeout'
+            self._epochs.next_revision()
+        return len(expired)
+
+    def snapshot(self, *, live_revision=None):
         connected = self.manager_id is not None and self._health_state is EvidenceState.KNOWN
         return HyprlandMappingSnapshot(
             epoch=self._epochs.epoch,
@@ -130,7 +175,10 @@ class HyprlandToplevelMappingTracker:
             connected=connected,
             state=self._health_state if self.manager_id is not None else EvidenceState.DISCONNECTED,
             mappings=tuple(self._by_life.values()),
+            pending_count=len(self._pending),
+            conflicted_count=len(self._conflicted_addrs),
             reason=self._health_reason,
+            live_revision=live_revision,
         )
 
     # ------------------------------------------------------------ registry
@@ -186,7 +234,9 @@ class HyprlandToplevelMappingTracker:
         payload = struct.pack('<II', hid, toplevel_oid)
         if not self._send(self.manager_id, opcode, payload):
             return False
-        self._pending[hid] = _PendingMapping(hid, source_kind, lifetime, float(self._clock()))
+        now_ts = float(self._clock())
+        self._pending[hid] = _PendingMapping(
+            hid, source_kind, lifetime, now_ts, now_ts + self._mapping_timeout)
         self._pending_by_life[key] = hid
         return True
 
@@ -209,6 +259,16 @@ class HyprlandToplevelMappingTracker:
                 if owner is not None and owner.protocol_lifetime.matches(lifetime):
                     self._by_addr.pop((source_kind, rec.address), None)
                 changed = True
+            # Clear conflict tracking only once ALL conflicting claimants retire.
+            for addr_key in list(self._conflicted_addrs):
+                if addr_key[0] != source_kind:
+                    continue
+                claimants = self._conflicted_addrs[addr_key]
+                if lifetime in claimants:
+                    claimants.discard(lifetime)
+                    changed = True
+                    if not claimants:
+                        self._conflicted_addrs.pop(addr_key, None)
         if changed:
             self._epochs.next_revision()
         return changed
@@ -260,6 +320,7 @@ class HyprlandToplevelMappingTracker:
         self._pending_by_life.clear()
         self._by_life.clear()
         self._by_addr.clear()
+        self._conflicted_addrs.clear()
         self._retired_handles.clear()
         self._epochs.next_epoch()
         self._health_state = EvidenceState.DISCONNECTED
@@ -290,11 +351,20 @@ class HyprlandToplevelMappingTracker:
                 self._send(obj_id, HYPR_HANDLE_REQ_DESTROY, b'')
                 if address == 0:
                     return None
-                existing = self._by_addr.get((pend.source_kind, address))
+                addr_key = (pend.source_kind, address)
+                # Once an address is contested by multiple live handles, keep it
+                # unusable until every conflicting claimant retires.
+                if addr_key in self._conflicted_addrs:
+                    self._conflicted_addrs[addr_key].add(pend.lifetime)
+                    self._health_reason = 'address_conflict'
+                    self._epochs.next_revision()
+                    return None
+                existing = self._by_addr.get(addr_key)
                 if existing is not None and not existing.protocol_lifetime.matches(pend.lifetime):
-                    # Conflicting live handles claiming the same 64-bit address fail closed.
                     self._by_life.pop((pend.source_kind, existing.protocol_lifetime), None)
-                    self._by_addr.pop((pend.source_kind, address), None)
+                    self._by_addr.pop(addr_key, None)
+                    self._conflicted_addrs[addr_key] = {existing.protocol_lifetime, pend.lifetime}
+                    self._health_reason = 'address_conflict'
                     self._epochs.next_revision()
                     return None
                 if len(self._by_life) >= MAX_RESOLVED_MAPPINGS:
@@ -307,7 +377,9 @@ class HyprlandToplevelMappingTracker:
                     timestamp=float(self._clock()),
                 )
                 self._by_life[(pend.source_kind, pend.lifetime)] = rec
-                self._by_addr[(pend.source_kind, address)] = rec
+                self._by_addr[addr_key] = rec
+                if not self._conflicted_addrs:
+                    self._health_reason = ''
                 self._epochs.next_revision()
                 return rec
             if opcode == HYPR_HANDLE_FAILED:

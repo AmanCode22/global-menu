@@ -840,7 +840,20 @@ class WaylandBridge(object):
     def hyprland_mappings(self):
         """Return immutable snapshot of verified Hyprland toplevel mappings."""
         with self._lock:
-            return self._hypr_map.snapshot()
+            connection = self.connection_epoch
+            snap = self._hypr_map.snapshot()
+            if not self._running or self.state != 'ready' or not snap.connected:
+                return snap
+
+            def current(epoch, revision):
+                with self._lock:
+                    return (not self._stop.is_set() and self._running and self.state == 'ready'
+                            and self.connection_epoch == connection and self._hypr_map.bound
+                            and self._hypr_map.health_state is EvidenceState.KNOWN
+                            and self._hypr_map.epoch == epoch
+                            and self._hypr_map.snapshot().revision == revision)
+
+            return self._hypr_map.snapshot(live_revision=current)
 
     def capabilities(self):
         """Explicit protocol-first capability report for the active session."""
@@ -861,6 +874,10 @@ class WaylandBridge(object):
                 'extWorkspace': EXT_WORKSPACE_IFACE in protos,
                 'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
                 'hyprlandToplevelMapping': self._hypr_map.bound,
+                'hyprlandMappingHealth': self._hypr_map.health_state.value,
+                'hyprlandMappingEpoch': self._hypr_map.epoch,
+                'hyprlandMappingPending': len(self._hypr_map._pending),
+                'hyprlandMappingConflicts': len(self._hypr_map._conflicted_addrs),
                 'toplevelList': tl_known,
                 'toplevelListInitialComplete': bool(tl_snap.initial_complete),
                 'toplevelListHealth': tl_snap.health.state.value,
@@ -1076,7 +1093,12 @@ class WaylandBridge(object):
                 for role, deadline in list(self._manager_deadlines.items()):
                     if now >= deadline:
                         self._expire_manager(role)
+                with self._lock:
+                    self._hypr_map.expire_pending(now)
+                    hypr_deadline = self._hypr_map.next_deadline()
                 deadlines = list(self._recover.values()) + list(self._manager_deadlines.values())
+                if hypr_deadline is not None:
+                    deadlines.append(hypr_deadline)
                 if deadlines:
                     timeout = max(0, min(deadlines) - time.monotonic())
                     if not select.select([self._sock], [], [], timeout)[0]:

@@ -1547,7 +1547,10 @@ def hyprland_window_associations(mapping_snapshot, clients, *, adapter_epoch,
     for rec in mapping_snapshot.mappings:
         if rec.address <= 0 or rec.address in ambiguous or rec.address not in by_addr:
             continue
-        if rec.timestamp <= 0 or (current - rec.timestamp) < -0.001 or (current - rec.timestamp) > max_age:
+        if hasattr(mapping_snapshot, 'is_fresh'):
+            if not mapping_snapshot.is_fresh(rec, now=current, max_age=max_age):
+                continue
+        elif rec.timestamp <= 0 or (current - rec.timestamp) < -0.001 or (current - rec.timestamp) > max_age:
             continue
         row = by_addr[rec.address]
         pid = row.get('pid') if type(row.get('pid')) is int and row.get('pid') > 0 else None
