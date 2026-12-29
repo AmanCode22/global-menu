@@ -419,6 +419,26 @@ def lifecycle(data):
                     until(lambda: log.exists() and 'debug_started' in log.read_text())
                 else:
                     assert log.read_text().count('"startup"') == i
+                # Phase 7D.6.1: without compositor PID proof, automatic probe must
+                # NOT implicitly adopt an unverified exporter. Use explicit Level C
+                # discovery + selection to exercise real GetLayout calls across cycles.
+                state = {'id': None, 'disc': False, 'sel': False}
+                def find_and_select():
+                    while select.select([child.stdout], [], [], 0.02)[0]:
+                        msg = json.loads(child.stdout.readline())
+                        if msg.get('type') == 'menu':
+                            state['id'] = msg.get('id', state['id'])
+                            if not state['disc'] and state['id'] is not None:
+                                state['disc'] = True
+                                post(hello, cmd='discoverExporters', id=state['id'])
+                        elif msg.get('type') == 'exporters' and msg.get('done'):
+                            cands = msg.get('candidates') or []
+                            if cands and not state['sel'] and state['id'] is not None:
+                                state['sel'] = True
+                                post(hello, cmd='selectExporter', id=state['id'],
+                                     scan=msg['scan'], exporter=cands[0]['id'])
+                    return state['sel']
+                until(find_and_select, 6)
                 until(lambda: menu.calls > count)
                 for _ in range(5):
                     count = menu.calls
