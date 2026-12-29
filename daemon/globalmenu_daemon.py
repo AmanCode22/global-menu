@@ -84,6 +84,7 @@ from providers import (
     niri_toplevel_associations,
     reconcile_all,
     reconcile_evidence,
+    sway_toplevel_associations,
 )
 from hudsearch import HudIndex                       # noqa: E402
 from fallback import FallbackMenu                 # noqa: E402
@@ -339,6 +340,7 @@ class GlobalMenuDaemon(object):
         self._workspaces = {}
         self._niri_windows = {}
         self._niri_focused_id = None
+        self._sway_associations = ()
         self._focused_space = None
         self._workspace_watch = 0
         self._workspace_timeout = self._workspace_retry = 0
@@ -893,8 +895,10 @@ class GlobalMenuDaemon(object):
         """
         if not self._ready or self._stopping:
             return
-        if delta.disconnected and not (self.wayland and self.wayland.has_toplevels()):
-            self.last_evidence = None
+        if delta.disconnected:
+            self._sway_associations = ()
+            if not (self.wayland and self.wayland.has_toplevels()):
+                self.last_evidence = None
 
     def _refresh_workspace_sample(self):
         # Phase 6's ordered workspace event stream wins when available.
@@ -1471,14 +1475,42 @@ class GlobalMenuDaemon(object):
                 return assoc.to_identity_binding(tgt[3])
         return None
 
+    def _refresh_sway_associations(self, tree, now=None):
+        """Extract exact Sway foreign_toplevel_identifier associations from a
+        GET_TREE snapshot already fetched on demand. Never polls periodically."""
+        bridge = self.wayland
+        if bridge is None or not hasattr(bridge, 'toplevel_list'):
+            self._sway_associations = ()
+            return ()
+        self._sway_associations = sway_toplevel_associations(
+            bridge.toplevel_list(),
+            tree,
+            adapter_epoch=getattr(self, '_workspace_epoch', 1),
+            now=now,
+        )
+        return self._sway_associations
+
+    def _sway_ext_binding(self, target=None):
+        tgt = self.target if target is None else target
+        if not tgt or len(tgt) != 4 or not tgt[3] or not self._sway_associations:
+            return None
+        for assoc in self._sway_associations:
+            if (assoc.adapter_window_id == tgt[0]
+                    and assoc.pid == tgt[2]
+                    and (not assoc.app_id or assoc.app_id == tgt[1])):
+                return assoc.to_identity_binding(tgt[3])
+        return None
+
     def reconciled_view(self, now=None):
         """Return the unified immutable ReconciledProviderView across all sources."""
         bridge = self.wayland
         wlr = self.evidence_snapshot(now=now)
         tl = bridge.toplevel_list() if (bridge is not None and hasattr(bridge, 'toplevel_list')) else None
         ws = bridge.workspace_topology() if (bridge is not None and hasattr(bridge, 'workspace_topology')) else None
-        assocs = self._niri_ext_associations(now=now)
-        ext_binding = self._verified_ext_binding(now=now) or self._hyprland_wlr_binding(now=now)
+        assocs = self._niri_ext_associations(now=now) or self._sway_associations
+        ext_binding = (self._verified_ext_binding(now=now)
+                       or self._hyprland_wlr_binding(now=now)
+                       or self._sway_ext_binding())
         return reconcile_all(
             wlr, toplevel_list=tl, workspace_topology=ws,
             toplevel_associations=assocs, verified_binding=ext_binding, now=now,
@@ -1538,6 +1570,7 @@ class GlobalMenuDaemon(object):
         self.reader = None
         self.target = None
         self._target_observed_at = 0.0
+        self._sway_associations = ()
         self.status = ''
         self.window = self.wayland.focused_window() if self.wayland and not empty else None
         self.app_id, self.app_title = ((self.window.app_id, self.window.title)
