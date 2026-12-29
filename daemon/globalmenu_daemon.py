@@ -70,6 +70,7 @@ from providers import (
     ConnectionHealth,
     EvidenceSnapshot,
     EvidenceState,
+    IdentityBinding,
     NONE_PROVIDER,
     ObjectLifetime,
     OperationKind,
@@ -1402,7 +1403,43 @@ class GlobalMenuDaemon(object):
             window_management=WindowManagementEvidence(EvidenceState.UNSUPPORTED, a_provider, a_epoch, a_rev, adap_ts),
             source_health=((a_provider.name, a_epoch, adap_health),),
         )
-        return reconcile_evidence(proto, adap, now=now)
+        binding = self._hyprland_wlr_binding(adapter_name=a_name, now=now)
+        return reconcile_evidence(proto, adap, binding=binding, now=now)
+
+    def _hyprland_wlr_binding(self, adapter_name=None, now=None):
+        """Construct a trustworthy WLR <-> Hyprland IPC binding ONLY from
+        a live, non-conflicted hyprland-toplevel-mapping-v1 64-bit address."""
+        bridge = self.wayland
+        if bridge is None or not hasattr(bridge, 'hyprland_mappings'):
+            return None
+        a_name = adapter_name or getattr(bridge, 'workspace_provider', None)
+        if a_name != 'hyprland':
+            return None
+        if not self.window or not self.target or len(self.target) != 4 or not self.target[3]:
+            return None
+        win_life = getattr(self.window, 'lifetime', None)
+        if not isinstance(win_life, ObjectLifetime):
+            return None
+        snap = bridge.hyprland_mappings()
+        if (snap is None or not getattr(snap, 'connected', False)
+                or getattr(snap, 'state', None) is not EvidenceState.KNOWN
+                or getattr(snap, 'conflicted_count', 0) > 0):
+            return None
+        rec = snap.by_lifetime(win_life)
+        if rec is None or not snap.is_fresh(rec, now=now):
+            return None
+        if type(self.target[0]) is not int or rec.address != self.target[0] or rec.address <= 0:
+            return None
+        binding = IdentityBinding(
+            protocol_lifetime=win_life,
+            adapter_provider='hyprland',
+            adapter_epoch=getattr(self, '_workspace_epoch', 1),
+            adapter_window_id=rec.address,
+            pid=self.target[2],
+            start_time=self.target[3],
+            method='hyprland_toplevel_mapping_v1',
+        )
+        return binding if binding.is_trustworthy() else None
 
     def _niri_ext_associations(self, now=None):
         """Return exact ext-foreign-toplevel <-> Niri EventStream associations.
@@ -1441,7 +1478,7 @@ class GlobalMenuDaemon(object):
         tl = bridge.toplevel_list() if (bridge is not None and hasattr(bridge, 'toplevel_list')) else None
         ws = bridge.workspace_topology() if (bridge is not None and hasattr(bridge, 'workspace_topology')) else None
         assocs = self._niri_ext_associations(now=now)
-        ext_binding = self._verified_ext_binding(now=now)
+        ext_binding = self._verified_ext_binding(now=now) or self._hyprland_wlr_binding(now=now)
         return reconcile_all(
             wlr, toplevel_list=tl, workspace_topology=ws,
             toplevel_associations=assocs, verified_binding=ext_binding, now=now,
