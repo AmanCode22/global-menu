@@ -78,6 +78,40 @@ class Menu(dbus.service.Object):
         return 1, (0, {}, [leaf])
 
 
+def shared_zero_id():
+    """Use three private bus identities, including an unrelated sender."""
+    local, first, second, stranger = bus(), bus(), bus(), bus()
+    registrar = Registrar(local)
+
+    def call(sender, method, *args):
+        obj = sender.get_object(REGISTRAR_NAME, REGISTRAR_PATH, introspect=False)
+        replies = []
+        getattr(obj, method)(dbus.UInt32(0), *args, dbus_interface=REGISTRAR_NAME,
+                             reply_handler=lambda: replies.append(True),
+                             error_handler=lambda e: replies.append(e))
+        until(lambda: replies)
+        assert replies == [True], replies
+
+    try:
+        registrar.start()
+        assert registrar.owned
+        call(first, 'RegisterWindow', dbus.ObjectPath('/first'))
+        call(second, 'RegisterWindow', dbus.ObjectPath('/second'))
+        assert 0 not in registrar.registrations
+        call(stranger, 'UnregisterWindow')
+        assert 0 not in registrar.registrations
+        call(first, 'UnregisterWindow')
+        call(first, 'UnregisterWindow')
+        assert registrar.registrations[0].sender == second.get_unique_name()
+        call(second, 'UnregisterWindow')
+        assert not registrar.registrations and not registrar._claims
+    finally:
+        registrar.stop()
+        for connection in (first, second, stranger, local):
+            connection.close()
+    print('Shared ID zero and unrelated or delayed unregister passed')
+
+
 def ownership():
     local = bus()
     registrar = Registrar(local)
@@ -435,6 +469,7 @@ if __name__ == '__main__':
         os.environ.pop('NIRI_SOCKET', None)
         supervisor_exit()
         ownership()
+        shared_zero_id()
         workspace_disconnect(Path(tmp))
         focus_changes(Path(tmp))
         accessibility()

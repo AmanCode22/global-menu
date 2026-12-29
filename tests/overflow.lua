@@ -135,6 +135,27 @@ w.onConfigChanged()
 assert(arrow() and state.layoutDebug.budget==480)
 print("Chrome clipping, layout changes and overflow activation passed")
 
+-- Only a real native export can supply the synthetic application Quit.
+local function applicationAction(source, enabled)
+    set("menu",{app="app",appName="Test",source=source,id=4,windowId=7,epoch=1,
+        tree={{label="File",key="File",children={{label="Quit",key="exit",enabled=enabled}}}}})
+    set("openMenu","__app__")
+    panelEnv.onOpen()
+    request=nil
+    rows()[#rows()].onClick()
+    assert(request.id==4 and request.windowId==7)
+    return request
+end
+for _,source in ipairs({"fallback","shortcut","atspi"}) do
+    local cmd=applicationAction(source,true)
+    assert(cmd.cmd=="window" and cmd.action=="close")
+end
+for _,source in ipairs({"dbusmenu","gtk"}) do
+    local cmd=applicationAction(source,true)
+    assert(cmd.cmd=="activate" and cmd.key=="exit")
+    assert(applicationAction(source,false).action=="close")
+end
+
 -- The service must not lose pre-hello debug requests or trust stale streams.
 local now, streams, sent, errors = 1, {}, {}, 0
 api.nowMs=function() return now end
