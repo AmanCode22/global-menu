@@ -80,6 +80,7 @@ from providers import (
     WorkspaceOccupancyEvidence,
     authorize_operation,
     dispatch_permission,
+    niri_toplevel_associations,
     reconcile_all,
     reconcile_evidence,
 )
@@ -335,6 +336,8 @@ class GlobalMenuDaemon(object):
         self._event_refresh = 0
         self._workspace_socket = None
         self._workspaces = {}
+        self._niri_windows = {}
+        self._niri_focused_id = None
         self._focused_space = None
         self._workspace_watch = 0
         self._workspace_timeout = self._workspace_retry = 0
@@ -620,6 +623,8 @@ class GlobalMenuDaemon(object):
             self._workspace_socket.close()
             self._workspace_socket = None
         self._workspaces.clear()
+        self._niri_windows.clear()
+        self._niri_focused_id = None
         self._focused_space = None
         self._workspace_epoch = getattr(self, '_workspace_epoch', 0) + 1
         self._workspace_rev = 0
@@ -691,6 +696,51 @@ class GlobalMenuDaemon(object):
                 return
         elif event.get('WorkspaceActivated', {}).get('focused') is True:
             self._focused_space = event['WorkspaceActivated']['id']
+        elif 'WindowsChanged' in event:
+            rows = event['WindowsChanged'].get('windows')
+            require(isinstance(rows, list) and len(rows) <= 4096)
+            updated = {}
+            for row in rows:
+                if isinstance(row, dict) and type(row.get('id')) is int and row['id'] >= 0:
+                    updated[row['id']] = row
+            self._niri_windows = updated
+            self._niri_focused_id = next(
+                (wid for wid, w in updated.items() if w.get('is_focused') is True), None)
+            if self.target and self.target[0] not in self._niri_windows:
+                self.resolve()
+            elif self.target:
+                win = self._niri_windows[self.target[0]]
+                if (win.get('app_id'), win.get('pid')) != tuple(self.target[1:3]):
+                    self.resolve()
+            return
+        elif 'WindowOpenedOrChanged' in event:
+            win = event['WindowOpenedOrChanged'].get('window')
+            if isinstance(win, dict) and type(win.get('id')) is int and win['id'] >= 0:
+                wid = win['id']
+                if wid in self._niri_windows or len(self._niri_windows) < 4096:
+                    self._niri_windows[wid] = win
+                if win.get('is_focused') is True:
+                    self._niri_focused_id = wid
+                if self.target and self.target[0] == wid:
+                    if (win.get('app_id'), win.get('pid')) != tuple(self.target[1:3]):
+                        self.resolve()
+            return
+        elif 'WindowClosed' in event:
+            wid = event['WindowClosed'].get('id')
+            if type(wid) is int:
+                self._niri_windows.pop(wid, None)
+                if self._niri_focused_id == wid:
+                    self._niri_focused_id = None
+                if self.target and self.target[0] == wid:
+                    self.resolve()
+            return
+        elif 'WindowFocusChanged' in event:
+            wid = event['WindowFocusChanged'].get('id')
+            if wid is None or type(wid) is int:
+                self._niri_focused_id = wid
+            return
+        elif 'WindowFocusTimestampChanged' in event:
+            return
         else:
             return
         ws = self._workspaces.get(self._focused_space)
@@ -1354,13 +1404,48 @@ class GlobalMenuDaemon(object):
         )
         return reconcile_evidence(proto, adap, now=now)
 
+    def _niri_ext_associations(self, now=None):
+        """Return exact ext-foreign-toplevel <-> Niri EventStream associations.
+
+        Uses the ordered Niri EventStream (zero polling IPC). Never claims an
+        ext handle identifies a WLR handle.
+        """
+        bridge = self.wayland
+        if (bridge is None or not hasattr(bridge, 'toplevel_list')
+                or not getattr(self, '_workspace_watch', 0)
+                or getattr(self, '_workspace_since', None) is None
+                or not self._niri_windows):
+            return ()
+        return niri_toplevel_associations(
+            bridge.toplevel_list(),
+            list(self._niri_windows.values()),
+            adapter_epoch=getattr(self, '_workspace_epoch', 1),
+            now=now,
+        )
+
+    def _verified_ext_binding(self, target=None, now=None):
+        tgt = self.target if target is None else target
+        if not tgt or len(tgt) != 4 or not tgt[3]:
+            return None
+        for assoc in self._niri_ext_associations(now=now):
+            if (assoc.adapter_window_id == tgt[0]
+                    and assoc.pid == tgt[2]
+                    and (not assoc.app_id or assoc.app_id == tgt[1])):
+                return assoc.to_identity_binding(tgt[3])
+        return None
+
     def reconciled_view(self, now=None):
         """Return the unified immutable ReconciledProviderView across all sources."""
         bridge = self.wayland
         wlr = self.evidence_snapshot(now=now)
         tl = bridge.toplevel_list() if (bridge is not None and hasattr(bridge, 'toplevel_list')) else None
         ws = bridge.workspace_topology() if (bridge is not None and hasattr(bridge, 'workspace_topology')) else None
-        return reconcile_all(wlr, toplevel_list=tl, workspace_topology=ws, now=now)
+        assocs = self._niri_ext_associations(now=now)
+        ext_binding = self._verified_ext_binding(now=now)
+        return reconcile_all(
+            wlr, toplevel_list=tl, workspace_topology=ws,
+            toplevel_associations=assocs, verified_binding=ext_binding, now=now,
+        )
 
     def _authorize_reconciled(self, operation, action=None):
         """Additional reconciled authorization check alongside live _guard().
@@ -1816,6 +1901,10 @@ class GlobalMenuDaemon(object):
         snapshot = self._workspace_event_snapshot()
         if snapshot and target:
             require(snapshot['active_window_id'] == target[0], 'workspace_changed')
+            niri_win = self._niri_windows.get(target[0])
+            if niri_win is not None:
+                require((niri_win.get('app_id'), niri_win.get('pid')) == tuple(target[1:3]),
+                        'process_changed')
         source = self.source_name
         native_identity = False
         if native_dispatch and source in ('dbusmenu', 'gtk') and target and target[3]:

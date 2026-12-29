@@ -1215,10 +1215,13 @@ class ReconciledProviderView:
     timestamp: float
     capabilities: frozenset
     source_health: tuple = ()
+    toplevel_associations: tuple = ()
+    verified_binding: IdentityBinding | None = None
 
 
 def reconcile_all(wlr_snapshot=None, *, toplevel_list=None, workspace_topology=None,
-                  adapter_snapshot=None, binding=None, now=None,
+                  adapter_snapshot=None, binding=None, toplevel_associations=(),
+                  verified_binding=None, now=None,
                   max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
     """Combine independent protocol and adapter snapshots without heuristic joins."""
     current = time.monotonic() if now is None else float(now)
@@ -1262,6 +1265,8 @@ def reconcile_all(wlr_snapshot=None, *, toplevel_list=None, workspace_topology=N
         timestamp=snap_ts,
         capabilities=frozenset(caps),
         source_health=tuple(health_entries),
+        toplevel_associations=tuple(toplevel_associations),
+        verified_binding=verified_binding,
     )
 
 
