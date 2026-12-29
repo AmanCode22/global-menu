@@ -170,7 +170,21 @@ local function postCommand(body, label)
     body.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSeq)
     body.label = "Menu action"
     body.id = data and data.id
-    if body.cmd == "activate" or (body.cmd == "window" and body.action ~= "unminimize_all") then
+    if body.cmd == "activate" then
+        local liveFeatures = noctalia.state.get("features")
+        local manualNative = type(liveFeatures) == "table" and
+            liveFeatures.manualSelection == true and data ~= nil and
+            (data.source == "dbusmenu" or data.source == "gtk")
+        if data == nil or (data.windowId == nil and not manualNative) or
+                noctalia.state.get("finder") == true then
+            return false
+        end
+        local live = noctalia.state.get("menu")
+        if live == nil or live.windowId ~= data.windowId or live.id ~= data.id or
+                live.epoch ~= data.epoch then return false end
+        if data.windowId ~= nil then body.windowId = data.windowId end
+        body.menuId = data.id
+    elseif body.cmd == "window" and body.action ~= "unminimize_all" then
         if data == nil or data.windowId == nil or noctalia.state.get("finder") == true then
             return false
         end
@@ -178,8 +192,9 @@ local function postCommand(body, label)
         if live == nil or live.windowId ~= data.windowId or live.id ~= data.id or
                 live.epoch ~= data.epoch then return false end
         body.windowId = data.windowId
-        if body.cmd == "activate" then body.menuId = data.id end
-    elseif body.cmd == "readMenu" or body.cmd == "retryMenu" or body.cmd == "clearMenu" then
+    elseif body.cmd == "readMenu" or body.cmd == "retryMenu" or body.cmd == "clearMenu" or
+            body.cmd == "discoverExporters" or body.cmd == "selectExporter" or
+            body.cmd == "clearExporter" then
         local live = noctalia.state.get("menu")
         if not data or not live or live.id ~= data.id or live.epoch ~= data.epoch or
                 live.windowId ~= data.windowId then return false end
@@ -330,6 +345,42 @@ local function buildAppMenu()
         items[#items + 1] = { separator = true }
     elseif data and (data.status or "") ~= "" then
         items[#items + 1] = { label = data.status, enabled = false }
+        items[#items + 1] = { separator = true }
+    end
+
+    if feats.nativeExporterSelectionBlocked == true then
+        items[#items + 1] = {
+            label = "Explicit menu mapping takes priority",
+            enabled = false,
+        }
+    elseif feats.nativeExporterSelectionAvailable == true then
+        local manual = feats.manualSelection == true
+        items[#items + 1] = {
+            label = manual and "Clear manual native exporter" or "Find native menu exporters",
+            action = manual and { cmd = "clearExporter" } or { cmd = "discoverExporters" },
+        }
+        local found = noctalia.state.get("nativeExporters")
+        if type(found) == "table" and found.epoch == (data and data.epoch) and
+                type(found.candidates) == "table" then
+            if #found.candidates == 0 then
+                items[#items + 1] = {
+                    label = found.done and "No native exporters found" or "Scanning native exporters…",
+                    enabled = false,
+                }
+            else
+                items[#items + 1] = { label = "Select an exporter explicitly", enabled = false }
+                for _, candidate in ipairs(found.candidates) do
+                    if type(candidate) == "table" and type(candidate.id) == "string" and
+                            type(candidate.sender) == "string" and type(candidate.menu_path) == "string" then
+                        local protocol = candidate.kind == "gtk" and "GTK" or "D-BusMenu"
+                        items[#items + 1] = {
+                            label = protocol .. " · " .. candidate.sender .. " · " .. candidate.menu_path,
+                            action = { cmd = "selectExporter", scan = found.scan, exporter = candidate.id },
+                        }
+                    end
+                end
+            end
+        end
         items[#items + 1] = { separator = true }
     end
     -- merge the app's own menu (hidden from the bar) right under About;
@@ -1309,6 +1360,14 @@ noctalia.state.watch("menu", function(_value)
     if data == nil then return end
     syncFromState()
     render()
+end)
+
+noctalia.state.watch("nativeExporters", function(_value)
+    if data == nil then return end
+    if mode == MODE_APP then
+        specialRoot = buildAppMenu()
+        render()
+    end
 end)
 
 noctalia.state.watch("openMenu", function(_value)

@@ -367,6 +367,10 @@ class GlobalMenuDaemon(object):
         self._resolving = False
         self.last_evidence = None
         self._manual_exporter = None
+        self._exporter_scan_id = 0
+        self._exporter_candidates = {}
+        self._exporter_selection_id = 0
+        self._exporter_pending = None
 
     # ------------------------------------------------------------- logging
 
@@ -539,11 +543,17 @@ class GlobalMenuDaemon(object):
             cap_enums.add(Capability.PROCESS_IDENTITY)
         if has_plc:
             cap_enums.add(Capability.OUTPUT_PLACEMENT)
+        manual_live = bool(
+            self._manual_exporter and self.reader
+            and not getattr(self.reader, 'stopped', False)
+            and not self.reader.empty()
+        )
+        exporter_selection_ready = bool(self._ready and getattr(self, 'session', None))
         level = classify_capability_level(
             cap_enums,
             has_process_identity=has_pid,
             has_output_placement=has_plc,
-            has_manual_exporter=self._manual_exporter is not None,
+            has_manual_exporter=manual_live,
         )
         return {
             'connectionState': caps.get('connectionState', 'disconnected'),
@@ -568,7 +578,15 @@ class GlobalMenuDaemon(object):
             'capabilityMode': CAPABILITY_LEVEL_MODES[level],
             'discoverySupported': level is CapabilityLevel.A,
             'windowControlsSupported': Capability.WINDOW_MANAGEMENT in cap_enums,
-            'manualSelection': self._manual_exporter is not None,
+            'manualSelection': manual_live,
+            'nativeMenuAvailable': bool(
+                self.reader and self.source_name in ('dbusmenu', 'gtk')
+                and not getattr(self.reader, 'stopped', False)
+                and not self.reader.empty()),
+            'nativeExporterSelectionAvailable': bool(
+                exporter_selection_ready and not self.mapping),
+            'nativeExporterSelectionBlocked': bool(
+                exporter_selection_ready and self.mapping),
             'providerEpoch': caps.get('epoch', 0),
             'health': caps.get('health', EvidenceState.UNKNOWN.value),
             'wtype': self.keyer.available(),
@@ -611,8 +629,9 @@ class GlobalMenuDaemon(object):
                 self._departed.add(str(name))
             self.registrar.registrations_died(str(name))
             if self._manual_exporter and self._manual_exporter.get('sender') == str(name):
-                self._manual_exporter = None
+                self._clear_manual_exporter()
                 self._publish_capabilities()
+                self._schedule_resolve()
             if self.reader and name in (getattr(self.reader, 'sender', None),
                                         getattr(self.reader, 'bus_name', None)):
                 self._schedule_resolve()
@@ -1052,6 +1071,132 @@ class GlobalMenuDaemon(object):
             raise
         return True
 
+    @staticmethod
+    def _public_exporter(candidate):
+        return {key: candidate[key] for key in ('id', 'kind', 'sender', 'menu_path')
+                if key in candidate}
+
+    def _discover_exporters(self, scan_id):
+        try:
+            result = supervisor.run(
+                {'exporters': {}},
+                lambda: not self._stopping and scan_id == self._exporter_scan_id,
+                guard=lambda: not self._stopping and scan_id == self._exporter_scan_id,
+            )
+            candidates = result.get('candidates', [])
+        except Exception:
+            candidates = []
+        GLib.idle_add(self._exporters_ready, scan_id, candidates)
+
+    def _exporters_ready(self, scan_id, candidates):
+        if self._stopping or scan_id != self._exporter_scan_id:
+            return False
+        valid = []
+        if isinstance(candidates, list):
+            for candidate in candidates[:64]:
+                if (not isinstance(candidate, dict) or
+                        candidate.get('kind') not in ('dbusmenu', 'gtk') or
+                        not isinstance(candidate.get('id'), str) or
+                        not isinstance(candidate.get('sender'), str) or
+                        not isinstance(candidate.get('menu_path'), str)):
+                    continue
+                valid.append(candidate)
+        self._exporter_candidates = {candidate['id']: candidate for candidate in valid}
+        self.out.line({'type': 'exporters', 'scan': scan_id,
+                       'candidates': [self._public_exporter(c) for c in valid],
+                       'done': True})
+        return False
+
+    def _validate_exporter(self, scan_id, selection_id, candidate):
+        try:
+            result = supervisor.run(
+                {'validateExporter': candidate},
+                lambda: not self._stopping
+                and scan_id == self._exporter_scan_id
+                and selection_id == self._exporter_selection_id,
+                guard=lambda: not self._stopping
+                and scan_id == self._exporter_scan_id
+                and selection_id == self._exporter_selection_id,
+            )
+            candidate = result.get('candidate')
+        except Exception:
+            candidate = None
+        GLib.idle_add(self._exporter_selected, scan_id, selection_id, candidate)
+
+    def _exporter_selected(self, scan_id, selection_id, candidate):
+        if (self._stopping or scan_id != self._exporter_scan_id
+                or selection_id != self._exporter_selection_id or not candidate
+                or self._exporter_candidates.get(candidate.get('id')) != candidate):
+            return False
+        if not self._install_manual_exporter(candidate):
+            self.out.line({'type': 'exporter-selection', 'ok': False})
+            return False
+        self.out.line({'type': 'exporter-selection', 'ok': True})
+        return False
+
+    def _install_manual_exporter(self, candidate):
+        try:
+            require(not self.mapping, 'explicit_mapping')
+            sender = candidate.get('sender')
+            pid = candidate.get('pid')
+            started = candidate.get('start_time')
+            require(isinstance(sender, str) and sender.startswith(':')
+                    and type(pid) is int and isinstance(started, str)
+                    and started.isdecimal(), 'exporter_changed')
+            require(self.registrar._sender_pid(sender, fresh=True) == pid
+                    and compatibility._start_time(pid) == started, 'exporter_changed')
+            if candidate['kind'] == 'dbusmenu':
+                reader = DbusMenuReader(self.session, sender, candidate['menu_path'],
+                                        on_changed=self._reader_changed)
+            else:
+                reader = GtkMenuReader(
+                    self.session, sender, candidate['app_path'], None,
+                    candidate['menu_path'], None, on_changed=self._reader_changed,
+                )
+            reader.start()
+            reader.refresh()
+            require(not reader.empty(), 'empty_exporter')
+            require(self.registrar._sender_pid(sender, fresh=True) == pid
+                    and compatibility._start_time(pid) == started, 'exporter_changed')
+        except Exception:
+            if 'reader' in locals():
+                reader.stop()
+            return False
+
+        self._cancel_probe_timer()
+        self._exporter_selection_id += 1
+        if self.pending is not None:
+            self.pending.cancel()
+        if self.reader is not None:
+            self.reader.stop()
+        self.generation += 1
+        self.revisions.clear()
+        self.last_snapshot = None
+        self.reader = reader
+        self._manual_exporter = dict(candidate)
+        self.native_source = candidate['kind']
+        self.source_name = candidate['kind']
+        self.last_tree = self.tree_payload(reader)
+        self.status = 'Manual native exporter'
+        self._publish_capabilities()
+        self.emit_current()
+        return True
+
+    def _clear_manual_exporter(self):
+        self._exporter_selection_id += 1
+        if self._manual_exporter is not None:
+            if self.reader is not None:
+                self.reader.stop()
+                self.reader = None
+            self._manual_exporter = None
+            self.last_tree = []
+            self.last_snapshot = None
+            self.revisions.clear()
+            self.source_name = 'none'
+            self.status = ''
+            self.emit_current()
+            self._publish_capabilities()
+
     def _run_command(self, request):
         if not getattr(self, '_ready', True):
             ok = False
@@ -1140,8 +1285,45 @@ class GlobalMenuDaemon(object):
                 return True
             self._cancel_discovery('Cancelled')
             return True
-        if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu') and request.get('id') != self.out.tree_seq:
+        if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu',
+                   'discoverExporters', 'selectExporter', 'clearExporter') \
+                and request.get('id') != self.out.tree_seq:
             return False
+        if cmd == 'discoverExporters':
+            self._exporter_scan_id += 1
+            scan_id = self._exporter_scan_id
+            self._exporter_selection_id += 1
+            self._exporter_candidates = {}
+            self.out.line({'type': 'exporters', 'scan': scan_id,
+                           'candidates': [], 'done': False})
+            try:
+                self._exporter_pending = self.worker.submit(self._discover_exporters, scan_id)
+            except RuntimeError:
+                self.out.line({'type': 'exporters', 'scan': scan_id,
+                               'candidates': [], 'done': True})
+                return False
+            return True
+        elif cmd == 'selectExporter':
+            scan_id, exporter_id = request.get('scan'), request.get('exporter')
+            candidate = (self._exporter_candidates.get(exporter_id)
+                         if type(scan_id) is int and scan_id == self._exporter_scan_id
+                         and isinstance(exporter_id, str) else None)
+            if candidate is None:
+                return False
+            self._exporter_selection_id += 1
+            selection_id = self._exporter_selection_id
+            try:
+                self._exporter_pending = self.worker.submit(
+                    self._validate_exporter, scan_id, selection_id, dict(candidate))
+            except RuntimeError:
+                return False
+            return True
+        elif cmd == 'clearExporter':
+            if self._manual_exporter is None:
+                return False
+            self._clear_manual_exporter()
+            self.resolve()
+            return True
         if cmd in ('retryMenu', 'clearMenu') and self.app_id:
             cache = self._cache()
             self._variants.clear()
@@ -1579,6 +1761,7 @@ class GlobalMenuDaemon(object):
         require(perm.allowed, perm.reason or 'unauthorized')
 
     def resolve(self):
+        retained_exporter = self._manual_exporter
         self._cancel_probe_timer()
         self._stop_events()
         self._event_failures = 0
@@ -1607,7 +1790,14 @@ class GlobalMenuDaemon(object):
         self.app_name = self._display_app_name(self.app_id)
         self.mapping = (self.store.match(self._shortcut_identifiers())
                         if self.app_id and self.config['shortcutMenus'] else None)
+        if self._ready:
+            self._publish_capabilities()
         self.resolve_fallthrough(pending=True)
+        if retained_exporter and self._install_manual_exporter(retained_exporter):
+            return False
+        if retained_exporter:
+            self._clear_manual_exporter()
+            self.resolve_fallthrough(pending=True)
         self._departed = None
         tracked = bool(self.wayland and self.wayland.has_toplevels())
         if self.app_id or (not tracked and not self._wayland_ready_epoch):
@@ -2185,7 +2375,13 @@ class GlobalMenuDaemon(object):
 
     def _reader_changed_idle(self):
         if self.reader is not None and self.reader.empty() and self.source_name in ('dbusmenu','gtk'):
-            return self.resolve_fallthrough()
+            manual = self._manual_exporter is not None
+            if manual:
+                self._clear_manual_exporter()
+            result = self.resolve_fallthrough()
+            if not manual:
+                self._publish_capabilities()
+            return result
         if self.reader is not None and not self.reader.empty():
             if self.source_name != self.native_source:
                 self._stop_events()
@@ -2196,6 +2392,8 @@ class GlobalMenuDaemon(object):
             self.source_name = self.native_source
             self.last_tree = self.tree_payload(self.reader)
             self.emit_current()
+            if self.source_name in ('dbusmenu', 'gtk'):
+                self._publish_capabilities()
         return False
 
     @staticmethod
@@ -2283,6 +2481,17 @@ class GlobalMenuDaemon(object):
         token, revision = self.generation, self.out.tree_seq
         requested_window = self.window
         requested_target = self.target
+        if self._manual_exporter is not None:
+            reason = self._revision_error(revision, key)
+            if reason:
+                report_failure(reason)
+                return False
+            try:
+                self._dispatch_manual_exporter(key)
+                return True
+            except Refused as exc:
+                report_failure(str(exc))
+                return False
 
         def restored(remaining):
             if token != self.generation:
@@ -2352,8 +2561,53 @@ class GlobalMenuDaemon(object):
         pid = self.registrar._sender_pid(owner, fresh=True)
         require(matches(self.app_id, target[2], pid), 'native_owner_mismatch')
 
+    def _verify_manual_exporter(self):
+        exporter = self._manual_exporter
+        reader = self.reader
+        require(exporter is not None and reader is not None
+                and not getattr(reader, 'stopped', False), 'exporter_changed')
+        sender = exporter.get('sender')
+        pid = exporter.get('pid')
+        started = exporter.get('start_time')
+        require(isinstance(sender, str) and sender.startswith(':')
+                and type(pid) is int and isinstance(started, str)
+                and started.isdecimal(), 'exporter_changed')
+        require(self.registrar._sender_pid(sender, fresh=True) == pid
+                and compatibility._start_time(pid) == started, 'exporter_changed')
+        if exporter['kind'] == 'dbusmenu':
+            require(getattr(reader, 'sender', None) == sender
+                    and getattr(reader, 'menu_path', None) == exporter.get('menu_path'),
+                    'exporter_changed')
+        else:
+            require(getattr(reader, 'bus_name', None) == sender
+                    and getattr(reader, 'app_path', None) == exporter.get('app_path')
+                    and getattr(reader, 'menubar_path', None) == exporter.get('menu_path'),
+                    'exporter_changed')
+        return reader
+
+    def _dispatch_manual_exporter(self, key):
+        reader = self._verify_manual_exporter()
+        require(not getattr(reader, 'layout_dirty', False), 'layout_pending')
+        expected = self._bindings().get(key)
+        require(expected is not None and enabled_key(self.tree_payload(reader), key),
+                'native_disabled')
+        if self._manual_exporter['kind'] == 'gtk':
+            action = reader.actions.get(key, '')
+            require(action.startswith('app.'), 'manual_window_action_unavailable')
+        reader.refresh()
+        require(self._verify_manual_exporter() is reader
+                and self._bindings().get(key) == expected
+                and enabled_key(self.tree_payload(reader), key), 'action_replaced')
+        accepted = reader.activate(key)
+        require(accepted, 'native_rejected')
+        self.trace('native_request', accepted=True)
+        GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
+
     def _dispatch(self, key):
         source = self.source_name
+        if self._manual_exporter is not None:
+            self._dispatch_manual_exporter(key)
+            return
         if source in ('dbusmenu', 'gtk'):
             reader = self.reader
             owner = reader.sender if source == 'dbusmenu' else reader.bus_name
@@ -2459,10 +2713,16 @@ class GlobalMenuDaemon(object):
     def emit_current(self):
         app = self.app_id or ''
         title = self.app_title or ''
+        app_name = self.app_name or ''
+        window_id = getattr(self.window, 'wid', None)
+        if self._manual_exporter:
+            app = ''
+            title = self._manual_exporter.get('menu_path', '')
+            app_name = 'Native exporter ' + self._manual_exporter['sender']
+            window_id = None
         source = self.source_name if self.last_tree else 'none'
         if self.last_tree:
             _add_accel_labels(self.last_tree)
-        window_id = getattr(self.window, 'wid', None)
         encoded = json.dumps(self.last_tree)
         snapshot = (app, title, source, self.status, window_id, encoded)
         if snapshot == self.last_snapshot:
@@ -2474,7 +2734,7 @@ class GlobalMenuDaemon(object):
         self.trace('publish', status=self.status, headings=len(self.last_tree),
                    published=self.out.tree_seq+1)
         self.out.emit_menu(app, title, source, self.last_tree,
-                           self.app_name or '', self.status, window_id,
+                           app_name, self.status, window_id,
                            encoded_tree=encoded)
 
     # ------------------------------------------------------------------ run

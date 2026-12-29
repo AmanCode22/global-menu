@@ -37,6 +37,11 @@ under a » button instead of being cut off.
   never register it (common on compositors without KDE's appmenu protocol)
   are found on their own D-Bus connection. Applications that do none of
   this fall back to curated shortcut menus or window/session actions.
+- When compositor-specific IPC cannot independently prove the focused
+  process, native exporters are not assigned to a window by app ID, title or
+  enumeration order. Use the app-name menu's **Find native menu exporters**
+  action to inspect verified D-BusMenu/GTK exports and explicitly select the
+  exact sender and object path. Duplicate exports remain separate choices.
 
 ## Desktop troubleshooting
 
@@ -236,6 +241,20 @@ exports, then GTK menus. Mappings (including intentional blanks) precede
 learned menus. A configured fallback or mapping can appear during probing.
 Hover the app name for the source or open About. Native readers subscribe
 to layout, property and action changes.
+
+At Level C, choose **Find native menu exporters** from the app-name menu.
+The list shows each export's D-Bus unique sender, interface family and object
+path; selecting one binds the menu to that sender's live connection and
+process lifetime. The selected D-BusMenu or GTK app-action reader remains
+available without compositor-specific IPC, including while compositor focus
+evidence is disconnected. Sender loss clears the selection, and the app-name
+menu offers a control to clear it manually.
+Explicit shortcut mappings, including intentional blanks, remain higher
+priority and disable manual exporter selection for that window.
+GTK window-scoped actions are not enabled without verified window ownership.
+Without PID evidence, matching an exporter to a window automatically is
+intentionally disabled; a manually chosen exporter is never inferred from
+application names, titles, window counts or list order.
 
 **Accessible menus** is experimental and off by default. Enable it in plugin
 settings on niri only if you want local AT-SPI discovery. This may reveal

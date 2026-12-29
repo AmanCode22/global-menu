@@ -9,7 +9,12 @@ import dbus
 import compatibility
 from compatibility import Refused, require
 from keyer import Keyer
-from native_probe import inspect_owner, DBUSMENU
+from native_probe import (
+    inspect_owner,
+    DBUSMENU,
+    discover_exporters,
+    validate_exporter,
+)
 from resolver import Registrar, Registration, GtkProbe
 
 
@@ -18,15 +23,17 @@ def native(bus, app, pid, tracked, snapshot):
     probe.restore_caches(snapshot['caches'])
     probe.registrations = {w: Registration(w, s, p)
                            for w, s, p in snapshot['registrations']}
+    if not pid:
+        # app ids and titles are labels, not independent ownership evidence.
+        # Exporters without a compositor-verified PID require explicit user
+        # selection through the manual exporter flow.
+        return dict(match=None, gtk=None, caches=probe.caches())
     match = gtk = None
-    if pid:
-        hits = [r for r in probe.registrations.values()
-                if probe._sender_pid(r.sender) == pid]
-        hits = probe._distinct(hits)
-        if len(hits) == 1:
-            match = hits[0].sender, hits[0].menu_path
-    else:
-        match = probe.match(app, '', tracked)
+    hits = [r for r in probe.registrations.values()
+            if probe._sender_pid(r.sender) == pid]
+    hits = probe._distinct(hits)
+    if len(hits) == 1:
+        match = hits[0].sender, hits[0].menu_path
     if match:
         # dbus-python only accepts well-known names in get_name_owner.
         # Introspect the unique sender directly to prove it is still live.
@@ -155,6 +162,16 @@ def access(target, learn, entry):
 def main():
     compatibility.set_worker_process(True)
     request = json.loads(sys.stdin.readline())
+    if 'exporters' in request or 'validateExporter' in request:
+        bus = dbus.SessionBus(private=True)
+        bus.set_exit_on_disconnect(False)
+        try:
+            if 'exporters' in request:
+                return dict(candidates=discover_exporters(bus))
+            candidate = validate_exporter(bus, request['validateExporter'])
+            return dict(candidate=candidate)
+        finally:
+            bus.close()
     if 'native' in request:
         bus = dbus.SessionBus(private=True)
         bus.set_exit_on_disconnect(False)

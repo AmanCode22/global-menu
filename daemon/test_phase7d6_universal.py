@@ -20,9 +20,10 @@ import providers as p
 import waybridge as wb
 
 
-def _generic_snapshot(provider_name='unknown-smithay-wm', *, epoch=1, rev=1, ts=100.0,
+def _generic_snapshot(provider_name='unknown-smithay-wm', *, epoch=1, rev=1, ts=None,
                       life=None, activated=True, actions=frozenset({'minimize', 'maximize'}),
                       caps=None, pid_known=False, plc_known=False):
+    ts = time.monotonic() if ts is None else ts
     prov = p.ProviderId(provider_name, 'wayland-protocol', 2)
     health = p.ConnectionHealth(prov, epoch, rev, True, p.EvidenceState.KNOWN, ts)
     if caps is None:
@@ -181,9 +182,12 @@ class Phase7D6UniversalTests(unittest.TestCase):
 
             # Simulate Level C manual exporter vanishing from D-Bus.
             d._manual_exporter = {'sender': ':1.42', 'menu_path': '/com/canonical/menu', 'app_id': 'org.test.App'}
+            d.reader = Mock(stopped=False)
+            d.reader.empty.return_value = False
             bridge.capabilities.return_value['capabilitySet'] = ['toplevel_list']
             bridge.has_toplevels.return_value = False
             self.assertEqual(d._features()['capabilityLevel'], 'C')
+            self.assertTrue(d._features()['manualSelection'])
             d._publish_capabilities = Mock()
             d._bus_name_vanished(':1.42', ':1.42', '')
             self.assertIsNone(d._manual_exporter)

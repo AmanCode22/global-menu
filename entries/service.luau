@@ -175,6 +175,7 @@ local function retireMenu()
     noctalia.state.set("port", nil)
     noctalia.state.set("token", nil)
     noctalia.state.set("features", {})
+    noctalia.state.set("nativeExporters", nil)
     noctalia.state.set("window", nil)
     noctalia.state.set("desktop", false)
     noctalia.state.set("desktopState", "unknown")
@@ -241,6 +242,19 @@ local function onLine(line)
     elseif kind == "capabilities" then
         features = msg.features or {}
         noctalia.state.set("features", features)
+    elseif kind == "exporters" then
+        local current = noctalia.state.get("nativeExporters")
+        local scan = tonumber(msg.scan)
+        if scan and (type(current) ~= "table" or scan >= (tonumber(current.scan) or -1)) then
+            noctalia.state.set("nativeExporters", {
+                epoch = streamId, scan = scan, done = msg.done == true,
+                candidates = msg.candidates or {},
+            })
+        end
+    elseif kind == "exporter-selection" then
+        if msg.ok ~= true then
+            noctalia.notifyError("Global Menu", "The selected native exporter is no longer available.")
+        end
     elseif kind == "menu" then
         lastPingMs = noctalia.nowMs()
         if msg.body ~= nil then

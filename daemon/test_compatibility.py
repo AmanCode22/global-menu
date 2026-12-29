@@ -218,7 +218,8 @@ class Backend(unittest.TestCase):
         self.d.registrar = Mock()
         self.d.registrar._sender_pid.return_value = pid
         for match, gtk, source in [((':1.4','/bar'),{},'dbusmenu'),(None,{'bus_name':':1.4'},'gtk')]:
-            with patch.object(gmd,'DbusMenuReader') as db, patch.object(gmd,'GtkMenuReader') as gm:
+            with patch.object(gmd,'DbusMenuReader') as db, patch.object(gmd,'GtkMenuReader') as gm, \
+                    patch.object(self.d, '_publish_capabilities'):
                 self.d.tree_payload = Mock(return_value=tree())
                 db.return_value.empty.return_value = gm.return_value.empty.return_value = False
                 self.d._finish_probe(self.d.generation,target,match,gtk)

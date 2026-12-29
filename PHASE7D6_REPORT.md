@@ -129,3 +129,49 @@ Phase 7D.6 has zero performance regression against Phase 7D.5 and maintains
   in this repository; compatibility depends on Noctalia host support and
   advertised Wayland protocols.
 - Python 3.11 and 3.12 remain covered by hosted PR workflows.
+
+## Phase 7D.6.1 — Level C native exporter completion
+
+The app-name menu now provides an explicit native-exporter scan, candidate
+selection and clear-selection action. Candidates identify the exact unique
+D-Bus sender and object path; duplicate exporters remain independent choices.
+The daemon revalidates the sender PID and process start time before installing
+the production D-BusMenu or GTK reader and again before each command. A replaced
+sender, stale menu revision, disabled command or GTK window-scoped action
+without verified window ownership is rejected.
+Explicit mappings, including intentional blanks, remain higher priority.
+When one is active, the UI explains that it blocks manual exporter selection
+instead of presenting a selection action that the daemon must reject.
+
+When compositor-specific IPC cannot prove a focused process, automatic
+exporter-to-window matching remains disabled: app IDs, titles, window counts
+and enumeration order are not identity evidence. Explicitly selected app-scope
+menus work without compositor IPC. Selection persists through provider
+disconnection while the selected sender/process remains live, and can be
+cleared explicitly; clearing also republishes capability state. Level C is
+reported as a usable native menu only while its reader is active and nonempty.
+
+Production-path regression tests exercise D-BusMenu and GTK discovery, real
+reader activation through fake D-Bus surfaces, duplicate exporters, tray
+exclusion, malformed/oversized-owner isolation, sender replacement, stale
+selection, provider disconnection, empty-menu fallback, reader recovery and
+panel activation without a compositor window ID. Capability updates now track
+both native-reader availability and empty-menu fallback; an empty selected
+menu clears its active selection before falling back, so unusable native
+commands are not left advertised. These tests establish daemon and panel
+behavior, not acceptance on a real desktop.
+
+### Phase 7D.6.1 validation
+
+- **Python:** `compileall`, `test_daemon.py`, and
+  `unittest discover -p 'test_*.py'` — **279 tests passed; 2 opt-in tests
+  skipped**. The Independent workflow's daemon and metadata/archive checks
+  also passed locally.
+- **Frontend:** `luac5.4 -p entries/*.luau`,
+  `tests/overflow.lua`, and `tests/independent.lua` — passed.
+- **Fedora 44 live-bus stress:** not run. The container could not resolve the
+  Fedora mirror hostnames needed to install dependencies. This is an
+  environment limitation, not a passing stress result.
+- **Desktop acceptance:** actual application exporter discovery and command
+  execution remain to be confirmed in a desktop session. No merge or release
+  is requested.

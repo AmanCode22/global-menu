@@ -184,11 +184,43 @@ assert(byKey(widgetTree,"menu-1-File").props.fill=="primary","active solid highl
 click(panelTree,"Save")
 assert(#posted==1 and posted[1].windowId==23 and posted[1].menuId==8)
 assert(store.panelOpen==false)
-click(widgetTree,"File")
+set("features",{toplevels=false,nativeExporterSelectionAvailable=false,
+    nativeExporterSelectionBlocked=true})
+set("openMenu","__app__")
+panelEnv.onOpen({})
+assert(hasText(panelTree,"Explicit menu mapping takes priority"))
+assert(not hasText(panelTree,"Find native menu exporters"))
+set("features",{toplevels=false,nativeExporterSelectionAvailable=true,manualSelection=true})
+set("menu",{id=12,windowId=nil,epoch=1,app="",appName="Native exporter :1.30",
+    title="/MenuBar",source="dbusmenu",tree={
+        {label="File",children={leaf("Run","File  »  Run")}},
+    }})
+set("openMenu","File")
+panelEnv.onOpen({})
+click(panelTree,"Run")
+assert(#posted==2 and posted[2].id==12 and posted[2].menuId==12 and
+    posted[2].windowId==nil,"explicit native menu activation must not require compositor window ID")
+set("features",{toplevels=false,nativeExporterSelectionAvailable=true,manualSelection=false})
+set("menu",{id=13,windowId=nil,epoch=1,app="",appName="Demo",title="",
+    source="fallback",tree={
+        {label="File",children={leaf("Run","File  »  Run")}},
+    }})
+set("openMenu","File")
+panelEnv.onOpen({})
+click(panelTree,"Run")
+assert(#posted==2,"unbound fallback action must still require a compositor window ID")
+set("menu",snapshot(8,"gtk",{
+    {label="File",children={{label="Save",key="save",enabled=true,accelLabel="Ctrl+S"}}},
+    {label="Edit",children={leaf("Copy","copy")}},
+    {label="Help",children={leaf("About","about")}},
+    {label="",appMenu=true,children={leaf("Preferences","prefs")}},
+}))
+set("openMenu","File")
+panelEnv.onOpen({})
 local stale=assert(row(panelTree,"Save")).props.onClick
 set("menu",snapshot(9,"gtk",{{label="File",children={leaf("Open","open")}}}))
 stale()
-assert(#posted==1,"stale row may not dispatch")
+assert(#posted==2,"stale row may not dispatch")
 set("openMenu","Missing")
 assert(not hasText(panelTree,"Open"),"missing selection must not fall back to File")
 panelEnv.onClose()
@@ -212,9 +244,9 @@ set("menu",snapshot(10,"fallback",{{label="Session",children={
 set("openMenu","Session")
 panelEnv.onOpen({})
 click(panelTree,"Restart")
-assert(#posted==1)
+assert(#posted==2)
 click(panelTree,"Confirm Restart")
-assert(#posted==2 and posted[2].confirmed==true and posted[2].menuId==10)
+assert(#posted==3 and posted[3].confirmed==true and posted[3].menuId==10)
 
 -- Both launcher providers use the production daemon HTTP contract. No menu
 -- tree reads are allowed during search. Rendered IDs are epoch/window/revision bound.

@@ -148,10 +148,10 @@ def classify_capability_level(capabilities=(), *, has_process_identity=False,
     has_enum = Capability.WINDOW_ENUMERATION in caps or Capability.TOPLEVEL_LIST in caps
     if has_active and has_pid and has_plc and has_wm:
         return CapabilityLevel.A
-    if has_active and (has_wm or has_enum):
-        return CapabilityLevel.B
     if has_manual_exporter:
         return CapabilityLevel.C
+    if has_active and (has_wm or has_enum):
+        return CapabilityLevel.B
     if has_accessible_focus:
         # Accessibility focus alone is distinct from compositor/seat focus and
         # never promotes to automatic seat-level keyboard injection.
