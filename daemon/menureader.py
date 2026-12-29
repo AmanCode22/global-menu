@@ -210,7 +210,7 @@ class DbusMenuReader(BaseReader):
             self.clear()
             self._reset_budget()
             self.layout_dirty = False
-            self.lazy_until = time.monotonic() + .5
+            self.lazy_until = time.monotonic() + 2.0
             self.collect_entries(self.results[1])
         except dbus.exceptions.DBusException:
             self.clear()

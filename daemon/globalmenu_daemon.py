@@ -2848,11 +2848,35 @@ def accel_label(raw):
     """'<Ctrl><Shift>c' -> 'Ctrl+Shift+c': the accelerator as the panel
     and the HUD display it."""
     modifiers = {'primary':'Ctrl','control':'Ctrl','ctrl':'Ctrl',
-                 'shift':'Shift','alt':'Alt','super':'Super','meta':'Meta'}
+                 'control_l':'Ctrl','control_r':'Ctrl',
+                 'shift':'Shift','shift_l':'Shift','shift_r':'Shift',
+                 'alt':'Alt','alt_l':'Alt','alt_r':'Alt',
+                 'super':'Super','super_l':'Super','super_r':'Super',
+                 'meta':'Meta','meta_l':'Meta','meta_r':'Meta'}
+    keysyms = {
+        'plus': '+', 'minus': '-', 'equal': '=', 'comma': ',',
+        'period': '.', 'slash': '/', 'backslash': '\\',
+        'bracketleft': '[', 'bracketright': ']', 'semicolon': ';',
+        'apostrophe': "'", 'grave': '`', 'question': '?',
+        'ampersand': '&', 'underscore': '_', 'Return': 'Enter',
+        'KP_Enter': 'Enter', 'BackSpace': 'Backspace', 'Escape': 'Esc',
+        'space': 'Space', 'Prior': 'PgUp', 'Next': 'PgDn',
+        'ISO_Left_Tab': 'Shift+Tab',
+    }
+    text = str(raw or '')
+    ends_with_mod = text.endswith('>')
     out = re.sub(r'<([^<>]*)>', lambda m: modifiers.get(
-        m.group(1).lower(), m.group(1)) + '+', str(raw or ''))
-    if out.endswith('+'):
+        m.group(1).lower(), m.group(1)) + '+', text)
+    if ends_with_mod and out.endswith('+'):
         out = out[:-1]
+    elif out:
+        head, sep, tail = out.rpartition('+')
+        if tail == 'ISO_Left_Tab':
+            out = (head + sep + 'Tab') if 'Shift+' in head else (head + sep + 'Shift+Tab')
+        elif tail in keysyms:
+            out = head + sep + keysyms[tail]
+        elif tail.lower() in keysyms and tail not in ('Page_Up', 'Page_Down'):
+            out = head + sep + keysyms[tail.lower()]
     return out.replace('_', ' ')
 
 
