@@ -726,9 +726,15 @@ class WaylandBridge(object):
                 'health': self._health_state.value,
             }
 
+    def _focus_pending(self):
+        # H_DONE publishes properties atomically. Until then a withdrawal
+        # or competing activation suspends dispatch, even for pinned handles.
+        return any(batch.get('_focus_changed') for batch in self._pending.values())
+
     def _current_revision(self, epoch, revision):
         with self._lock:
             return (self.has_toplevels() and self._health_state is EvidenceState.KNOWN
+                    and not self._focus_pending()
                     and self._epochs.epoch == epoch and self._epochs.revision == revision)
 
     def evidence_snapshot(self, now=None):
@@ -1044,6 +1050,11 @@ class WaylandBridge(object):
             staged['minimized'] = STATE_MINIMIZED in values
             staged['fullscreen'] = STATE_FULLSCREEN in values
             staged['activated'] = STATE_ACTIVATED in values
+            if (staged['activated'] != win.activated
+                    and (obj_id == self.focused_wid or staged['activated'])
+                    and not staged.get('_focus_changed')):
+                staged['_focus_changed'] = True
+                self._epochs.next_revision()
         elif opcode == H_DONE:
             # Publish staged properties coherently only on H_DONE with
             # independent per-evidence observation timestamps.
@@ -1051,6 +1062,7 @@ class WaylandBridge(object):
             was_activated = win.activated
             was_app_id = win.app_id
             was_state = (win.maximized, win.minimized, win.fullscreen)
+            staged.pop('_focus_changed', None)
             revoked = staged.pop('_revoked', False)
             for attr, val in staged.items():
                 setattr(win, attr, val)
@@ -1176,6 +1188,8 @@ class WaylandBridge(object):
             # The desktop-wide restore operation deliberately has no focus
             # prerequisite. It still needs a synchronized manager and live IDs.
             if action != 'unminimize_all':
+                if self._focus_pending():
+                    return False
                 win = self.focused_window()
                 if win is None or any(t.activated and t is not win for t in self.toplevels.values()):
                     return False

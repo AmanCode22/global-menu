@@ -79,6 +79,31 @@ class Safety(unittest.TestCase):
         self.assertTrue(b.window_action('close', pinned=b.focused_window()))
         b._send.assert_called_once_with(14, w.REQ_CLOSE)
 
+    def test_pending_deactivation_blocks_dispatch_before_done(self):
+        b = self.b
+        before = b.evidence_snapshot()
+        b._dispatch(14, w.H_STATE, u(0))
+        self.assertFalse(b.window_action('close', pinned=self.d.window))
+        self.assertFalse(providers.dispatch_permission(before).allowed)
+        self.assertFalse(providers.dispatch_permission(b.evidence_snapshot()).allowed)
+        b._send.assert_not_called()
+        # The displayed handle survives a shell popup. A fresh activation
+        # commit can authorize the same object again.
+        b._dispatch(14, w.H_DONE, b'')
+        self.activate_window(14)
+        self.assertTrue(b.window_action('close', pinned=self.d.window))
+
+    def test_new_activation_blocks_old_owner_before_done(self):
+        b = self.b
+        b._dispatch(5, w.MGR_TOPLEVEL, u(15))
+        before = b.evidence_snapshot()
+        b._dispatch(15, w.H_STATE, u(4) + u(w.STATE_ACTIVATED))
+        self.assertFalse(b.window_action('close', pinned=self.d.window))
+        self.assertFalse(providers.dispatch_permission(before).allowed)
+        with self.assertRaises(gmd.Refused):
+            self.d._authorize_reconciled(providers.OperationKind.KEYBOARD_SHORTCUT)
+        b._send.assert_not_called()
+
     def test_popup_deactivation_preserves_pin_but_blocks_close(self):
         self.activate_window(14, False)
         self.assertIs(self.b.focused_window(), self.d.window)
