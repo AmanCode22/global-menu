@@ -17,6 +17,7 @@ Wire protocol notes:
     by the server are >= 0xff000000
 """
 
+from collections import OrderedDict
 from copy import copy
 from dataclasses import replace
 import os
@@ -129,6 +130,9 @@ EXT_WORKSPACE_IFACE = 'ext_workspace_manager_v1'
 EXT_TOPLEVEL_LIST_IFACE = 'ext_foreign_toplevel_list_v1'
 MANAGER_IFACE = 'zwlr_foreign_toplevel_manager_v1'
 
+# zwlr_foreign_toplevel_manager_v1 requests
+MGR_REQ_STOP = 0
+
 # zwlr_foreign_toplevel_manager_v1 events
 MGR_TOPLEVEL = 0
 MGR_FINISHED = 1
@@ -240,6 +244,7 @@ class WaylandBridge(object):
         self._recover_attempts = {}
         self._manager_healthy_since = {}
         self._manager_deadlines = {}
+        self._retired_wlr_managers = OrderedDict()
         self._connection_healthy_since = None
         self._wlr_sync_id = None
         self._sync_deadline = None
@@ -249,6 +254,7 @@ class WaylandBridge(object):
         self._list_sync_id = None
         self._running = False
         self._thread = None
+        self._close_on_exit = False
 
         self.toplevels = {}          # object id -> committed Toplevel
         self._pending = {}           # object id -> staged property dict until H_DONE
@@ -288,6 +294,8 @@ class WaylandBridge(object):
         os.set_blocking(self._rfd, False)
         os.set_blocking(self._wfd, False)
         self._queue = []
+        self._lost_pending = False
+        self._disconnect_events = {}  # kind -> (connection_epoch, payload)
         self._queue_lock = threading.Lock()
 
     # ------------------------------------------------------------------ pipe
@@ -309,22 +317,34 @@ class WaylandBridge(object):
 
         with self._queue_lock:
             events, self._queue = self._queue, []
+            lost_pending = self._lost_pending
+            self._lost_pending = False
+            disc_events, self._disconnect_events = self._disconnect_events, {}
 
         # State is committed by the sole reader, never replayed from the
         # notification queue. A delayed GLib drain cannot resurrect objects.
-        kinds = {kind for _, kind, _ in events}
-        if 'lost' in kinds and self.on_disconnect:
+        current_epoch = self.connection_epoch
+        has_lost = lost_pending or any(kind == 'lost' for _, kind, _ in events)
+        if has_lost and self.on_disconnect:
             self.on_disconnect()
-        for epoch, kind, payload in events:
-            if epoch != self.connection_epoch:
-                continue
-            if kind == 'topology' and self.on_topology and payload[0].epoch == self._ext_ws.epoch:
+        # Deliver any overflow-protected disconnect notifications before live commits.
+        for kind, (_ep, payload) in disc_events.items():
+            if kind == 'topology' and self.on_topology:
                 self.on_topology(*payload)
-            if kind == 'toplevel_list' and self.on_toplevel_list and payload[0].epoch == self._ext_list.epoch:
+            elif kind == 'toplevel_list' and self.on_toplevel_list:
                 self.on_toplevel_list(*payload)
-        if 'focus' in kinds and self.on_focus and self.has_toplevels():
+        for epoch, kind, payload in events:
+            if kind == 'topology' and self.on_topology:
+                if payload[1].disconnected or (epoch == current_epoch and payload[0].epoch == self._ext_ws.epoch):
+                    self.on_topology(*payload)
+            elif kind == 'toplevel_list' and self.on_toplevel_list:
+                if payload[1].disconnected or (epoch == current_epoch and payload[0].epoch == self._ext_list.epoch):
+                    self.on_toplevel_list(*payload)
+        if (any(ep == current_epoch and kind == 'focus' for ep, kind, _ in events)
+                and self.on_focus and self.has_toplevels()):
             self.on_focus(*self.focused_summary())
-        if events and self.on_update:
+        if (has_lost or disc_events
+                or any(ep == current_epoch for ep, _kind, _ in events)) and self.on_update:
             self.on_update()
 
     def _shared_reserved_ids(self):
@@ -341,14 +361,24 @@ class WaylandBridge(object):
                 or oid in self.toplevels
                 or self._ext_ws.owns_object(oid))
 
-    def _retire_wlr(self, reason, *, send_destroy=False):
+    def _retire_wlr(self, reason, *, send_destroy=False, send_stop=False):
         old_global = self.manager_global
+        old_mgr_id = self.manager_id
         if send_destroy and self._sock is not None:
             for tid in list(self.toplevels):
                 try:
                     self._send(tid, REQ_DESTROY)
                 except WaylandError:
                     break
+        if send_stop and old_mgr_id is not None and self._sock is not None:
+            try:
+                self._send(old_mgr_id, MGR_REQ_STOP)
+            except WaylandError:
+                pass
+            self._retired_wlr_managers.pop(old_mgr_id, None)
+            self._retired_wlr_managers[old_mgr_id] = True
+            while len(self._retired_wlr_managers) > 32:
+                self._retired_wlr_managers.popitem(last=False)
         self._lifetimes.reset(self._epochs.next_epoch())
         self._pending.clear()
         self.toplevels.clear()
@@ -366,6 +396,7 @@ class WaylandBridge(object):
     def _invalidate(self, reason, *, notify_loss=True):
         with self._lock:
             self._retire_wlr(reason)
+            self._retired_wlr_managers.clear()
             self._globals.clear()
             self._recover.clear()
             self._recover_attempts.clear()
@@ -381,8 +412,11 @@ class WaylandBridge(object):
             ws = self._ext_ws.disconnect(reason)
             tl = self._ext_list.disconnect(reason)
             with self._queue_lock:
-                notify_loss |= any(kind == 'lost' for _, kind, _ in self._queue)
+                notify_loss |= (self._lost_pending
+                                or any(kind == 'lost' for _, kind, _ in self._queue))
                 self._queue.clear()
+                self._lost_pending = False
+                self._disconnect_events.clear()
             if notify_loss:
                 self._notify('lost', None)
             self._topology_snapshot, self._toplevel_list_snapshot = ws[0], tl[0]
@@ -417,22 +451,43 @@ class WaylandBridge(object):
                 self._thread.start()
             return True
 
+    def _close_pipe(self):
+        with self._pipe_lock:
+            if self._rfd is not None:
+                try:
+                    os.close(self._rfd)
+                except OSError:
+                    pass
+                try:
+                    os.close(self._wfd)
+                except OSError:
+                    pass
+                self._rfd = self._wfd = None
+
     def stop(self):
         self._stop.set()
         with self._lock:
             self._running = False
             self.state = 'stopping'
             sock = self._sock
+            thread = self._thread
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        if self._thread is not None:
-            self._thread.join(timeout=1.5)
-            alive = self._thread.is_alive()
+        if thread is not None:
+            thread.join(timeout=1.5)
+            alive = thread.is_alive()
+            if alive:
+                # Guarantee eventual FD cleanup once the blocked reader exits.
+                with self._pipe_lock:
+                    self._close_on_exit = True
+                    alive = thread.is_alive()
             if not alive:
-                self._thread = None
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
         else:
             alive = False
         if not alive and sock is not None:
@@ -444,11 +499,7 @@ class WaylandBridge(object):
                 except OSError:
                     pass
         if not alive:
-            with self._pipe_lock:
-                if self._rfd is not None:
-                    os.close(self._rfd)
-                    os.close(self._wfd)
-                    self._rfd = self._wfd = None
+            self._close_pipe()
 
     # ------------------------------------------------------------------ wire
 
@@ -548,6 +599,13 @@ class WaylandBridge(object):
             failures = min(6, failures + 1)
         with self._lock:
             self.state = 'stopping'
+        with self._pipe_lock:
+            should_close = self._close_on_exit
+        if should_close:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+            self._close_pipe()
 
     def _remaining(self):
         remaining = self._sync_deadline - time.monotonic()
@@ -661,7 +719,7 @@ class WaylandBridge(object):
         self._recover_attempts.pop(name, None)
         self._manager_healthy_since.pop(name, None)
         if self.manager_global is not None and name == self.manager_global:
-            self._enqueue('wlr_lost', 'toplevel_global_removed')
+            self._enqueue('wlr_lost', 'toplevel_global_removed', send_stop=True)
             return
         tl_result = self._ext_list.on_global_remove(name)
         if tl_result is not None:
@@ -997,18 +1055,19 @@ class WaylandBridge(object):
             if role == 'wlr' and self._wlr_sync_id is not None:
                 name = self.manager_global
                 self._retry_manager(name)
-                self._retire_wlr('sync_timeout', send_destroy=True)
+                self._retire_wlr('sync_timeout', send_destroy=True, send_stop=True)
                 self._notify('lost', None)
             elif role == 'ext_list' and self._list_sync_id is not None:
                 name = self._ext_list.manager_global
                 self._list_sync_id = None
-                result = self._ext_list.disconnect('sync_timeout', send_destroy=True)
+                result = self._ext_list.disconnect('sync_timeout', send_destroy=True, track_retired=True)
                 self._retry_manager(name)
                 self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
                 self._notify('toplevel_list', result)
             elif role == 'ext_ws' and self._ext_ws.bound and self._ext_ws.health_state is not EvidenceState.KNOWN:
                 name = self._ext_ws.manager_global
-                result = self._ext_ws.disconnect('sync_timeout', keep_outputs=True, send_destroy=True)
+                result = self._ext_ws.disconnect('sync_timeout', keep_outputs=True,
+                                                   send_destroy=True, send_stop=True)
                 self._retry_manager(name)
                 self.protocols.pop(EXT_WORKSPACE_IFACE, None)
                 self._notify('topology', result)
@@ -1100,6 +1159,21 @@ class WaylandBridge(object):
                     self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
                     self._update_connection_health()
                 self._enqueue('toplevel_list', result)
+            return
+        if self._ext_ws.dispatch_retired(obj_id, opcode, payload):
+            return
+        if self._ext_list.dispatch_retired(obj_id, opcode, payload):
+            return
+        if obj_id in self._retired_wlr_managers:
+            if opcode == MGR_TOPLEVEL and len(payload) == 4:
+                new_id = struct.unpack_from('<I', payload, 0)[0]
+                if (new_id not in self._shared_reserved_ids()
+                        and new_id not in self.toplevels
+                        and not self._ext_ws.owns_object(new_id)
+                        and not self._ext_list.owns_object(new_id)):
+                    self._send(new_id, REQ_DESTROY)
+            elif opcode == MGR_FINISHED:
+                self._retired_wlr_managers.pop(obj_id, None)
             return
         if obj_id == self.manager_id:
             if opcode == MGR_TOPLEVEL:
@@ -1244,12 +1318,12 @@ class WaylandBridge(object):
             self._recover[name] = now + delay
             self._update_connection_health()
 
-    def _enqueue(self, kind, payload):
+    def _enqueue(self, kind, payload, *, send_stop=False):
         if kind == 'lost':
             self._invalidate(payload or 'socket_lost')
             return
         if kind == 'wlr_lost':
-            self._retire_wlr(payload, send_destroy=True)
+            self._retire_wlr(payload, send_destroy=True, send_stop=send_stop)
             self._update_connection_health()
             kind = 'lost'
         self._notify(kind, payload)
@@ -1259,28 +1333,55 @@ class WaylandBridge(object):
             self._topology_snapshot = payload[0]
         elif kind == 'toplevel_list':
             self._toplevel_list_snapshot = payload[0]
+        epoch = self.connection_epoch
+        is_disc = kind in ('topology', 'toplevel_list') and payload[1].disconnected
+
+        def _is_loss_entry(k, pl):
+            return k == 'lost' or (k in ('topology', 'toplevel_list') and pl[1].disconnected)
+
+        def _append_bounded():
+            if len(self._queue) >= 128:
+                drop = next((i for i, (_, k, pl) in enumerate(self._queue)
+                             if not _is_loss_entry(k, pl)), None)
+                if drop is None:
+                    return False
+                del self._queue[drop]
+            self._queue.append((epoch, kind, payload))
+            return True
+
         with self._queue_lock:
             if kind in ('update', 'focus'):
-                if any(k == kind for _, k, _ in self._queue):
+                if any(ep == epoch and k == kind for ep, k, _ in self._queue):
                     return
-            elif kind in ('topology', 'toplevel_list') and not payload[1].disconnected:
-                # Coalesce intermediate non-disconnect snapshots so bursts never
-                # tear down a healthy Wayland connection.
+                _append_bounded()
+            elif kind == 'lost':
+                for idx in range(len(self._queue) - 1, -1, -1):
+                    if self._queue[idx][1] == 'lost':
+                        self._queue[idx] = (epoch, 'lost', payload)
+                        break
+                else:
+                    if not _append_bounded():
+                        # Never lose authorization revocation even when all 128 slots hold loss entries.
+                        self._lost_pending = True
+            elif is_disc:
+                for idx in range(len(self._queue) - 1, -1, -1):
+                    _ep, k, pl = self._queue[idx]
+                    if k == kind and pl[1].disconnected:
+                        self._queue[idx] = (epoch, kind, payload)
+                        break
+                else:
+                    if not _append_bounded():
+                        self._disconnect_events[kind] = (epoch, payload)
+            elif kind in ('topology', 'toplevel_list'):
+                # Coalesce intermediate non-disconnect snapshots per connection epoch.
                 for idx in range(len(self._queue) - 1, -1, -1):
                     ep, k, pl = self._queue[idx]
-                    if ep == self.connection_epoch and k == kind and not pl[1].disconnected:
-                        self._queue[idx] = (self.connection_epoch, kind, payload)
+                    if ep == epoch and k == kind and not pl[1].disconnected:
+                        self._queue[idx] = (epoch, kind, payload)
                         return
-            if len(self._queue) >= 128:
-                # Drop oldest non-loss entry to stay strictly bounded.
-                drop = next((i for i, (_, k, pl) in enumerate(self._queue)
-                             if k != 'lost' and not (k in ('topology', 'toplevel_list') and pl[1].disconnected)),
-                            None)
-                if drop is not None:
-                    del self._queue[drop]
-                else:
-                    return
-            self._queue.append((self.connection_epoch, kind, payload))
+                _append_bounded()
+            else:
+                _append_bounded()
         with self._pipe_lock:
             if self._wfd is None:
                 return

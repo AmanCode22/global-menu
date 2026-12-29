@@ -56,6 +56,7 @@ TL_REQ_DESTROY = 0
 MAX_TOPLEVELS = 1024
 MAX_IDENTIFIER_LEN = 32
 MAX_RETIRED_IDENTIFIERS = 4096
+MAX_RETIRED_MANAGERS = 32
 
 
 def _valid_identifier(value):
@@ -114,6 +115,7 @@ class ExtToplevelListTracker:
         self._entries = {}     # handle oid -> committed ToplevelListEntry
         self._ident_owner = {} # identifier str -> handle oid (live uniqueness)
         self._retired_idents = OrderedDict()  # bounded retired IDs for current epoch
+        self._retired_managers = OrderedDict()  # retired mgr oid -> True (for in-flight events)
         self._initial_synced = False
 
         self._committed = ToplevelListSnapshot.unknown(
@@ -180,7 +182,7 @@ class ExtToplevelListTracker:
 
     def on_global_remove(self, global_name):
         if self.manager_global is not None and int(global_name) == self.manager_global:
-            return self.disconnect('global_removed')
+            return self.disconnect('global_removed', send_destroy=True, track_retired=True)
         return None
 
     # ------------------------------------------------------------ shutdown
@@ -190,7 +192,7 @@ class ExtToplevelListTracker:
             self._stopped = True
             self._send(self.manager_id, LIST_REQ_STOP, b'')
 
-    def disconnect(self, reason='disconnected', send_destroy=False):
+    def disconnect(self, reason='disconnected', send_destroy=False, track_retired=False):
         had_entries = bool(self._entries)
         mgr_id = self.manager_id
         handle_ids = list(self._handles)
@@ -199,6 +201,13 @@ class ExtToplevelListTracker:
                 self._send(hid, TL_REQ_DESTROY, b'')
             if mgr_id is not None:
                 self._send(mgr_id, LIST_REQ_DESTROY, b'')
+        if track_retired and mgr_id is not None:
+            self._retired_managers.pop(mgr_id, None)
+            self._retired_managers[mgr_id] = True
+            while len(self._retired_managers) > MAX_RETIRED_MANAGERS:
+                self._retired_managers.popitem(last=False)
+        elif not track_retired:
+            self._retired_managers.clear()
         self.manager_global = None
         self.manager_id = None
         self.manager_version = 0
@@ -229,6 +238,23 @@ class ExtToplevelListTracker:
 
     # ------------------------------------------------------------ dispatch
 
+    def dispatch_retired(self, obj_id, opcode, payload):
+        """Destroy any in-flight handle events from a retired list manager."""
+        if obj_id not in self._retired_managers:
+            return False
+        try:
+            if opcode == LIST_TOPLEVEL:
+                (hid,) = parse_wl_args('n', payload)
+                if (hid not in (0, 1, self.manager_id)
+                        and hid not in self._handles
+                        and (self._id_in_use is None or not self._id_in_use(hid))):
+                    self._send(hid, TL_REQ_DESTROY, b'')
+            elif opcode == LIST_FINISHED:
+                self._retired_managers.pop(obj_id, None)
+        except (ValueError, struct.error):
+            self._retired_managers.pop(obj_id, None)
+        return True
+
     def dispatch(self, obj_id, opcode, payload):
         try:
             if obj_id == self.manager_id:
@@ -241,7 +267,7 @@ class ExtToplevelListTracker:
             reason = msg if msg in ('duplicate_identifier', 'invalid_identifier',
                                     'identifier_changed', 'identifier_reused',
                                     'invalid_object_id', 'toplevel_limit_exceeded') else 'malformed_event'
-            return self.disconnect(reason)
+            return self.disconnect(reason, send_destroy=True, track_retired=True)
         return None
 
     def _dispatch_manager(self, opcode, payload):
@@ -266,7 +292,7 @@ class ExtToplevelListTracker:
             self._handles[hid] = _StagedToplevel(hid, life)
             return None
         if opcode == LIST_FINISHED:
-            return self.disconnect('manager_finished', send_destroy=True)
+            return self.disconnect('manager_finished', send_destroy=True, track_retired=False)
         return None
 
     def _dispatch_handle(self, handle, opcode, payload):

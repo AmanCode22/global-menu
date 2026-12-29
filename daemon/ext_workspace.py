@@ -13,6 +13,7 @@ IMPORTANT:
   * Multiple active workspaces across different outputs are valid and never
     collapsed to an arbitrary single "focused" workspace.
 """
+from collections import OrderedDict
 from dataclasses import dataclass
 import struct
 import time
@@ -94,6 +95,7 @@ MAX_OUTPUTS = 64
 MAX_GROUPS = 256
 MAX_WORKSPACES = 1024
 MAX_COORD_DIMS = 16
+MAX_RETIRED_MANAGERS = 32
 
 
 def parse_wl_args(signature, payload):
@@ -229,6 +231,7 @@ class ExtWorkspaceTracker:
         self._output_globals = {} # registry global name -> wl_output oid
         self._groups = {}         # group oid -> _StagedGroup
         self._workspaces = {}     # workspace oid -> _StagedWorkspace
+        self._retired_managers = OrderedDict()  # retired mgr oid -> True (awaiting finished)
 
         self._committed = WorkspaceTopologySnapshot.unknown(
             ProviderId('ext-workspace', 'wayland-protocol', 0),
@@ -305,7 +308,8 @@ class ExtWorkspaceTracker:
         """Handle wl_registry.global_remove(name). Returns (snapshot, delta) or None."""
         gname = int(global_name)
         if self.manager_global is not None and gname == self.manager_global:
-            return self.disconnect('global_removed', keep_outputs=True, send_destroy=True)
+            return self.disconnect('global_removed', keep_outputs=True,
+                                   send_destroy=True, send_stop=True)
         oid = self._output_globals.pop(gname, None)
         if oid is None:
             return None
@@ -329,13 +333,22 @@ class ExtWorkspaceTracker:
             self._send(self.manager_id, WS_MGR_REQ_STOP, b'')
 
     def disconnect(self, reason='disconnected', *, keep_outputs=False,
-                   send_destroy=False, release_outputs=False):
+                   send_destroy=False, send_stop=False, release_outputs=False):
         """Immediately retire all live objects, bump epoch, and publish DISCONNECTED."""
+        old_mgr_id = self.manager_id
+        was_stopped = self._stopped
         if send_destroy:
             for gid in list(self._groups):
                 self._send(gid, WS_GRP_REQ_DESTROY, b'')
             for wid in list(self._workspaces):
                 self._send(wid, WS_REQ_DESTROY, b'')
+        if send_stop and old_mgr_id is not None and not was_stopped:
+            self._send(old_mgr_id, WS_MGR_REQ_STOP, b'')
+        if keep_outputs and send_stop and old_mgr_id is not None:
+            self._retired_managers.pop(old_mgr_id, None)
+            self._retired_managers[old_mgr_id] = True
+            while len(self._retired_managers) > MAX_RETIRED_MANAGERS:
+                self._retired_managers.popitem(last=False)
         if release_outputs and not keep_outputs:
             for oid, out in list(self._outputs.items()):
                 if out.version >= 3:
@@ -351,6 +364,7 @@ class ExtWorkspaceTracker:
         if not keep_outputs:
             self._outputs.clear()
             self._output_globals.clear()
+            self._retired_managers.clear()
         new_epoch = self._epochs.next_epoch()
         self._group_lifetimes.reset(new_epoch)
         self._ws_lifetimes.reset(new_epoch)
@@ -381,6 +395,29 @@ class ExtWorkspaceTracker:
 
     # ------------------------------------------------------------ dispatch
 
+    def dispatch_retired(self, obj_id, opcode, payload):
+        """Consume late events for a stopped manager awaiting finished.
+
+        Destroys any in-flight child objects without touching live state.
+        Returns True if obj_id belonged to a retired manager.
+        """
+        if obj_id not in self._retired_managers:
+            return False
+        try:
+            if opcode == WS_MGR_WORKSPACE_GROUP:
+                (gid,) = parse_wl_args('n', payload)
+                if not self._external_id_in_use(gid) and gid not in self._groups and gid not in self._workspaces:
+                    self._send(gid, WS_GRP_REQ_DESTROY, b'')
+            elif opcode == WS_MGR_WORKSPACE:
+                (wid,) = parse_wl_args('n', payload)
+                if not self._external_id_in_use(wid) and wid not in self._groups and wid not in self._workspaces:
+                    self._send(wid, WS_REQ_DESTROY, b'')
+            elif opcode == WS_MGR_FINISHED:
+                self._retired_managers.pop(obj_id, None)
+        except (ValueError, struct.error):
+            self._retired_managers.pop(obj_id, None)
+        return True
+
     def dispatch(self, obj_id, opcode, payload):
         """Process one Wayland event.
 
@@ -405,7 +442,7 @@ class ExtWorkspaceTracker:
         except (ValueError, struct.error) as exc:
             msg = str(exc)
             reason = msg if msg == 'invalid_object_id' else 'malformed_event'
-            return self.disconnect(reason, keep_outputs=True, send_destroy=True)
+            return self.disconnect(reason, keep_outputs=True, send_destroy=True, send_stop=True)
         return None
 
     def _external_id_in_use(self, oid):
