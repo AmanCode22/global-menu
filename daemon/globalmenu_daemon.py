@@ -318,6 +318,7 @@ class GlobalMenuDaemon(object):
         self.app_id = None
         self.app_title = None
         self.app_name = ''
+        self.mapping = None
         self.shortcut_actions = {}
         self.last_tree = []
         self._app_names = {}
