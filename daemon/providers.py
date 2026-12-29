@@ -234,6 +234,7 @@ class WorkspaceOccupancyEvidence:
 TRUSTWORTHY_BINDING_METHODS = frozenset({
     'compositor_window_id',
     'ext_foreign_toplevel_identifier',
+    'hyprland_toplevel_mapping_v1',
 })
 
 
@@ -573,7 +574,9 @@ COMPOSITOR_ASSOCIATION_MATRIX = {
     },
     'hyprland': {
         'protocol_identifier': False,
-        'cross_protocol_join': 'unknown',
+        'cross_protocol_join': 'hyprland_toplevel_mapping_v1',
+        'wlr_to_ext_join': 'hyprland_toplevel_mapping_v1',
+        'protocol_mapping': 'hyprland-toplevel-mapping-v1',
         'adapter_internal_join': 'compositor_window_id',
         'window_to_workspace': 'adapter_ipc',
         'pid_proof': True,
@@ -1510,6 +1513,56 @@ def hyprland_address(row):
         return int(address, 16) if isinstance(address, str) and address.startswith('0x') else None
     except ValueError:
         return None
+
+
+def hyprland_window_associations(mapping_snapshot, clients, *, adapter_epoch,
+                                 now=None, max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+    """Join HyprlandMappingSnapshot records to Hyprland IPC j/clients by exact 64-bit address.
+
+    Never infers identity from class, title, workspace, geometry, or list order.
+    Rejects duplicate addresses and unmapped/zero addresses.
+    """
+    if (mapping_snapshot is None
+            or not getattr(mapping_snapshot, 'connected', False)
+            or getattr(mapping_snapshot, 'state', None) is not EvidenceState.KNOWN
+            or type(adapter_epoch) is not int or adapter_epoch <= 0
+            or not isinstance(clients, list)):
+        return ()
+    current = time.monotonic() if now is None else float(now)
+    by_addr = {}
+    ambiguous = set()
+    for row in clients:
+        addr = hyprland_address(row)
+        if addr is None or addr <= 0:
+            continue
+        if addr in by_addr:
+            ambiguous.add(addr)
+        else:
+            by_addr[addr] = row
+    results = []
+    for rec in mapping_snapshot.mappings:
+        if rec.address <= 0 or rec.address in ambiguous or rec.address not in by_addr:
+            continue
+        if rec.timestamp <= 0 or (current - rec.timestamp) < -0.001 or (current - rec.timestamp) > max_age:
+            continue
+        row = by_addr[rec.address]
+        pid = row.get('pid') if type(row.get('pid')) is int and row.get('pid') > 0 else None
+        ws = row.get('workspace')
+        ws_id = ws.get('id') if isinstance(ws, dict) and type(ws.get('id')) is int else None
+        app_id = row.get('class') if isinstance(row.get('class'), str) else None
+        results.append(ToplevelWindowAssociation(
+            protocol_lifetime=rec.protocol_lifetime,
+            identifier=rec.address_hex,
+            adapter_provider='hyprland',
+            adapter_epoch=adapter_epoch,
+            adapter_window_id=rec.address,
+            method='hyprland_toplevel_mapping_v1',
+            pid=pid,
+            workspace_id=ws_id,
+            app_id=app_id,
+            timestamp=rec.timestamp,
+        ))
+    return tuple(results)
 
 
 def sway_nodes(tree):

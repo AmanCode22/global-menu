@@ -39,6 +39,10 @@ from ext_workspace import (
     ExtWorkspaceTracker,
     parse_wl_args,
 )
+from hyprland_mapping import (
+    HYPR_MAP_MANAGER_IFACE,
+    HyprlandToplevelMappingTracker,
+)
 from providers import (
     ActiveWindowEvidence,
     Capability,
@@ -284,6 +288,11 @@ class WaylandBridge(object):
             self._alloc_id,
             id_in_use=self._external_id_in_use_by_list,
         )
+        self._hypr_map = HyprlandToplevelMappingTracker(
+            lambda oid, op, payload=b'': self._send(oid, op, payload),
+            self._alloc_id,
+            id_in_use=self._external_id_in_use_by_hypr,
+        )
         self._topology_snapshot = self._ext_ws.snapshot
         self._toplevel_list_snapshot = self._ext_list.snapshot
 
@@ -354,12 +363,20 @@ class WaylandBridge(object):
     def _external_id_in_use_by_ws(self, oid):
         return (oid in self._shared_reserved_ids()
                 or oid in self.toplevels
-                or self._ext_list.owns_object(oid))
+                or self._ext_list.owns_object(oid)
+                or self._hypr_map.owns_object(oid))
 
     def _external_id_in_use_by_list(self, oid):
         return (oid in self._shared_reserved_ids()
                 or oid in self.toplevels
-                or self._ext_ws.owns_object(oid))
+                or self._ext_ws.owns_object(oid)
+                or self._hypr_map.owns_object(oid))
+
+    def _external_id_in_use_by_hypr(self, oid):
+        return (oid in self._shared_reserved_ids()
+                or oid in self.toplevels
+                or self._ext_ws.owns_object(oid)
+                or self._ext_list.owns_object(oid))
 
     def _retire_wlr(self, reason, *, send_destroy=False, send_stop=False):
         old_global = self.manager_global
@@ -379,6 +396,9 @@ class WaylandBridge(object):
             self._retired_wlr_managers[old_mgr_id] = True
             while len(self._retired_wlr_managers) > 32:
                 self._retired_wlr_managers.popitem(last=False)
+        for tid, win in list(self.toplevels.items()):
+            if win.lifetime is not None:
+                self._hypr_map.retire_handle(win.lifetime)
         self._lifetimes.reset(self._epochs.next_epoch())
         self._pending.clear()
         self.toplevels.clear()
@@ -411,6 +431,7 @@ class WaylandBridge(object):
             self._next_id = 2
             ws = self._ext_ws.disconnect(reason)
             tl = self._ext_list.disconnect(reason)
+            self._hypr_map.disconnect(reason)
             with self._queue_lock:
                 notify_loss |= (self._lost_pending
                                 or any(kind == 'lost' for _, kind, _ in self._queue))
@@ -667,15 +688,26 @@ class WaylandBridge(object):
     def _on_global(self, payload):
         # wl_registry.global(name: uint, interface: string, version: uint)
         name, interface, version = self._parse_args('usu', payload)
-        if interface in (MANAGER_IFACE, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE, WL_OUTPUT_IFACE):
+        if interface in (MANAGER_IFACE, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE,
+                         WL_OUTPUT_IFACE, HYPR_MAP_MANAGER_IFACE):
             if version < 1 or len(self._globals) >= 512:
                 raise WaylandError('invalid registry')
             self._globals[name] = payload
-        if interface in (MANAGER_IFACE, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE):
+        if interface in (MANAGER_IFACE, EXT_WORKSPACE_IFACE, EXT_TOPLEVEL_LIST_IFACE,
+                         HYPR_MAP_MANAGER_IFACE):
             prev = self.protocols.get(interface, 0)
             if version > prev:
                 self.protocols[interface] = version
         reg_id = self._bind_registry_id()
+        if interface == HYPR_MAP_MANAGER_IFACE:
+            if self._hypr_map.bind_manager(reg_id, name, version):
+                for wid, win in list(self.toplevels.items()):
+                    if win.lifetime is not None:
+                        self._hypr_map.request_for_wlr(wid, win.lifetime)
+                for entry in self._ext_list.snapshot.toplevels:
+                    self._hypr_map.request_for_ext(entry.lifetime.handle, entry.lifetime)
+                self._log('bound %s v%d' % (HYPR_MAP_MANAGER_IFACE, self._hypr_map.manager_version))
+            return
         if interface == WL_OUTPUT_IFACE:
             self._ext_ws.bind_output(reg_id, name, version)
             return
@@ -723,10 +755,15 @@ class WaylandBridge(object):
             return
         tl_result = self._ext_list.on_global_remove(name)
         if tl_result is not None:
+            for entry in self._toplevel_list_snapshot.toplevels:
+                self._hypr_map.retire_handle(entry.lifetime)
             self._list_sync_id = None
             self._manager_deadlines.pop('ext_list', None)
             self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
             self._enqueue('toplevel_list', tl_result)
+            return
+        if self._hypr_map.on_global_remove(name) is not None:
+            self.protocols.pop(HYPR_MAP_MANAGER_IFACE, None)
             return
         result = self._ext_ws.on_global_remove(name)
         if result is not None:
@@ -800,6 +837,11 @@ class WaylandBridge(object):
         with self._lock:
             return self._ext_snapshot('_toplevel_list_snapshot', self._ext_list)
 
+    def hyprland_mappings(self):
+        """Return immutable snapshot of verified Hyprland toplevel mappings."""
+        with self._lock:
+            return self._hypr_map.snapshot()
+
     def capabilities(self):
         """Explicit protocol-first capability report for the active session."""
         with self._lock:
@@ -818,6 +860,7 @@ class WaylandBridge(object):
                 'fullscreen': self.has_toplevels() and self.manager_version >= 2,
                 'extWorkspace': EXT_WORKSPACE_IFACE in protos,
                 'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
+                'hyprlandToplevelMapping': self._hypr_map.bound,
                 'toplevelList': tl_known,
                 'toplevelListInitialComplete': bool(tl_snap.initial_complete),
                 'toplevelListHealth': tl_snap.health.state.value,
@@ -1150,19 +1193,33 @@ class WaylandBridge(object):
             return
         if self._ext_list.owns_object(obj_id):
             name = self._ext_list.manager_global
+            prev_entries = {e.lifetime for e in self._ext_list.snapshot.toplevels}
             result = self._ext_list.dispatch(obj_id, opcode, payload)
             if result is not None:
                 if result[1].disconnected:
+                    for life in prev_entries:
+                        self._hypr_map.retire_handle(life)
                     self._manager_deadlines.pop('ext_list', None)
                     self._retry_manager(name)
                     self._list_sync_id = None
                     self.protocols.pop(EXT_TOPLEVEL_LIST_IFACE, None)
                     self._update_connection_health()
+                elif self._hypr_map.bound:
+                    curr_entries = {e.lifetime for e in result[0].toplevels}
+                    for life in prev_entries - curr_entries:
+                        self._hypr_map.retire_handle(life)
+                    for life in curr_entries - prev_entries:
+                        self._hypr_map.request_for_ext(life.handle, life)
                 self._enqueue('toplevel_list', result)
             return
         if self._ext_ws.dispatch_retired(obj_id, opcode, payload):
             return
         if self._ext_list.dispatch_retired(obj_id, opcode, payload):
+            return
+        if self._hypr_map.dispatch_retired(obj_id, opcode, payload):
+            return
+        if self._hypr_map.owns_object(obj_id):
+            self._hypr_map.dispatch(obj_id, opcode, payload)
             return
         if obj_id in self._retired_wlr_managers:
             if opcode == MGR_TOPLEVEL and len(payload) == 4:
@@ -1187,12 +1244,17 @@ class WaylandBridge(object):
                     raise ValueError('invalid_object_id')
                 self._pending.pop(new_id, None)
                 if new_id in self.toplevels:
+                    old_win = self.toplevels[new_id]
+                    if old_win.lifetime is not None:
+                        self._hypr_map.retire_handle(old_win.lifetime)
                     self._lifetimes.retire(new_id)
                     if self.focused_wid == new_id:
                         self.focused_wid = None
                         self._enqueue('focus', None)
                 lifetime = self._lifetimes.register(new_id)
                 self.toplevels[new_id] = Toplevel(new_id, lifetime=lifetime)
+                if self._hypr_map.bound:
+                    self._hypr_map.request_for_wlr(new_id, lifetime)
                 self._epochs.next_revision()
                 now_ts = time.monotonic()
                 self._last_snapshot_ts = now_ts
@@ -1268,6 +1330,8 @@ class WaylandBridge(object):
         elif opcode == H_CLOSED:
             # Immediately invalidate and retire handle on closure; never wait for H_DONE.
             self._pending.pop(obj_id, None)
+            if win.lifetime is not None:
+                self._hypr_map.retire_handle(win.lifetime)
             self._lifetimes.retire(obj_id)
             self._epochs.next_revision()
             now_ts = time.monotonic()
