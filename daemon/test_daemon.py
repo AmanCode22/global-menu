@@ -303,6 +303,16 @@ assert command_results == [{
     command_results
 print('failed activation result reporting OK')
 
+command_results.clear()
+command_daemon.handle_command = lambda request: (_ for _ in ()).throw(
+        RuntimeError('synthetic command failure'))
+command_daemon._run_command({
+    'cmd': 'activate', 'requestId': 'test-2', 'label': 'Save'})
+assert command_results == [{
+    'type': 'command-result', 'id': 'test-2', 'label': 'Save', 'ok': False}], \
+    command_results
+print('command exception reporting OK')
+
 # --- failed synthesized keystrokes surface their actual error ---------------
 import keyer as keyer_module
 

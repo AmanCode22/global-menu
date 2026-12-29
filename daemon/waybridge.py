@@ -233,6 +233,7 @@ class WaylandBridge(object):
         self._ready_since = None
         self._globals = {}
         self._recover = {}
+        self._recover_attempts = {}
         self._wlr_sync_id = None
         self._sync_deadline = None
         self._manager_deadline = None
@@ -334,6 +335,7 @@ class WaylandBridge(object):
             self._retire_wlr(reason)
             self._globals.clear()
             self._recover.clear()
+            self._recover_attempts.clear()
             self.protocols.clear()
             self._registry_id = self._list_sync_id = self._sync_deadline = None
             self._initial_sync_id = self._manager_deadline = None
@@ -353,32 +355,36 @@ class WaylandBridge(object):
                 self._notify('toplevel_list', tl)
 
     def focused_summary(self):
-        win = self.focused_window()
-        if win is None:
-            return None, None
-        return win.app_id, win.title
+        with self._lock:
+            win = self.focused_window()
+            if win is None:
+                return None, None
+            return win.app_id, win.title
 
     def focused_window(self):
-        if self.connection_epoch and not self.has_toplevels():
-            return None
-        return self.toplevels.get(self.focused_wid)
+        with self._lock:
+            if self.connection_epoch and not self.has_toplevels():
+                return None
+            return self.toplevels.get(self.focused_wid)
 
     # ----------------------------------------------------------------- start
 
     def start(self):
-        if self._stop.is_set():
-            return False
-        if not self._running:
-            self._running = True
-            self._thread = threading.Thread(target=self._run, name='wayland-bridge', daemon=True)
-            self._thread.start()
-        return True
+        with self._lock:
+            if self._stop.is_set():
+                return False
+            if not self._running:
+                self._running = True
+                self._thread = threading.Thread(target=self._run, name='wayland-bridge', daemon=True)
+                self._thread.start()
+            return True
 
     def stop(self):
         self._stop.set()
-        self._running = False
-        self.state = 'stopping'
-        sock = self._sock
+        with self._lock:
+            self._running = False
+            self.state = 'stopping'
+            sock = self._sock
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -388,8 +394,10 @@ class WaylandBridge(object):
             self._thread.join()
             self._thread = None
         elif sock is not None:
-            sock.close()
-            self._sock = None
+            with self._lock:
+                if self._sock is sock:
+                    self._sock = None
+                sock.close()
         if self._rfd is not None:
             os.close(self._rfd)
             os.close(self._wfd)
@@ -449,43 +457,49 @@ class WaylandBridge(object):
         return min(8.0, .25 * 2 ** min(failures, 6)) * random.uniform(.75, 1.)
 
     def _transition(self, state):
-        self.state = state
+        with self._lock:
+            self.state = state
         self._notify('update', None)
 
     def _run(self):
         failures = 0
         while not self._stop.is_set():
-            self.connection_epoch += 1
+            with self._lock:
+                self.connection_epoch += 1
             self._ready_since = None
             try:
                 self._transition('connecting')
                 path = socket_path()
                 if not path:
                     raise WaylandError('missing runtime directory')
-                self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self._sock.settimeout(.5)
-                self._sock.connect(path)
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                with self._lock:
+                    self._sock = sock
+                sock.settimeout(.5)
+                sock.connect(path)
                 if self._stop.is_set():
                     break
                 self._transition('synchronizing')
                 self._handshake()
                 self._read_loop()
-            except (OSError, WaylandError, ValueError, struct.error) as exc:
-                self._log('wayland connection failed: %s' % exc)
+            except Exception as exc:
+                self._log('wayland connection failed (%s)' % type(exc).__name__)
             finally:
                 if self._ready_since is not None and time.monotonic() - self._ready_since >= 30:
                     failures = 0
-                self.state = 'disconnected'
                 self._invalidate('socket_lost', notify_loss=self._ready_since is not None)
-                if self._sock is not None:
-                    self._sock.close()
-                    self._sock = None
+                with self._lock:
+                    self.state = 'disconnected'
+                    sock, self._sock = self._sock, None
+                    if sock is not None:
+                        sock.close()
             if self._stop.is_set():
                 break
             self._transition('retry_scheduled')
             self._stop.wait(self._delay(failures))
             failures = min(6, failures + 1)
-        self.state = 'stopping'
+        with self._lock:
+            self.state = 'stopping'
 
     def _remaining(self):
         remaining = self._sync_deadline - time.monotonic()
@@ -592,6 +606,7 @@ class WaylandBridge(object):
         (name,) = self._parse_args('u', payload)
         self._globals.pop(name, None)
         self._recover.pop(name, None)
+        self._recover_attempts.pop(name, None)
         if self.manager_global is not None and name == self.manager_global:
             self._enqueue('wlr_lost', 'toplevel_global_removed')
             return
@@ -648,44 +663,47 @@ class WaylandBridge(object):
 
     def workspace_topology(self):
         """Return the latest atomically committed ext-workspace-v1 snapshot."""
-        return self._topology_snapshot
+        with self._lock:
+            return self._topology_snapshot
 
     def toplevel_list(self):
         """Return the independent ext-foreign-toplevel-list-v1 snapshot."""
-        return self._toplevel_list_snapshot
+        with self._lock:
+            return self._toplevel_list_snapshot
 
     def capabilities(self):
         """Explicit protocol-first capability report for the active session."""
-        protos = getattr(self, 'protocols', {})
-        cap_set = self._capability_set()
-        ws_snap = self._topology_snapshot
-        tl_snap = self._toplevel_list_snapshot
-        tl_known = (self._ext_list.bound
-                    and self._ext_list.health_state is EvidenceState.KNOWN)
-        return {
-            'connectionState': self.state,
-            'connectionEpoch': self.connection_epoch,
-            'toplevels': self.has_toplevels(),
-            'wlrToplevels': self.has_toplevels(),
-            'windowManagement': self.has_toplevels(),
-            'fullscreen': self.has_toplevels() and self.manager_version >= 2,
-            'extWorkspace': EXT_WORKSPACE_IFACE in protos,
-            'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
-            'toplevelList': tl_known,
-            'toplevelListInitialComplete': bool(tl_snap.initial_complete),
-            'toplevelListHealth': tl_snap.health.state.value,
-            'toplevelListEpoch': tl_snap.epoch,
-            'workspaceTopology': (self._ext_ws.bound
-                                  and self._ext_ws.health_state is EvidenceState.KNOWN),
-            'workspaceTopologyHealth': ws_snap.health.state.value,
-            'workspaceTopologyEpoch': ws_snap.epoch,
-            'protocols': dict(protos),
-            'workspaceAdapter': getattr(self, 'workspace_provider', None),
-            'capabilitySet': sorted(c.value for c in cap_set),
-            'epoch': self._epochs.epoch,
-            'revision': self._epochs.revision,
-            'health': self._health_state.value,
-        }
+        with self._lock:
+            protos = getattr(self, 'protocols', {})
+            cap_set = self._capability_set()
+            ws_snap = self._topology_snapshot
+            tl_snap = self._toplevel_list_snapshot
+            tl_known = (self._ext_list.bound
+                        and self._ext_list.health_state is EvidenceState.KNOWN)
+            return {
+                'connectionState': self.state,
+                'connectionEpoch': self.connection_epoch,
+                'toplevels': self.has_toplevels(),
+                'wlrToplevels': self.has_toplevels(),
+                'windowManagement': self.has_toplevels(),
+                'fullscreen': self.has_toplevels() and self.manager_version >= 2,
+                'extWorkspace': EXT_WORKSPACE_IFACE in protos,
+                'extToplevelList': EXT_TOPLEVEL_LIST_IFACE in protos,
+                'toplevelList': tl_known,
+                'toplevelListInitialComplete': bool(tl_snap.initial_complete),
+                'toplevelListHealth': tl_snap.health.state.value,
+                'toplevelListEpoch': tl_snap.epoch,
+                'workspaceTopology': (self._ext_ws.bound
+                                      and self._ext_ws.health_state is EvidenceState.KNOWN),
+                'workspaceTopologyHealth': ws_snap.health.state.value,
+                'workspaceTopologyEpoch': ws_snap.epoch,
+                'protocols': dict(protos),
+                'workspaceAdapter': getattr(self, 'workspace_provider', None),
+                'capabilitySet': sorted(c.value for c in cap_set),
+                'epoch': self._epochs.epoch,
+                'revision': self._epochs.revision,
+                'health': self._health_state.value,
+            }
 
     def _current_revision(self, epoch, revision):
         with self._lock:
@@ -1051,7 +1069,13 @@ class WaylandBridge(object):
 
     def _retry_manager(self, name):
         if name in self._globals:
-            self._recover[name] = time.monotonic() + random.uniform(1., 2.)
+            now = time.monotonic()
+            attempt, last_failure = self._recover_attempts.get(name, (0, 0.0))
+            if now - last_failure > 30:
+                attempt = 0
+            delay = min(8.0, .25 * 2 ** min(attempt, 5)) * random.uniform(.75, 1.)
+            self._recover_attempts[name] = (attempt + 1, now)
+            self._recover[name] = now + delay
 
     def _enqueue(self, kind, payload):
         if kind == 'lost':
@@ -1085,16 +1109,18 @@ class WaylandBridge(object):
 
     def window_state(self):
         """Snapshot of the focused window's live state, or None."""
-        win = self.focused_window()
-        if win is None:
-            return None
-        return {'appId': win.app_id, 'title': win.title,
-                'maximized': win.maximized, 'minimized': win.minimized,
-                'fullscreen': win.fullscreen}
+        with self._lock:
+            win = self.focused_window()
+            if win is None:
+                return None
+            return {'appId': win.app_id, 'title': win.title,
+                    'maximized': win.maximized, 'minimized': win.minimized,
+                    'fullscreen': win.fullscreen}
 
     def any_activated(self):
         """False when no toplevel holds activation (e.g. an empty workspace)."""
-        return any(t.activated for t in self.toplevels.copy().values())
+        with self._lock:
+            return any(t.activated for t in self.toplevels.values())
 
     def window_action(self, action, expected=None, *, pinned=None):
         with self._lock:
@@ -1212,6 +1238,7 @@ class WaylandBridge(object):
         return closed
 
     def has_toplevels(self):
-        return (not self._stop.is_set() and self.manager_id is not None
-                and (not self.connection_epoch or
-                     (self.state == 'ready' and self._health_state is EvidenceState.KNOWN)))
+        with self._lock:
+            return (not self._stop.is_set() and self.manager_id is not None
+                    and (not self.connection_epoch or
+                         (self.state == 'ready' and self._health_state is EvidenceState.KNOWN)))

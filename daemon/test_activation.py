@@ -255,6 +255,20 @@ class Activation(unittest.TestCase):
         self.assertEqual(d._workspace_attempts, 3)
         self.assertEqual(d.out.line.call_args.args[0]['type'], 'capabilities')
 
+    def test_stale_workspace_sample_retries_current_provider(self):
+        d = self.d
+        bridge = d.wayland
+        d._ready = True
+        d._workspace_sample_running = True
+        d._sample_provider = Mock(return_value='hyprland')
+        d._refresh_workspace_sample = Mock()
+
+        d._workspace_sample_answered(bridge, 'sway', 0, True)
+
+        self.assertFalse(d._workspace_sample_running)
+        self.assertIsNone(d._workspace_sample)
+        d._refresh_workspace_sample.assert_called_once()
+
     def test_occupied_workspace_does_not_authorize_retained_handle(self):
         d = self.d
         key = self.mapped('google-chrome')

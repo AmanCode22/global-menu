@@ -4,6 +4,7 @@ from pathlib import Path
 import socket
 import struct
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -142,6 +143,58 @@ class Reconnection(unittest.TestCase):
         self.assertTrue(b.capabilities()['toplevelList'])
         self.assertFalse(old.lifetime.matches(b.focused_window().lifetime))
         self.assertEqual(b.connection_epoch, 1)
+
+    def test_unexpected_reader_error_reconnects(self):
+        self.listen()
+        b = self.b
+        b.start()
+        c = self.ready(2)
+        first_epoch = b.connection_epoch
+        b._dispatch = Mock(side_effect=RuntimeError('synthetic reader failure'))
+        c.sendall(frame(4, w.H_DONE))
+        self.until(lambda: b.state == 'retry_scheduled')
+        b._dispatch = w.WaylandBridge._dispatch.__get__(b, w.WaylandBridge)
+        self.ready(1)
+        self.assertGreater(b.connection_epoch, first_epoch)
+        self.assertTrue(b.has_toplevels())
+
+    def test_repeated_manager_failures_back_off_and_recover_budget_resets(self):
+        b = self.b
+        b._globals[8] = b'global'
+        with patch.object(w.time, 'monotonic', return_value=100.0), \
+                patch.object(w.random, 'uniform', return_value=1.0):
+            delays = []
+            for _ in range(7):
+                b._retry_manager(8)
+                delays.append(b._recover[8] - 100.0)
+            self.assertEqual(delays, [.25, .5, 1., 2., 4., 8., 8.])
+        with patch.object(w.time, 'monotonic', return_value=131.0), \
+                patch.object(w.random, 'uniform', return_value=1.0):
+            b._retry_manager(8)
+        self.assertEqual(b._recover[8], 131.25)
+
+    def test_public_snapshots_take_reader_state_lock(self):
+        class ObservedLock:
+            def __init__(self):
+                self.lock = threading.RLock()
+                self.entries = 0
+
+            def __enter__(self):
+                self.lock.acquire()
+                self.entries += 1
+                return self
+
+            def __exit__(self, *_):
+                self.lock.release()
+
+        b = self.b
+        lock = b._lock = ObservedLock()
+        for read in (b.focused_window, b.focused_summary, b.capabilities,
+                     b.evidence_snapshot, b.window_state, b.any_activated,
+                     b.workspace_topology, b.toplevel_list, b.has_toplevels):
+            before = lock.entries
+            read()
+            self.assertGreater(lock.entries, before, read.__name__)
 
     def test_stop_during_retry_and_handshake(self):
         b = self.b

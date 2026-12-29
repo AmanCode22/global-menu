@@ -818,9 +818,10 @@ class GlobalMenuDaemon(object):
 
     def _workspace_sample_answered(self, bridge, provider, rev, result):
         self._workspace_sample_running = False
-        if not self._ready or self._stopping or self.wayland is not bridge:
+        if not self._ready or self._stopping:
             return False
-        if provider != self._sample_provider():
+        if self.wayland is not bridge or provider != self._sample_provider():
+            self._refresh_workspace_sample()
             return False
         if rev != self._workspace_sample_rev:
             self._refresh_workspace_sample()
@@ -896,6 +897,7 @@ class GlobalMenuDaemon(object):
         if not getattr(self, '_ready', True):
             ok = False
         else:
+            ok = False
             try:
                 ok = bool(self.handle_command(request))
             except Exception as exc:      # never die from a bad command
