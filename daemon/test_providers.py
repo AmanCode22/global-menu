@@ -409,7 +409,9 @@ class SnapshotsAndEvidence(unittest.TestCase):
             self.assertFalse(p.authorize_operation(op, list_only, now=101.0).allowed)
         self.assertEqual(p.COMPOSITOR_ASSOCIATION_MATRIX['niri']['adapter_internal_join'],
                          'compositor_window_id')
-        self.assertEqual(p.COMPOSITOR_ASSOCIATION_MATRIX['niri']['cross_protocol_join'], 'unknown')
+        self.assertEqual(p.COMPOSITOR_ASSOCIATION_MATRIX['niri']['cross_protocol_join'],
+                         'ext_foreign_toplevel_identifier')
+        self.assertEqual(p.COMPOSITOR_ASSOCIATION_MATRIX['niri']['wlr_to_ext_join'], 'unknown')
 
     def test_original_timestamps_preserved_across_reconciliation(self):
         proto = self._proto_snapshot(ts=100.0)

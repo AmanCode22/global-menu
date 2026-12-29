@@ -238,6 +238,39 @@ TRUSTWORTHY_BINDING_METHODS = frozenset({
 
 
 @dataclass(frozen=True)
+class ToplevelWindowAssociation:
+    """Verified protocol-handle <-> compositor-IPC-window association.
+
+    Never constructed from titles, app IDs, geometry, or enumeration order.
+    """
+    protocol_lifetime: ObjectLifetime
+    identifier: str
+    adapter_provider: str
+    adapter_epoch: int
+    adapter_window_id: int
+    method: str
+    pid: int | None = None
+    workspace_id: int | str | None = None
+    app_id: str | None = None
+    timestamp: float = 0.0
+
+    def to_identity_binding(self, start_time):
+        if (type(self.pid) is not int or self.pid <= 0
+                or not isinstance(start_time, str) or not start_time):
+            return None
+        binding = IdentityBinding(
+            protocol_lifetime=self.protocol_lifetime,
+            adapter_provider=self.adapter_provider,
+            adapter_epoch=self.adapter_epoch,
+            adapter_window_id=self.adapter_window_id,
+            pid=self.pid,
+            start_time=start_time,
+            method=self.method,
+        )
+        return binding if binding.is_trustworthy() else None
+
+
+@dataclass(frozen=True)
 class IdentityBinding:
     """Explicit trustworthy join between a protocol handle and adapter target.
 
@@ -530,8 +563,9 @@ COMPOSITOR_ASSOCIATION_MATRIX = {
         'window_management': False,
     },
     'niri': {
-        'protocol_identifier': False,
-        'cross_protocol_join': 'unknown',
+        'protocol_identifier': True,
+        'cross_protocol_join': 'ext_foreign_toplevel_identifier',
+        'wlr_to_ext_join': 'unknown',
         'adapter_internal_join': 'compositor_window_id',
         'window_to_workspace': 'adapter_ipc',
         'pid_proof': True,
@@ -1349,6 +1383,96 @@ def unix_request_eof(path, payload, *, deadline=None, limit=MAX_IPC_BYTES):
     return _decode_json(bytes(buf))
 
 
+def parse_niri_toplevel_identifier(identifier):
+    """Parse Niri's ext-foreign-toplevel-list-v1 identifier into exact IPC window ID.
+
+    Live-verified on Niri 26.04: Niri emits the canonical unsigned decimal
+    representation of niri_ipc::Window.id (e.g. "2" -> 2). Reject whitespace,
+    signs, hex prefixes, leading zeros, and non-numeric strings.
+    """
+    if not isinstance(identifier, str) or not identifier:
+        return None
+    if not identifier.isascii() or not identifier.isdigit():
+        return None
+    if len(identifier) > 1 and identifier[0] == '0':
+        return None
+    value = int(identifier)
+    if value < 0 or value > 0xffffffffffffffff or str(value) != identifier:
+        return None
+    return value
+
+
+def niri_toplevel_associations(toplevel_list_snapshot, niri_windows, *,
+                               adapter_epoch, start_times=None, now=None,
+                               max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+    """Build exact ext-foreign-toplevel <-> Niri IPC Window associations.
+
+    Requires a fresh, initially complete ToplevelListSnapshot and unique
+    identifiers/IDs on both sides. Never infers association from titles,
+    app IDs, geometry, or enumeration order; refuses contradictory app_ids.
+    Returns a tuple of ToplevelWindowAssociation (and/or IdentityBinding dict
+    when start_times maps pid -> /proc/<pid>/stat start_time).
+    """
+    if (toplevel_list_snapshot is None
+            or not getattr(toplevel_list_snapshot, 'initial_complete', False)
+            or not toplevel_list_snapshot.is_fresh(now=now, max_age=max_age)
+            or type(adapter_epoch) is not int or adapter_epoch <= 0
+            or not isinstance(niri_windows, list)):
+        return ()
+
+    # Index live ext-foreign-toplevel entries by parsed decimal ID; reject duplicates.
+    entries_by_id = {}
+    ambiguous_ids = set()
+    for entry in toplevel_list_snapshot.toplevels:
+        win_id = parse_niri_toplevel_identifier(entry.identifier)
+        if win_id is None:
+            continue
+        if win_id in entries_by_id:
+            ambiguous_ids.add(win_id)
+        else:
+            entries_by_id[win_id] = entry
+
+    # Index Niri IPC windows by exact integer id; reject duplicates or booleans.
+    windows_by_id = {}
+    for row in niri_windows:
+        if not isinstance(row, dict):
+            continue
+        wid = row.get('id')
+        if type(wid) is not int or wid < 0:
+            continue
+        if wid in windows_by_id:
+            ambiguous_ids.add(wid)
+        else:
+            windows_by_id[wid] = row
+
+    ts = float(toplevel_list_snapshot.timestamp)
+    associations = []
+    for win_id in sorted(entries_by_id):
+        if win_id in ambiguous_ids or win_id not in windows_by_id:
+            continue
+        entry = entries_by_id[win_id]
+        row = windows_by_id[win_id]
+        ipc_app = row.get('app_id') if isinstance(row.get('app_id'), str) else None
+        if entry.app_id and ipc_app and entry.app_id != ipc_app:
+            # Defense in depth: never join contradictory app_ids.
+            continue
+        pid = row.get('pid') if type(row.get('pid')) is int and row.get('pid') > 0 else None
+        ws_id = row.get('workspace_id') if type(row.get('workspace_id')) is int else None
+        associations.append(ToplevelWindowAssociation(
+            protocol_lifetime=entry.lifetime,
+            identifier=entry.identifier,
+            adapter_provider='niri',
+            adapter_epoch=adapter_epoch,
+            adapter_window_id=win_id,
+            method='ext_foreign_toplevel_identifier',
+            pid=pid,
+            workspace_id=ws_id,
+            app_id=entry.app_id or ipc_app,
+            timestamp=min(ts, entry.timestamp) if entry.timestamp > 0 and ts > 0 else (entry.timestamp or ts),
+        ))
+    return tuple(associations)
+
+
 def parse_niri_reply(value, request, *, strict=True):
     """Validate a Niri IPC JSON envelope and return the requested Ok payload."""
     require(isinstance(value, dict) and 'Err' not in value, 'ipc_unavailable')
@@ -1746,6 +1870,22 @@ class NiriAdapter(CompositorAdapter):
             return (ws_id if type(ws_id) is int else None), output
         except (Refused, OSError, ValueError, TypeError):
             return None, ''
+
+    def query_toplevel_associations(self, toplevel_list_snapshot, *, adapter_epoch=1,
+                                    deadline=None, now=None,
+                                    max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+        path = self._environ().get('NIRI_SOCKET')
+        if not path:
+            return ()
+        dl = current_deadline() if deadline is None else deadline
+        try:
+            wins = niri_ipc_request(path, 'Windows', deadline=dl, strict=True)
+        except (Refused, OSError, ValueError, TypeError):
+            return ()
+        return niri_toplevel_associations(
+            toplevel_list_snapshot, wins, adapter_epoch=adapter_epoch,
+            now=now, max_age=max_age,
+        )
 
 
 class SwayAdapter(CompositorAdapter):
