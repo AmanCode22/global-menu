@@ -583,8 +583,9 @@ COMPOSITOR_ASSOCIATION_MATRIX = {
         'output_placement': False,
     },
     'sway': {
-        'protocol_identifier': False,
-        'cross_protocol_join': 'unknown',
+        'protocol_identifier': True,
+        'cross_protocol_join': 'ext_foreign_toplevel_identifier',
+        'wlr_to_ext_join': 'unknown',
         'adapter_internal_join': 'compositor_window_id',
         'window_to_workspace': 'adapter_ipc',
         'pid_proof': True,
@@ -593,6 +594,9 @@ COMPOSITOR_ASSOCIATION_MATRIX = {
     'umbriel': {
         'protocol_identifier': False,
         'cross_protocol_join': 'unknown',
+        'wlr_to_ext_join': 'unknown',
+        'ordered_ipc_events': True,
+        'ipc_window_id_format': 'internal_hex_unmapped',
         'window_to_workspace': 'occupancy_only',
         'pid_proof': False,
         'output_placement': False,
@@ -1565,6 +1569,78 @@ def hyprland_window_associations(mapping_snapshot, clients, *, adapter_epoch,
     return tuple(results)
 
 
+def sway_toplevel_associations(toplevel_list_snapshot, tree, *,
+                               adapter_epoch, now=None,
+                               max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+    """Build exact ext-foreign-toplevel <-> Sway GET_TREE associations.
+
+    Per swaywm/sway (sway/ipc-json.c, sway-ipc.7.scd), window nodes expose
+    "foreign_toplevel_identifier" matching ext-foreign-toplevel-list-v1.
+    Never infers identity from title/name, app_id, geometry, or tree order.
+    Sway provides no wlr <-> ext handle mapping protocol.
+    """
+    if (toplevel_list_snapshot is None
+            or not getattr(toplevel_list_snapshot, 'initial_complete', False)
+            or not toplevel_list_snapshot.is_fresh(now=now, max_age=max_age)
+            or type(adapter_epoch) is not int or adapter_epoch <= 0
+            or not isinstance(tree, dict)):
+        return ()
+
+    entries_by_ident = {}
+    ambiguous = set()
+    for entry in toplevel_list_snapshot.toplevels:
+        ident = entry.identifier
+        if not isinstance(ident, str) or not ident:
+            continue
+        if ident in entries_by_ident:
+            ambiguous.add(ident)
+        else:
+            entries_by_ident[ident] = entry
+
+    nodes_by_ident = {}
+    try:
+        for node in sway_nodes(tree):
+            if node.get('type') not in ('con', 'floating_con'):
+                continue
+            ident = node.get('foreign_toplevel_identifier')
+            if not isinstance(ident, str) or not ident:
+                continue
+            if ident in nodes_by_ident:
+                ambiguous.add(ident)
+            else:
+                nodes_by_ident[ident] = node
+    except Refused:
+        return ()
+
+    ts = float(toplevel_list_snapshot.timestamp)
+    results = []
+    for ident in sorted(entries_by_ident):
+        if ident in ambiguous or ident not in nodes_by_ident:
+            continue
+        entry = entries_by_ident[ident]
+        node = nodes_by_ident[ident]
+        con_id = node.get('id')
+        if type(con_id) is not int or con_id <= 0:
+            continue
+        ipc_app = node.get('app_id') if isinstance(node.get('app_id'), str) else None
+        if entry.app_id and ipc_app and entry.app_id != ipc_app:
+            continue
+        pid = node.get('pid') if type(node.get('pid')) is int and node.get('pid') > 0 else None
+        results.append(ToplevelWindowAssociation(
+            protocol_lifetime=entry.lifetime,
+            identifier=ident,
+            adapter_provider='sway',
+            adapter_epoch=adapter_epoch,
+            adapter_window_id=con_id,
+            method='ext_foreign_toplevel_identifier',
+            pid=pid,
+            workspace_id=None,
+            app_id=entry.app_id or ipc_app,
+            timestamp=min(ts, entry.timestamp) if entry.timestamp > 0 and ts > 0 else (entry.timestamp or ts),
+        ))
+    return tuple(results)
+
+
 def sway_nodes(tree):
     require(isinstance(tree, dict), 'ipc_unavailable')
     stack = [tree]
@@ -1953,6 +2029,22 @@ class SwayAdapter(CompositorAdapter):
             return sway_desktop(sway_ipc_request(path, 4, deadline=dl), target=target)
         except (Refused, OSError, ValueError, TypeError, struct.error):
             return None
+
+    def query_toplevel_associations(self, toplevel_list_snapshot, *, adapter_epoch=1,
+                                    deadline=None, now=None,
+                                    max_age=DEFAULT_SNAPSHOT_MAX_AGE_SEC):
+        path = self._environ().get('SWAYSOCK')
+        if not path:
+            return ()
+        dl = current_deadline() if deadline is None else deadline
+        try:
+            tree = sway_ipc_request(path, 4, deadline=dl)
+        except (Refused, OSError, ValueError, TypeError, struct.error):
+            return ()
+        return sway_toplevel_associations(
+            toplevel_list_snapshot, tree, adapter_epoch=adapter_epoch,
+            now=now, max_age=max_age,
+        )
 
 
 class HyprlandAdapter(CompositorAdapter):
