@@ -125,6 +125,11 @@ local function visibleMenus()
 end
 
 local function appName()
+    local feats = noctalia.state.get("features")
+    if type(feats) == "table" and feats.manualSelection == true and
+            data ~= nil and data.appName ~= nil and data.appName ~= "" then
+        return data.appName
+    end
     if finderShown then return "Finder" end
     if data == nil then return nil end
     if data.appName ~= nil and data.appName ~= "" then return data.appName end

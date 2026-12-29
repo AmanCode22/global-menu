@@ -176,7 +176,7 @@ local function postCommand(body, label)
             liveFeatures.manualSelection == true and data ~= nil and
             (data.source == "dbusmenu" or data.source == "gtk")
         if data == nil or (data.windowId == nil and not manualNative) or
-                noctalia.state.get("finder") == true then
+                (noctalia.state.get("finder") == true and not manualNative) then
             return false
         end
         local live = noctalia.state.get("menu")
@@ -314,6 +314,45 @@ end
 
 -- --------------------------------------------- synthetic app menu surface
 
+local function appendExporterSelection(items, feats)
+    if feats.nativeExporterSelectionBlocked == true then
+        items[#items + 1] = {
+            label = "Explicit menu mapping takes priority",
+            enabled = false,
+        }
+        items[#items + 1] = { separator = true }
+    elseif feats.nativeExporterSelectionAvailable == true then
+        local manual = feats.manualSelection == true
+        items[#items + 1] = {
+            label = manual and "Clear manual native exporter" or "Find native menu exporters",
+            action = manual and { cmd = "clearExporter" } or { cmd = "discoverExporters" },
+        }
+        local found = noctalia.state.get("nativeExporters")
+        if type(found) == "table" and found.epoch == (data and data.epoch) and
+                type(found.candidates) == "table" then
+            if #found.candidates == 0 then
+                items[#items + 1] = {
+                    label = found.done and "No native exporters found" or "Scanning native exporters…",
+                    enabled = false,
+                }
+            else
+                items[#items + 1] = { label = "Select an exporter explicitly", enabled = false }
+                for _, candidate in ipairs(found.candidates) do
+                    if type(candidate) == "table" and type(candidate.id) == "string" and
+                            type(candidate.sender) == "string" and type(candidate.menu_path) == "string" then
+                        local protocol = candidate.kind == "gtk" and "GTK" or "D-BusMenu"
+                        items[#items + 1] = {
+                            label = protocol .. " · " .. candidate.sender .. " · " .. candidate.menu_path,
+                            action = { cmd = "selectExporter", scan = found.scan, exporter = candidate.id },
+                        }
+                    end
+                end
+            end
+        end
+        items[#items + 1] = { separator = true }
+    end
+end
+
 local function buildAppMenu()
     local name = appName() or "Application"
     local feats = features()
@@ -348,41 +387,7 @@ local function buildAppMenu()
         items[#items + 1] = { separator = true }
     end
 
-    if feats.nativeExporterSelectionBlocked == true then
-        items[#items + 1] = {
-            label = "Explicit menu mapping takes priority",
-            enabled = false,
-        }
-    elseif feats.nativeExporterSelectionAvailable == true then
-        local manual = feats.manualSelection == true
-        items[#items + 1] = {
-            label = manual and "Clear manual native exporter" or "Find native menu exporters",
-            action = manual and { cmd = "clearExporter" } or { cmd = "discoverExporters" },
-        }
-        local found = noctalia.state.get("nativeExporters")
-        if type(found) == "table" and found.epoch == (data and data.epoch) and
-                type(found.candidates) == "table" then
-            if #found.candidates == 0 then
-                items[#items + 1] = {
-                    label = found.done and "No native exporters found" or "Scanning native exporters…",
-                    enabled = false,
-                }
-            else
-                items[#items + 1] = { label = "Select an exporter explicitly", enabled = false }
-                for _, candidate in ipairs(found.candidates) do
-                    if type(candidate) == "table" and type(candidate.id) == "string" and
-                            type(candidate.sender) == "string" and type(candidate.menu_path) == "string" then
-                        local protocol = candidate.kind == "gtk" and "GTK" or "D-BusMenu"
-                        items[#items + 1] = {
-                            label = protocol .. " · " .. candidate.sender .. " · " .. candidate.menu_path,
-                            action = { cmd = "selectExporter", scan = found.scan, exporter = candidate.id },
-                        }
-                    end
-                end
-            end
-        end
-        items[#items + 1] = { separator = true }
-    end
+    appendExporterSelection(items, feats)
     -- merge the app's own menu (hidden from the bar) right under About;
     -- its real tree nodes activate through the daemon like any menu item.
     -- Its Quit is left out: the Quit row below already activates it
@@ -474,7 +479,7 @@ local function trashDir()
 end
 
 local function buildFinderMenu()
-    return {
+    local items = {
         -- the home folder in the user's default file manager (inode/directory)
         { label = "New Finder Window", glyph = "folder",
           run = { "xdg-open", noctalia.getenv("HOME") or "." } },
@@ -486,6 +491,17 @@ local function buildFinderMenu()
         -- with every file manager (few register the trash: scheme)
         { label = "Open Trash", glyph = "trash", run = { "xdg-open", trashDir() } },
     }
+    -- Manual native exporter selection must remain reachable even without a
+    -- verified focused application (Level C / Level D environments).
+    local feats = features()
+    if feats.nativeExporterSelectionAvailable == true or feats.nativeExporterSelectionBlocked == true then
+        items[#items + 1] = { separator = true }
+        appendExporterSelection(items, feats)
+        if items[#items] ~= nil and items[#items].separator == true then
+            table.remove(items)
+        end
+    end
+    return items
 end
 
 -- the top-level menus the bar shows: the decorative Finder menus on an
@@ -1366,6 +1382,9 @@ noctalia.state.watch("nativeExporters", function(_value)
     if data == nil then return end
     if mode == MODE_APP then
         specialRoot = buildAppMenu()
+        render()
+    elseif mode == MODE_FINDER then
+        specialRoot = buildFinderMenu()
         render()
     end
 end)
