@@ -6,7 +6,6 @@ import time
 
 import dbus
 
-import accessible
 import compatibility
 from compatibility import Refused, require
 from keyer import Keyer
@@ -66,6 +65,7 @@ def emit_progress(info):
 
 
 def access(target, learn, entry):
+    import accessible
     on_progress = emit_progress if learn else None
     session = accessible.Session(target, guard, Keyer(), on_progress=on_progress)
     try:

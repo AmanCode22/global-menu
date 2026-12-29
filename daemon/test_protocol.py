@@ -511,7 +511,7 @@ class Wire(unittest.TestCase):
         session = Mock()
         session.state.return_value = {a.SELECTED}
         chain = [{'surface': 'tabs'}, {'label':'Home'}]
-        with patch.object(bus_worker.accessible, 'Session', return_value=session), patch.object(
+        with patch.object(a, 'Session', return_value=session), patch.object(
                 bus_worker, 'guard'):
             self.assertIsNone(bus_worker.access(None, False, chain))
         session.activate.assert_called_once_with(chain)
@@ -544,7 +544,7 @@ class Wire(unittest.TestCase):
         def load(page):
             return bus_worker.access(None, False, dict(refresh=previous, reveal=False,
                                                         pages={'Home':page}))
-        with patch.object(bus_worker.accessible, 'Session', return_value=self.s), patch.object(
+        with patch.object(a, 'Session', return_value=self.s), patch.object(
                 bus_worker, 'guard'), patch.object(self.s, 'cleanup'), patch.object(
                 self.s, 'walk', wraps=self.s.walk) as walk:
             fresh = load(previous)

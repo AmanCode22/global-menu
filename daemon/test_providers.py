@@ -729,8 +729,10 @@ class ProbeCoalescing(unittest.TestCase):
                     fn(*args)
                 d.worker.submit.assert_not_called()
                 # Executing the latest settled callback runs exactly one probe.
+                # 5 rapid focus changes in the same burst adaptively scale up
+                # from 35 ms to PROBE_BURST_COALESCE_MS (350 ms).
                 _, ms, fn, args = scheduled[-1]
-                self.assertEqual(ms, gmd.PROBE_COALESCE_MS)
+                self.assertEqual(ms, gmd.PROBE_BURST_COALESCE_MS)
                 fn(*args)
                 d.worker.submit.assert_called_once()
                 self.assertEqual(d.worker.submit.call_args.args[1], d.generation)

@@ -60,6 +60,7 @@ import supervisor
 import state_events
 import private_state
 import compatibility
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import accessible
 from compatibility import REASONS as accessible_reasons, Cache, Refused, require, focus, comm, unique_process_window, matches
@@ -95,6 +96,9 @@ HEARTBEAT_MS = 4000
 CHUNK_SIZE = 48000
 RESEND_AFTER_ACTIVATE_MS = 300
 PROBE_COALESCE_MS = 35
+PROBE_MODERATE_COALESCE_MS = 150
+PROBE_BURST_COALESCE_MS = 350
+ADAPTIVE_WINDOW_SEC = 1.0
 
 
 class StdoutBridge(object):
@@ -115,14 +119,14 @@ class StdoutBridge(object):
             sys.stdout.flush()
 
     def emit_menu(self, app_id, title, source, tree, app_name='', status='',
-                  window_id=None):
+                  window_id=None, encoded_tree=None):
         self.tree_seq += 1
         header = {'type': 'menu', 'app': app_id or '', 'title': title or '',
                   'appName': app_name or '', 'source': source,
                   'windowId': window_id, 'id': self.tree_seq,
                   'status': status}
         self.hud_index = HudIndex(app_id or '', source, window_id, self.tree_seq, tree)
-        body = json.dumps(tree)
+        body = encoded_tree if encoded_tree is not None else json.dumps(tree)
         if len(body) <= CHUNK_SIZE:
             header['tree'] = tree
             self.line(header)
@@ -350,6 +354,7 @@ class GlobalMenuDaemon(object):
         self._heartbeat_id = 0
         self._probe_timer = 0
         self._probe_token = None
+        self._resolve_times = deque(maxlen=12)
         self._resolving = False
         self.last_evidence = None
 
@@ -1183,15 +1188,37 @@ class GlobalMenuDaemon(object):
             self._probe_timer = 0
         self._probe_token = None
 
-    def _schedule_probe(self, token, app_id, tracked):
+    def _adaptive_probe_delay(self, now=None):
+        """Scale probe delay up during rapid focus bursts while keeping
+        isolated focus switches at PROBE_COALESCE_MS (35 ms).
+
+        Authorization revocation is ALWAYS synchronous inside resolve() and
+        never delayed by this scheduler.
+        """
+        current = time.monotonic() if now is None else float(now)
+        cutoff = current - ADAPTIVE_WINDOW_SEC
+        recent = self._resolve_times
+        while recent and recent[0] < cutoff:
+            recent.popleft()
+        recent.append(current)
+        count = len(recent)
+        if count <= 2:
+            return PROBE_COALESCE_MS
+        if count <= 4:
+            return PROBE_MODERATE_COALESCE_MS
+        return PROBE_BURST_COALESCE_MS
+
+    def _schedule_probe(self, token, app_id, tracked, delay_ms=None):
         self._cancel_probe_timer()
         self._probe_token = token
+        wait_ms = PROBE_COALESCE_MS if delay_ms is None else int(delay_ms)
         self._probe_timer = GLib.timeout_add(
-            PROBE_COALESCE_MS, self._launch_probe, token, app_id, tracked)
+            wait_ms, self._launch_probe, token, app_id, tracked)
 
     def _launch_probe(self, token, app_id, tracked):
         self._probe_timer = 0
-        if token != self.generation or self._stopping or self._probe_token != token:
+        if (token != self.generation or self._stopping
+                or self._probe_token != token or self._resolve_id):
             return False
         self._probe_token = None
         self._departed = set()
@@ -1400,9 +1427,10 @@ class GlobalMenuDaemon(object):
         self._departed = None
         tracked = bool(self.wayland and self.wayland.has_toplevels())
         if self.app_id or (not tracked and not self._wayland_ready_epoch):
-            # Invalidate permissions immediately above; coalesce only the
-            # expensive native/compositor probe across rapid focus changes.
-            self._schedule_probe(token, self.app_id, tracked)
+            # Invalidate permissions immediately above; adaptively coalesce only
+            # the expensive native/compositor probe across rapid focus changes.
+            self._schedule_probe(token, self.app_id, tracked,
+                                 delay_ms=self._adaptive_probe_delay())
         return False
 
     def _probe(self, token, app, snapshot, tracked):
@@ -1423,6 +1451,8 @@ class GlobalMenuDaemon(object):
                 except (OSError, subprocess.SubprocessError, ValueError) as exc:
                     self.trace('probe_ipc_failed', error=type(exc).__name__)
                     break
+            if token != self.generation or self._resolve_id:
+                return
             require(not target or target[1] == app, 'probe_app_changed')
             GLib.idle_add(self._bind_focus, token, target)
             pid = target[2] if target else None
@@ -1430,7 +1460,7 @@ class GlobalMenuDaemon(object):
                 pid = None
             result = supervisor.run(dict(native=dict(app=app, pid=pid, tracked=tracked,
                                                      snapshot=snapshot)),
-                                    lambda: token == self.generation)
+                                    lambda: token == self.generation and not self._resolve_id)
             match, gtk = result['match'], result['gtk']
             GLib.idle_add(self._cache_probe, token, result['caches'])
         except supervisor.WorkerError as exc:
@@ -2242,9 +2272,11 @@ class GlobalMenuDaemon(object):
         app = self.app_id or ''
         title = self.app_title or ''
         source = self.source_name if self.last_tree else 'none'
-        _add_accel_labels(self.last_tree)
+        if self.last_tree:
+            _add_accel_labels(self.last_tree)
         window_id = getattr(self.window, 'wid', None)
-        snapshot = (app, title, source, self.status, window_id, json.dumps(self.last_tree))
+        encoded = json.dumps(self.last_tree)
+        snapshot = (app, title, source, self.status, window_id, encoded)
         if snapshot == self.last_snapshot:
             return
         self.last_snapshot = snapshot
@@ -2254,7 +2286,8 @@ class GlobalMenuDaemon(object):
         self.trace('publish', status=self.status, headings=len(self.last_tree),
                    published=self.out.tree_seq+1)
         self.out.emit_menu(app, title, source, self.last_tree,
-                           self.app_name or '', self.status, window_id)
+                           self.app_name or '', self.status, window_id,
+                           encoded_tree=encoded)
 
     # ------------------------------------------------------------------ run
 
