@@ -106,10 +106,12 @@ class Safety(unittest.TestCase):
 
     def test_popup_deactivation_preserves_pin_but_blocks_close(self):
         self.activate_window(14, False)
-        self.assertIs(self.b.focused_window(), self.d.window)
+        self.assertTrue(self.b.focused_window().lifetime.matches(self.d.window.lifetime))
+        self.assertFalse(self.b.focused_window().activated)
         self.assertFalse(self.b.window_action('close', pinned=self.d.window))
         self.activate_window(14)
-        self.assertIs(self.b.focused_window(), self.d.window)
+        self.assertTrue(self.b.focused_window().lifetime.matches(self.d.window.lifetime))
+        self.assertTrue(self.b.focused_window().activated)
 
     def test_sender_death_and_late_unregistration(self):
         r = gmd.Registrar(None)

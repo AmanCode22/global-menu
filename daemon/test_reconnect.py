@@ -168,10 +168,17 @@ class Reconnection(unittest.TestCase):
                 b._retry_manager(8)
                 delays.append(b._recover[8] - 100.0)
             self.assertEqual(delays, [.25, .5, 1., 2., 4., 8., 8.])
+        # Sitting disconnected for >30s without synchronized health MUST NOT reset backoff.
         with patch.object(w.time, 'monotonic', return_value=131.0), \
                 patch.object(w.random, 'uniform', return_value=1.0):
             b._retry_manager(8)
-        self.assertEqual(b._recover[8], 131.25)
+        self.assertEqual(b._recover[8], 139.0)
+        # Actual synchronized health for >=30s DOES reset backoff.
+        b._manager_healthy_since[8] = 140.0
+        with patch.object(w.time, 'monotonic', return_value=171.0), \
+                patch.object(w.random, 'uniform', return_value=1.0):
+            b._retry_manager(8)
+        self.assertEqual(b._recover[8], 171.25)
 
     def test_public_snapshots_take_reader_state_lock(self):
         class ObservedLock:

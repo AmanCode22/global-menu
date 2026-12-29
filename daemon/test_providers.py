@@ -515,9 +515,13 @@ class ReusedHandlesAndDisconnect(unittest.TestCase):
             self.assertFalse(first.activated)
             self.assertIsNone(bridge.focused_window())
             bridge._dispatch(42, wb.H_DONE, b'')
-            self.assertIs(bridge.focused_window(), first)
-            self.assertEqual(first.app_id, 'demo')
-            self.assertTrue(first.activated)
+            committed_first = bridge.focused_window()
+            # Copy-on-write: pre-done reference remains immutable.
+            self.assertEqual(first.app_id, '')
+            self.assertFalse(first.activated)
+            self.assertTrue(committed_first.lifetime.matches(first_life))
+            self.assertEqual(committed_first.app_id, 'demo')
+            self.assertTrue(committed_first.activated)
             # Close and reuse numeric handle 42.
             bridge._dispatch(42, wb.H_CLOSED, b'')
             self.assertFalse(bridge._lifetimes.is_live(first_life))
