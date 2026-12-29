@@ -1,5 +1,6 @@
 """Phase 7D.6 universal compositor-independent capability & unknown-WM acceptance tests."""
 from copy import copy
+from dataclasses import replace
 import http.client
 import json
 import os
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_daemon import gmd
 import providers as p
@@ -68,7 +69,8 @@ def _generic_snapshot(provider_name='unknown-smithay-wm', *, epoch=1, rev=1, ts=
 
 
 class Phase7D6UniversalTests(unittest.TestCase):
-    def test_authorize_reconciled_accepts_unknown_provider_and_cow_snapshots(self):
+    @patch('providers.time.monotonic', return_value=400.0)
+    def test_authorize_reconciled_accepts_unknown_provider_and_cow_snapshots(self, _clock):
         with tempfile.TemporaryDirectory() as tmp:
             d = gmd.GlobalMenuDaemon(tmp, '')
             life = p.ObjectLifetime('unknown-smithay-wm', 1, 42, 1)
@@ -89,6 +91,14 @@ class Phase7D6UniversalTests(unittest.TestCase):
 
             # Zero compositor-name or WLR branding required.
             d._authorize_reconciled(p.OperationKind.WINDOW_MANAGEMENT, 'maximize')
+
+            # The 300-second-old observation is valid only while its exact
+            # live revision is attested, independent of runner uptime.
+            bridge.evidence_snapshot.return_value = replace(
+                snap, live_revision=lambda _ep, _rev: False)
+            with self.assertRaisesRegex(p.Refused, '^stale_snapshot$'):
+                d._authorize_reconciled(p.OperationKind.WINDOW_MANAGEMENT, 'maximize')
+            bridge.evidence_snapshot.return_value = snap
 
             # Unsupported action still fails closed.
             with self.assertRaises(p.Refused) as ctx:
