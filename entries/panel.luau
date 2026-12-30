@@ -194,7 +194,9 @@ local function postCommand(body, label)
         body.windowId = data.windowId
     elseif body.cmd == "readMenu" or body.cmd == "retryMenu" or body.cmd == "clearMenu" or
             body.cmd == "discoverExporters" or body.cmd == "selectExporter" or
-            body.cmd == "clearExporter" then
+            body.cmd == "clearExporter" or body.cmd == "assessCompatibility" or
+            body.cmd == "activateRuntimeA11y" or body.cmd == "applyCompatibility" or
+            body.cmd == "restoreCompatibility" then
         local live = noctalia.state.get("menu")
         if not data or not live or live.id ~= data.id or live.epoch ~= data.epoch or
                 live.windowId ~= data.windowId then return false end
@@ -314,6 +316,57 @@ end
 
 -- --------------------------------------------- synthetic app menu surface
 
+local function appendCompatibilitySetup(items, feats)
+    if feats.compatibilitySetupSupported ~= true or data == nil or (data.app or "") == "" then
+        return
+    end
+    local compat = noctalia.state.get("compatibility")
+    if type(compat) == "table" and compat.epoch == data.epoch and compat.appId == data.app then
+        local st = tostring(compat.status or "unknown")
+        local reason = tostring(compat.reason or "")
+        if reason ~= "" then
+            items[#items + 1] = { label = reason, enabled = false }
+        end
+        if compat.runtimeActivatable == true then
+            items[#items + 1] = {
+                label = "Enable runtime accessibility",
+                action = { cmd = "activateRuntimeA11y" },
+            }
+        end
+        if compat.setupSupported == true and compat.setupApplied ~= true then
+            items[#items + 1] = {
+                label = "Enable compatibility",
+                action = { cmd = "applyCompatibility", confirmed = true },
+            }
+        elseif compat.setupApplied == true then
+            if compat.restartRequired == true then
+                items[#items + 1] = { label = "Restart application to apply", enabled = false }
+            end
+            if compat.userModified == true then
+                items[#items + 1] = { label = "Modified by user — restore skipped", enabled = false }
+            else
+                items[#items + 1] = {
+                    label = "Restore original configuration",
+                    action = { cmd = "restoreCompatibility", confirmed = true },
+                }
+            end
+        end
+        if st ~= "ready" then
+            items[#items + 1] = {
+                label = "Retry compatibility check",
+                action = { cmd = "assessCompatibility" },
+            }
+        end
+        items[#items + 1] = { separator = true }
+    elseif data.source ~= "dbusmenu" and data.source ~= "gtk" then
+        items[#items + 1] = {
+            label = "Compatibility setup…",
+            action = { cmd = "assessCompatibility" },
+        }
+        items[#items + 1] = { separator = true }
+    end
+end
+
 local function appendExporterSelection(items, feats)
     if feats.nativeExporterSelectionBlocked == true then
         items[#items + 1] = {
@@ -387,6 +440,7 @@ local function buildAppMenu()
         items[#items + 1] = { separator = true }
     end
 
+    appendCompatibilitySetup(items, feats)
     appendExporterSelection(items, feats)
     -- merge the app's own menu (hidden from the bar) right under About;
     -- its real tree nodes activate through the daemon like any menu item.
@@ -1376,6 +1430,14 @@ noctalia.state.watch("menu", function(_value)
     if data == nil then return end
     syncFromState()
     render()
+end)
+
+noctalia.state.watch("compatibility", function(_value)
+    if data == nil then return end
+    if mode == MODE_APP then
+        specialRoot = buildAppMenu()
+        render()
+    end
 end)
 
 noctalia.state.watch("nativeExporters", function(_value)

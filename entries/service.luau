@@ -176,6 +176,7 @@ local function retireMenu()
     noctalia.state.set("token", nil)
     noctalia.state.set("features", {})
     noctalia.state.set("nativeExporters", nil)
+    noctalia.state.set("compatibility", nil)
     noctalia.state.set("window", nil)
     noctalia.state.set("desktop", false)
     noctalia.state.set("desktopState", "unknown")
@@ -254,6 +255,24 @@ local function onLine(line)
     elseif kind == "exporter-selection" then
         if msg.ok ~= true then
             noctalia.notifyError("Global Menu", "The selected native exporter is no longer available.")
+        end
+    elseif kind == "compatibility" then
+        if type(msg.data) == "table" then
+            msg.data.epoch = streamId
+            noctalia.state.set("compatibility", msg.data)
+        end
+    elseif kind == "compatibility-result" then
+        if msg.ok ~= true then
+            local err = tostring(msg.error or "failed")
+            if err == "user_modified" then
+                noctalia.notifyError("Global Menu", "Compatibility override was modified by you; original preserved.")
+            else
+                noctalia.notifyError("Global Menu", "Compatibility setup failed.")
+            end
+        elseif msg.restartRequired == true then
+            noctalia.notify("Global Menu", "Compatibility enabled. Restart the application to apply.")
+        elseif msg.status == "restored" then
+            noctalia.notify("Global Menu", "Original application configuration restored.")
         end
     elseif kind == "menu" then
         lastPingMs = noctalia.nowMs()

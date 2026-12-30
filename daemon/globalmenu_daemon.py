@@ -60,6 +60,7 @@ import supervisor
 import state_events
 import private_state
 import compatibility
+import compat_setup
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import accessible
@@ -372,6 +373,8 @@ class GlobalMenuDaemon(object):
         self._exporter_candidates = {}
         self._exporter_selection_id = 0
         self._exporter_pending = None
+        self._compat_cache = {}
+        self._compat_state = None
 
     # ------------------------------------------------------------- logging
 
@@ -588,6 +591,7 @@ class GlobalMenuDaemon(object):
                 exporter_selection_ready and not self.mapping),
             'nativeExporterSelectionBlocked': bool(
                 exporter_selection_ready and self.mapping),
+            'compatibilitySetupSupported': True,
             'providerEpoch': caps.get('epoch', 0),
             'health': caps.get('health', EvidenceState.UNKNOWN.value),
             'wtype': self.keyer.available(),
@@ -1287,9 +1291,75 @@ class GlobalMenuDaemon(object):
             self._cancel_discovery('Cancelled')
             return True
         if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu',
-                   'discoverExporters', 'selectExporter', 'clearExporter') \
+                   'discoverExporters', 'selectExporter', 'clearExporter',
+                   'assessCompatibility', 'activateRuntimeA11y',
+                   'applyCompatibility', 'restoreCompatibility') \
                 and request.get('id') != self.out.tree_seq:
             return False
+        if cmd == 'assessCompatibility':
+            target = self.target
+            if not target or len(target) != 4 or not target[3]:
+                self.out.line({'type': 'compatibility', 'data': compat_setup.assess_compatibility(
+                    self.data_dir, None, has_native_menu=self.source_name in ('dbusmenu', 'gtk'))})
+                return True
+            token = self.generation
+            has_native = self.source_name in ('dbusmenu', 'gtk')
+            def _run_assess():
+                result = compat_setup.assess_compatibility(
+                    self.data_dir, target, has_native_menu=has_native, session_bus=self.session)
+                GLib.idle_add(self._emit_compatibility, token, target, result)
+            try:
+                self.worker.submit(_run_assess)
+            except RuntimeError:
+                return False
+            return True
+        if cmd == 'activateRuntimeA11y':
+            target = self.target
+            if not target or len(target) != 4 or not target[3]:
+                return False
+            token = self.generation
+            def _run_a11y():
+                res = compat_setup.try_runtime_a11y_activation(self.session)
+                def _done():
+                    if token == self.generation:
+                        self._compat_cache.pop(tuple(target), None)
+                        self.out.line({'type': 'compatibility-result', **res})
+                        if res.get('ok'):
+                            self._schedule_resolve()
+                    return False
+                GLib.idle_add(_done)
+            try:
+                self.worker.submit(_run_a11y)
+            except RuntimeError:
+                return False
+            return True
+        if cmd in ('applyCompatibility', 'restoreCompatibility'):
+            if request.get('confirmed') is not True:
+                return False
+            target = self.target
+            if not target or len(target) != 4 or not target[3]:
+                return False
+            token = self.generation
+            is_apply = (cmd == 'applyCompatibility')
+            def _run_setup():
+                res = (compat_setup.apply_setup(self.data_dir, target)
+                       if is_apply else compat_setup.restore_setup(self.data_dir, target[1]))
+                updated = compat_setup.assess_compatibility(
+                    self.data_dir, target,
+                    has_native_menu=self.source_name in ('dbusmenu', 'gtk'),
+                    session_bus=self.session)
+                def _done():
+                    if token == self.generation:
+                        self._compat_cache.pop(tuple(target), None)
+                        self.out.line({'type': 'compatibility-result', **res})
+                        self._emit_compatibility(token, target, updated)
+                    return False
+                GLib.idle_add(_done)
+            try:
+                self.worker.submit(_run_setup)
+            except RuntimeError:
+                return False
+            return True
         if cmd == 'discoverExporters':
             self._exporter_scan_id += 1
             scan_id = self._exporter_scan_id
@@ -1761,6 +1831,12 @@ class GlobalMenuDaemon(object):
         )
         require(perm.allowed, perm.reason or 'unauthorized')
 
+    def _emit_compatibility(self, token, target, data):
+        if token == self.generation and target == self.target:
+            self._compat_state = data
+            self.out.line({'type': 'compatibility', 'data': data})
+        return False
+
     def resolve(self):
         retained_exporter = self._manual_exporter
         self._cancel_probe_timer()
@@ -1784,6 +1860,7 @@ class GlobalMenuDaemon(object):
         self.target = None
         self._target_observed_at = 0.0
         self._sway_associations = ()
+        self._compat_state = None
         self.status = ''
         self.window = self.wayland.focused_window() if self.wayland and not empty else None
         self.app_id, self.app_title = ((self.window.app_id, self.window.title)
