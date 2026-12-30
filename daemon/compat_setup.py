@@ -86,7 +86,7 @@ def _read_bounded_proc(path, limit):
 
 def _read_regular_file(path, limit=MAX_DESKTOP_BYTES):
     """Read a regular file without following a final symlink."""
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -156,10 +156,12 @@ def detect_packaging(pid, proc=Path('/proc')):
     root = proc / str(pid)
     # 1. Flatpak (via .flatpak-info in mount namespace).
     fp_info = root / 'root' / '.flatpak-info'
-    if fp_info.exists():
+    fp_bytes = _read_regular_file(fp_info)
+    if fp_bytes is not None:
         cfg = configparser.ConfigParser(interpolation=None)
         try:
-            if cfg.read(fp_info):
+            cfg.read_string(fp_bytes.decode('utf-8'))
+            if cfg.has_section('Application'):
                 raw_name = cfg.get('Application', 'name', fallback='')
                 fp_id = _safe_flatpak_id(raw_name)
                 if fp_id:
@@ -174,8 +176,15 @@ def detect_packaging(pid, proc=Path('/proc')):
                         info['has_flatpak_atspi_bus'] = stat.S_ISSOCK(st.st_mode)
                     except OSError:
                         info['has_flatpak_atspi_bus'] = False
+                    # Resolve toolkit artifacts inside the process mount namespace.
+                    try:
+                        exe = os.readlink(root / 'exe')
+                        if os.path.isabs(exe) and not exe.endswith(' (deleted)'):
+                            info['exe_dir'] = str(root / 'root' / exe.lstrip('/')).rsplit('/', 1)[0]
+                    except OSError:
+                        pass
                     return info
-        except (OSError, configparser.Error):
+        except (OSError, UnicodeError, configparser.Error):
             pass
 
     # 2. AppImage (via APPIMAGE env var or /tmp/.mount_ path).

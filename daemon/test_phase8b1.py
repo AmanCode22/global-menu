@@ -83,6 +83,13 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                     cs._replace_if_unchanged(path, b'new', None)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_packaging_probe_handles_unreadable_proc_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            with patch.object(cs.os, 'open', side_effect=PermissionError('denied')):
+                result = cs.detect_packaging(123, proc=proc)
+            self.assertEqual(result['packaging'], 'unknown')
+
     def test_restore_checks_hash_of_second_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -102,10 +109,14 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             }
             cs._write_backup(data_dir, app_id, record)
             with patch.object(cs.compatibility, '_start_time', return_value='42'), \
+                    patch.object(cs, 'detect_packaging', return_value={'packaging': 'system'}), \
                     patch.object(cs, '_launcher_for_target', return_value=(
                         'user', path.name, path, b'old applied file', '/opt/chrome')), \
-                    patch.object(cs, '_backup_file_state', return_value=(True, False, path)):
+                    patch.object(cs, '_backup_file_state', return_value=(True, False, path)), \
+                    patch.object(cs, '_private_file_state', return_value=(True, b'new user edit')), \
+                    patch.object(cs, '_remove_if_unchanged') as remove:
                 result = cs.restore_setup(data_dir, target, env={'XDG_DATA_HOME': str(user_data)})
+                remove.assert_not_called()
             self.assertEqual(result['error'], 'user_modified')
             self.assertEqual(path.read_bytes(), b'new user edit')
             self.assertIsNotNone(cs._read_backup(data_dir, app_id))
