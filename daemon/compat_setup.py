@@ -855,7 +855,7 @@ def _a11y_status(session_bus):
         return False, None
 
 
-def try_runtime_a11y_activation(session_bus):
+def try_runtime_a11y_activation(session_bus, authorize=None):
     """Safely request org.a11y.Status.IsEnabled=True on the session AT-SPI bus.
 
     Never enables ScreenReaderEnabled and never modifies disk configuration.
@@ -866,6 +866,8 @@ def try_runtime_a11y_activation(session_bus):
         import dbus
         props = session_bus.get_object('org.a11y.Bus', '/org/a11y/bus', introspect=False)
         iface = dbus.Interface(props, 'org.freedesktop.DBus.Properties')
+        if authorize is not None and not authorize():
+            return {'ok': False, 'error': 'stale_request'}
         iface.Set('org.a11y.Status', 'IsEnabled', dbus.Boolean(True), timeout=.5)
         enabled = bool(iface.Get('org.a11y.Status', 'IsEnabled', timeout=.35))
         return {'ok': enabled, 'a11yEnabled': enabled, 'scope': 'session'}

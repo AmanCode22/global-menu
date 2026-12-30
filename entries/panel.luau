@@ -321,7 +321,8 @@ local function appendCompatibilitySetup(items, feats)
         return
     end
     local compat = noctalia.state.get("compatibility")
-    if type(compat) == "table" and compat.epoch == data.epoch and compat.appId == data.app then
+    if type(compat) == "table" and compat.epoch == data.epoch and
+            compat.menuId == data.id and compat.appId == data.app then
         local st = tostring(compat.status or "unknown")
         local reason = tostring(compat.reason or "")
         if reason ~= "" then
@@ -334,7 +335,7 @@ local function appendCompatibilitySetup(items, feats)
             }
             items[#items + 1] = {
                 label = "Enable accessibility for this session",
-                action = { cmd = "activateRuntimeA11y" },
+                action = { cmd = "activateRuntimeA11y", confirmed = true },
             }
         end
         if compat.setupSupported == true and compat.setupApplied ~= true then

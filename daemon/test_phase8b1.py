@@ -481,6 +481,29 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                 self.assertTrue(restored['ok'])
                 self.assertFalse(override.exists())
 
+    def test_compatibility_approval_expires_on_protocol_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = gmd.GlobalMenuDaemon(tmp, '')
+            d.out = gmd.StdoutBridge()
+            d.target = (1, 'org.example.App', os.getpid(), '123')
+            d.window = Mock()
+            d.wayland = Mock()
+            d.wayland.focused_window.return_value = d.window
+            evidence = Mock()
+            evidence.is_fresh.return_value = True
+            d.wayland.evidence_snapshot.return_value = evidence
+            with patch.object(cs.compatibility, '_start_time', return_value='123'):
+                context = d._capture_compatibility_context()
+                self.assertIsNotNone(context)
+                evidence.is_fresh.return_value = False
+                self.assertFalse(d._compatibility_current(context))
+                d._compat_context = context
+                d._compat_state = {'setupSupported': True, 'runtimeActivatable': True}
+                for cmd in ('applyCompatibility', 'activateRuntimeA11y'):
+                    self.assertFalse(d.handle_command({
+                        'cmd': cmd, 'id': d.out.tree_seq, 'confirmed': True}))
+            d.worker.shutdown()
+
     def test_daemon_requires_explicit_confirmation_for_setup_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = gmd.GlobalMenuDaemon(tmp, '')
@@ -488,6 +511,7 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             d.target = (1, 'org.example.App', os.getpid(), '123')
             self.assertFalse(d.handle_command({'cmd': 'applyCompatibility', 'id': d.out.tree_seq}))
             self.assertFalse(d.handle_command({'cmd': 'restoreCompatibility', 'id': d.out.tree_seq}))
+            self.assertFalse(d.handle_command({'cmd': 'activateRuntimeA11y', 'id': d.out.tree_seq}))
 
     def test_appimage_detection_and_runtime_a11y_activation(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -375,6 +375,7 @@ class GlobalMenuDaemon(object):
         self._exporter_pending = None
         self._compat_cache = {}
         self._compat_state = None
+        self._compat_context = None
 
     # ------------------------------------------------------------- logging
 
@@ -1297,83 +1298,76 @@ class GlobalMenuDaemon(object):
                 and request.get('id') != self.out.tree_seq:
             return False
         if cmd == 'assessCompatibility':
-            target = self.target
-            if not target or len(target) != 4 or not target[3]:
-                self.out.line({'type': 'compatibility', 'data': compat_setup.assess_compatibility(
-                    self.data_dir, None, has_native_menu=self.source_name in ('dbusmenu', 'gtk'))})
-                return True
-            token = self.generation
+            context = self._capture_compatibility_context()
+            if context is None:
+                self.out.line({'type': 'compatibility-result', 'ok': False,
+                               'error': 'stale_request'})
+                return False
+            self._compat_context = None
+            self._compat_state = None
+            token, target, revision, evidence = context
             has_native = self.source_name in ('dbusmenu', 'gtk')
             has_menu = bool(self.last_tree) and self.source_name in (
                 'dbusmenu', 'gtk', 'atspi')
             def _run_assess():
+                if not self._compatibility_current(context):
+                    return
                 result = compat_setup.assess_compatibility(
                     self.data_dir, target, has_native_menu=has_native,
                     has_menu=has_menu, session_bus=self.session)
-                GLib.idle_add(self._emit_compatibility, token, target, result)
+                GLib.idle_add(self._emit_compatibility, context, result)
             try:
                 self.worker.submit(_run_assess)
             except RuntimeError:
                 return False
             return True
-        if cmd == 'activateRuntimeA11y':
-            target = self.target
-            if not target or len(target) != 4 or not target[3]:
-                return False
-            token = self.generation
-            def _run_a11y():
-                res = compat_setup.try_runtime_a11y_activation(self.session)
-                def _done():
-                    if (token == self.generation and target == self.target
-                            and compatibility._start_time(target[2]) == target[3]):
-                        self._compat_cache.pop(tuple(target), None)
-                        self.out.line({'type': 'compatibility-result', **res})
-                        if res.get('ok'):
-                            self._schedule_resolve()
-                    return False
-                GLib.idle_add(_done)
-            try:
-                self.worker.submit(_run_a11y)
-            except RuntimeError:
-                return False
-            return True
-        if cmd in ('applyCompatibility', 'restoreCompatibility'):
+        if cmd in ('activateRuntimeA11y', 'applyCompatibility', 'restoreCompatibility'):
             if request.get('confirmed') is not True:
                 return False
-            target = self.target
-            if not target or len(target) != 4 or not target[3]:
+            context = self._compat_context
+            if context is None or not self._compatibility_current(context):
                 return False
-            token = self.generation
-            is_apply = (cmd == 'applyCompatibility')
-            has_native = self.source_name in ('dbusmenu', 'gtk')
-            has_menu = bool(self.last_tree) and self.source_name in (
-                'dbusmenu', 'gtk', 'atspi')
+            token, target, revision, evidence = context
+            if request.get('id') != revision:
+                return False
+            state = self._compat_state or {}
+            if (cmd == 'activateRuntimeA11y' and not state.get('runtimeActivatable')
+                    or cmd == 'applyCompatibility' and not state.get('setupSupported')
+                    or cmd == 'restoreCompatibility' and not state.get('setupApplied')):
+                return False
+            # Consume approval. A retry must acquire a fresh assessment.
+            self._compat_context = None
+            self._compat_state = None
             def _authorized():
+                if not self._compatibility_current(context):
+                    return False
                 try:
-                    bridge = self.wayland
-                    return bool(
-                        token == self.generation and target == self.target
-                        and bridge is not None and self.window is not None
-                        and self._same_window(self.window, bridge.focused_window())
-                    )
+                    self._guard(token, target)
+                    return self._compatibility_current(context)
                 except Exception:
                     return False
             def _run_setup():
                 if not _authorized():
-                    return
-                res = (compat_setup.apply_setup(
-                    self.data_dir, target, authorize=_authorized)
-                    if is_apply else compat_setup.restore_setup(
-                        self.data_dir, target, authorize=_authorized))
-                updated = compat_setup.assess_compatibility(
-                    self.data_dir, target,
-                    has_native_menu=has_native, has_menu=has_menu,
-                    session_bus=self.session)
+                    res = {'ok': False, 'error': 'stale_request'}
+                elif cmd == 'activateRuntimeA11y':
+                    res = compat_setup.try_runtime_a11y_activation(
+                        self.session, authorize=_authorized)
+                elif cmd == 'applyCompatibility':
+                    res = compat_setup.apply_setup(
+                        self.data_dir, target, authorize=_authorized)
+                else:
+                    res = compat_setup.restore_setup(
+                        self.data_dir, target, authorize=_authorized)
                 def _done():
-                    if token == self.generation and target == self.target:
+                    if (token == self.generation and target == self.target
+                            and revision == self.out.tree_seq):
                         self._compat_cache.pop(tuple(target), None)
                         self.out.line({'type': 'compatibility-result', **res})
-                        self._emit_compatibility(token, target, updated)
+                        self.out.line({'type': 'compatibility', 'data': {
+                            'appId': target[1], 'menuId': revision,
+                            'status': 'unknown', 'reason': 'Retry compatibility check'}})
+                        if res.get('ok'):
+                            self._schedule_resolve()
                     return False
                 GLib.idle_add(_done)
             try:
@@ -1852,10 +1846,39 @@ class GlobalMenuDaemon(object):
         )
         require(perm.allowed, perm.reason or 'unauthorized')
 
-    def _emit_compatibility(self, token, target, data):
-        if (token == self.generation and target == self.target
-                and compatibility._start_time(target[2]) == target[3]):
+    def _capture_compatibility_context(self):
+        target = self.target
+        if (not target or len(target) != 4 or not target[3]
+                or self.wayland is None or self._manual_exporter is not None):
+            return None
+        try:
+            evidence = self.wayland.evidence_snapshot()
+            context = (self.generation, target, self.out.tree_seq, evidence)
+            return context if self._compatibility_current(context) else None
+        except Exception:
+            return None
+
+    def _compatibility_current(self, context):
+        """Bind approval to the published menu and live protocol revision."""
+        token, target, revision, evidence = context
+        try:
+            return bool(
+                not self._stopping and not self._resolve_id
+                and not self._empty_workspace and self._manual_exporter is None
+                and token == self.generation and target == self.target
+                and revision == self.out.tree_seq
+                and self.wayland is not None
+                and self._same_window(self.window, self.wayland.focused_window())
+                and evidence.live_revision is not None and evidence.is_fresh()
+                and compatibility._start_time(target[2]) == target[3])
+        except Exception:
+            return False
+
+    def _emit_compatibility(self, context, data):
+        if self._compatibility_current(context):
+            data = dict(data, menuId=context[2])
             self._compat_state = data
+            self._compat_context = context
             self.out.line({'type': 'compatibility', 'data': data})
         return False
 
@@ -1883,6 +1906,7 @@ class GlobalMenuDaemon(object):
         self._target_observed_at = 0.0
         self._sway_associations = ()
         self._compat_state = None
+        self._compat_context = None
         self.status = ''
         self.window = self.wayland.focused_window() if self.wayland and not empty else None
         self.app_id, self.app_title = ((self.window.app_id, self.window.title)

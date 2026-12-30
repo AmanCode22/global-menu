@@ -103,6 +103,11 @@ end
 -- publish a plain-data snapshot for the other entries
 local function publish(menu)
     menu.epoch = streamId
+    local compat = noctalia.state.get("compatibility")
+    if type(compat) == "table" and
+            (compat.epoch ~= streamId or compat.menuId ~= menu.id or compat.appId ~= menu.app) then
+        noctalia.state.set("compatibility", nil)
+    end
     noctalia.state.set("menu", menu)
     noctalia.state.set("hudContext", {
         epoch = streamId, id = menu.id, windowId = menu.windowId,
@@ -257,7 +262,10 @@ local function onLine(line)
             noctalia.notifyError("Global Menu", "The selected native exporter is no longer available.")
         end
     elseif kind == "compatibility" then
-        if type(msg.data) == "table" then
+        local menu = noctalia.state.get("menu")
+        if type(msg.data) == "table" and type(menu) == "table" and
+                menu.epoch == streamId and msg.data.menuId == menu.id and
+                msg.data.appId == menu.app then
             msg.data.epoch = streamId
             noctalia.state.set("compatibility", msg.data)
         end
@@ -266,13 +274,15 @@ local function onLine(line)
             local err = tostring(msg.error or "failed")
             if err == "user_modified" then
                 noctalia.notifyError("Global Menu", "Compatibility override was modified by you; original preserved.")
+            elseif err == "stale_request" then
+                noctalia.notifyError("Global Menu", "The application or menu changed. Retry compatibility check.")
             elseif err == "flatpak_atspi_unavailable" then
                 noctalia.notifyError("Global Menu", "Flatpak AT-SPI access is unavailable; no permission was changed.")
             else
                 noctalia.notifyError("Global Menu", "Compatibility setup failed.")
             end
         elseif msg.restartRequired == true then
-            noctalia.notify("Global Menu", "Compatibility enabled. Restart the application to apply.")
+            noctalia.notify("Global Menu", "Compatibility configuration saved. Restart the application and verify its menu.")
         elseif msg.scope == "session" then
             noctalia.notify("Global Menu", "Accessibility was enabled for this session.")
         elseif msg.status == "restored" then
