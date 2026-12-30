@@ -6,7 +6,11 @@ filesystem permissions, never executes shell strings, and never silently
 terminates applications.
 """
 import configparser
+import base64
+from contextlib import contextmanager
+import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -25,7 +29,7 @@ MAX_DESKTOP_BYTES = 64 * 1024
 MAX_DESKTOP_SCAN = 512
 MAX_ENVIRON_BYTES = 128 * 1024
 MAX_CMDLINE_BYTES = 16 * 1024
-COMPAT_SCHEMA = 1
+COMPAT_SCHEMA = 2
 
 # Exact flag permitted for Chromium/Electron desktop-entry overrides.
 CHROMIUM_A11Y_FLAG = '--force-renderer-accessibility'
@@ -318,19 +322,20 @@ def inject_exec_flag(exec_line, flag):
     if flag != CHROMIUM_A11Y_FLAG or flag in FORBIDDEN_FLAGS:
         raise ValueError('forbidden_flag')
     tokens = parse_exec_line(exec_line)
-    if not tokens:
+    if not tokens or _exec_program(tokens) is None:
         raise ValueError('malformed_exec')
+    for token in tokens[1:]:
+        index = 0
+        while index < len(token):
+            if token[index] == '%':
+                if index + 1 >= len(token) or token[index + 1] not in 'fFuUick%':
+                    raise ValueError('unsupported_field_code')
+                index += 2
+            else:
+                index += 1
     if flag in tokens:
         return exec_line, False
-    # Insert right after the executable (skipping leading `env` assignments if present).
     insert_at = 1
-    if os.path.basename(tokens[0]) == 'env':
-        while insert_at < len(tokens) and '=' in tokens[insert_at] and not tokens[insert_at].startswith('-'):
-            insert_at += 1
-        if insert_at < len(tokens):
-            insert_at += 1
-    # Never insert before the executable itself or after a field code if unnecessary.
-    insert_at = min(insert_at, len(tokens))
     updated = tokens[:insert_at] + [flag] + tokens[insert_at:]
     return ' '.join(format_exec_token(t) for t in updated), True
 
@@ -346,7 +351,12 @@ def rewrite_desktop_entry(raw_bytes, flag):
     if '\x00' in text:
         raise ValueError('invalid_desktop_entry')
     lines = text.splitlines(keepends=True)
-    in_main = False
+    parser = _desktop_sections(raw_bytes)
+    if parser is None:
+        raise ValueError('malformed_desktop_entry')
+    if _dbus_activatable(parser) is not False:
+        raise ValueError('dbus_activatable_unsupported')
+    in_relevant = False
     saw_main = False
     primary_exec = None
     changed = False
@@ -354,22 +364,36 @@ def rewrite_desktop_entry(raw_bytes, flag):
     for line in lines:
         stripped = line.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
-            in_main = stripped == '[Desktop Entry]'
-            if in_main:
+            section = stripped[1:-1]
+            in_relevant = section == 'Desktop Entry' or section.startswith('Desktop Action ')
+            if section == 'Desktop Entry':
                 saw_main = True
             out.append(line)
             continue
-        if in_main and line.startswith('Exec='):
+        if in_relevant and line.startswith('Exec='):
             ending = '\r\n' if line.endswith('\r\n') else ('\n' if line.endswith('\n') else '')
             body = line[5:].rstrip('\r\n')
             updated_exec, did_change = inject_exec_flag(body, flag)
-            primary_exec = updated_exec
+            if not primary_exec and line.startswith('Exec=') and not saw_main:
+                raise ValueError('missing_desktop_exec')
+            if section == 'Desktop Entry':
+                primary_exec = updated_exec
             changed = changed or did_change
             out.append('Exec=' + updated_exec + ending)
             continue
         out.append(line)
     if not saw_main or primary_exec is None:
         raise ValueError('missing_desktop_exec')
+    for section in parser.sections():
+        if section.startswith('Desktop Action '):
+            action_exec = parser.get(section, 'Exec', fallback='')
+            if not action_exec:
+                raise ValueError('unsupported_desktop_action')
+            action_tokens = parse_exec_line(action_exec)
+            main_tokens = parse_exec_line(parser.get('Desktop Entry', 'Exec', fallback=''))
+            if (not action_tokens or not main_tokens
+                    or _exec_program(action_tokens) != _exec_program(main_tokens)):
+                raise ValueError('unsupported_desktop_action')
     return ''.join(out).encode('utf-8'), changed
 
 
@@ -440,12 +464,13 @@ def _backup_path(data_dir, app_id):
 
 
 def _read_backup(data_dir, app_id):
-    path = _backup_path(data_dir, app_id)
     try:
+        path = _backup_path(data_dir, app_id)
         with private_state.stream(path) as stream:
             raw = stream.read(MAX_DESKTOP_BYTES * 2)
         data = json.loads(raw)
-        if isinstance(data, dict) and data.get('schema') == COMPAT_SCHEMA and data.get('appId') == app_id:
+        if (isinstance(data, dict) and data.get('schema') in (1, COMPAT_SCHEMA)
+                and data.get('appId') == app_id):
             return data
     except (FileNotFoundError, OSError, ValueError, TypeError):
         pass
@@ -455,7 +480,7 @@ def _read_backup(data_dir, app_id):
 def _write_backup(data_dir, app_id, record):
     path = _backup_path(data_dir, app_id)
     raw = json.dumps(record).encode('utf-8')
-    if len(raw) > MAX_DESKTOP_BYTES * 2:
+    if len(raw) > MAX_DESKTOP_BYTES * 3:
         raise ValueError('backup_too_large')
     private_state.replace(path, raw)
 
@@ -465,6 +490,328 @@ def _remove_backup(data_dir, app_id):
         private_state.remove(_backup_path(data_dir, app_id))
     except OSError:
         pass
+
+
+@contextmanager
+def _setup_lock(data_dir, app_id):
+    backup = _backup_path(data_dir, app_id)
+    name = backup.stem + '.lock'
+    with private_state.folder(backup.parent) as directory_fd:
+        fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW |
+                     os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
+        try:
+            private_state.checked(os.fstat(fd))
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def _private_file_state(path, limit=MAX_DESKTOP_BYTES):
+    path = Path(path)
+    with private_state.folder(path.parent, create=False) as directory_fd:
+        try:
+            info = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False, None
+        private_state.checked(info)
+        if info.st_size > limit:
+            raise ValueError('oversize_config')
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW |
+                     os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory_fd)
+        try:
+            opened = os.fstat(fd)
+            private_state.checked(opened)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise PermissionError('config_changed')
+            chunks = bytearray()
+            while len(chunks) <= limit:
+                chunk = os.read(fd, min(16384, limit + 1 - len(chunks)))
+                if not chunk:
+                    return True, bytes(chunks)
+                chunks.extend(chunk)
+            raise ValueError('oversize_config')
+        finally:
+            os.close(fd)
+
+
+def _read_at(directory_fd, name):
+    try:
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False, None
+    private_state.checked(info)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC |
+                 os.O_NONBLOCK, dir_fd=directory_fd)
+    try:
+        opened = os.fstat(fd)
+        private_state.checked(opened)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise PermissionError('config_changed')
+        if opened.st_size > MAX_DESKTOP_BYTES:
+            raise ValueError('oversize_config')
+        data = bytearray()
+        while len(data) <= MAX_DESKTOP_BYTES:
+            chunk = os.read(fd, min(16384, MAX_DESKTOP_BYTES + 1 - len(data)))
+            if not chunk:
+                return True, bytes(data)
+            data.extend(chunk)
+        raise ValueError('oversize_config')
+    finally:
+        os.close(fd)
+
+
+def _replace_if_unchanged(path, data, expected):
+    path = Path(path)
+    with private_state.folder(path.parent, create=True) as directory_fd:
+        exists, current = _read_at(directory_fd, path.name)
+        if current != expected or exists != (expected is not None):
+            raise PermissionError('user_modified')
+        name = '.gm-' + hashlib.sha256(os.urandom(32)).hexdigest()
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('short write')
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            exists, current = _read_at(directory_fd, path.name)
+            if current != expected or exists != (expected is not None):
+                raise PermissionError('user_modified')
+            os.replace(name, path.name, src_dir_fd=directory_fd,
+                       dst_dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        finally:
+            try:
+                os.unlink(name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+
+
+def _remove_if_unchanged(path, expected):
+    path = Path(path)
+    with private_state.folder(path.parent, create=False) as directory_fd:
+        exists, current = _read_at(directory_fd, path.name)
+        if not exists or current != expected:
+            raise PermissionError('user_modified')
+        os.unlink(path.name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+
+
+def _target_is_current(target, authorize=None):
+    if not isinstance(target, (tuple, list)) or len(target) != 4:
+        return False
+    _window_id, app_id, pid, start_time = target
+    if (not isinstance(app_id, str) or not app_id
+            or type(pid) is not int or pid <= 0
+            or not isinstance(start_time, str) or not start_time.isdecimal()):
+        return False
+    try:
+        return ((authorize is None or authorize())
+                and compatibility._start_time(pid) == start_time)
+    except Exception:
+        return False
+
+
+def _decode_original(record):
+    encoded = record.get('originalBase64')
+    if encoded is None and isinstance(record.get('originalText'), str):
+        return record['originalText'].encode('utf-8')
+    if not isinstance(encoded, str):
+        return None
+    try:
+        return base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        return None
+
+
+def _restore_snapshot_if_unchanged(path, record):
+    try:
+        exists, current = _private_file_state(path)
+        expected = record.get('appliedSha256')
+        if current is None or hashlib.sha256(current).hexdigest() != expected:
+            return False
+        original = _decode_original(record)
+        if record.get('originalExists', record.get('existedBefore', False)):
+            if original is None:
+                return False
+            _replace_if_unchanged(path, original, current)
+        else:
+            _remove_if_unchanged(path, current)
+        return True
+    except (OSError, ValueError, TypeError, PermissionError):
+        return False
+
+
+def _flatpak_override_path(fp_id, env=None):
+    environ = os.environ if env is None else env
+    data_home = environ.get('XDG_DATA_HOME')
+    if not data_home or not os.path.isabs(data_home):
+        home = environ.get('HOME')
+        if not home or not os.path.isabs(home):
+            return None
+        data_home = os.path.join(home, '.local', 'share')
+    return Path(data_home) / 'flatpak' / 'overrides' / fp_id
+
+
+def _parse_flatpak_policy(text):
+    if not isinstance(text, str) or len(text) > MAX_DESKTOP_BYTES:
+        return None
+    parser = configparser.RawConfigParser(interpolation=None, strict=True)
+    parser.optionxform = str
+    try:
+        parser.read_string(text)
+    except (configparser.Error, ValueError):
+        return None
+    if not parser.has_section('Session Bus Policy'):
+        return None
+    value = parser.get('Session Bus Policy', 'org.a11y.Bus', fallback=None)
+    if value is None:
+        return None
+    return value.strip().lower()
+
+
+def _flatpak_show_policy(runner, fp_id):
+    result = runner(['flatpak', 'override', '--user', '--show', fp_id])
+    output = getattr(result, 'stdout', b'')
+    if isinstance(output, bytes):
+        output = output.decode('utf-8', errors='strict')
+    if not isinstance(output, str):
+        raise ValueError('invalid_flatpak_policy')
+    policy = _parse_flatpak_policy(output)
+    if output.strip() and policy is None:
+        raise ValueError('invalid_flatpak_policy')
+    return policy
+
+
+def _flatpak_override_bytes(original, fp_id):
+    parser = configparser.RawConfigParser(interpolation=None, strict=True)
+    parser.optionxform = str
+    if original:
+        try:
+            parser.read_string(original.decode('utf-8'))
+        except (UnicodeDecodeError, configparser.Error, ValueError):
+            raise ValueError('invalid_flatpak_override')
+    if not parser.has_section('Session Bus Policy'):
+        parser.add_section('Session Bus Policy')
+    parser.set('Session Bus Policy', 'org.a11y.Bus', 'talk')
+    stream = io.StringIO()
+    parser.write(stream, space_around_delimiters=False)
+    return stream.getvalue().encode('utf-8')
+
+
+def _desktop_sections(raw_bytes):
+    try:
+        text = raw_bytes.decode('utf-8')
+        parser = configparser.RawConfigParser(interpolation=None, strict=True)
+        parser.optionxform = str
+        parser.read_string(text)
+        if not parser.has_section('Desktop Entry'):
+            return None
+        return parser
+    except (UnicodeDecodeError, configparser.Error, ValueError):
+        return None
+
+
+def _dbus_activatable(parser):
+    value = parser.get('Desktop Entry', 'DBusActivatable',
+                       fallback='false').strip().lower()
+    return value == 'true' if value in ('true', 'false') else None
+
+
+def _exec_program(tokens):
+    if not tokens or not tokens[0] or '%' in tokens[0]:
+        return None
+    program = tokens[0]
+    name = os.path.basename(program)
+    if name in ('env', 'flatpak', 'snap', 'sh', 'bash', 'dash', 'zsh',
+                'fish', 'python', 'python2', 'python3', 'perl', 'ruby',
+                'busybox', 'gtk-launch', 'gio', 'systemd-run'):
+        return None
+    return program if os.path.isabs(program) else None
+
+
+def _same_process_executable(program, pid, proc):
+    if not program or not os.path.isabs(program):
+        return False
+    try:
+        actual = os.stat(proc / str(pid) / 'exe')
+        launcher = os.stat(program)
+        return (actual.st_dev, actual.st_ino) == (launcher.st_dev, launcher.st_ino)
+    except OSError:
+        return False
+
+
+def _flatpak_run_app(tokens, env=None):
+    if not tokens or os.path.basename(tokens[0]) != 'flatpak':
+        return None
+    environ = os.environ if env is None else env
+    flatpak_path = shutil.which('flatpak', path=environ.get('PATH'))
+    if (not flatpak_path or not os.path.isabs(tokens[0])
+            or os.path.realpath(tokens[0]) != os.path.realpath(flatpak_path)):
+        return None
+    if len(tokens) < 3 or tokens[1] != 'run':
+        return None
+    takes_value = {'--branch', '--arch', '--command', '--cwd'}
+    flags = {'--devel', '--die-with-parent', '--no-a11y-bus',
+             '--no-talk-name', '--no-system-talk-name'}
+    index = 2
+    while index < len(tokens):
+        token = tokens[index]
+        if not token.startswith('-'):
+            return _safe_flatpak_id(token)
+        option = token.split('=', 1)[0]
+        if '=' in token:
+            if option not in takes_value:
+                return None
+        elif option in takes_value:
+            index += 1
+            if index >= len(tokens) or not tokens[index] or tokens[index].startswith('-'):
+                return None
+        elif option not in flags:
+            return None
+        index += 1
+    return None
+
+
+def _desktop_launcher_identity(raw_bytes, target, package, proc, env=None):
+    parser = _desktop_sections(raw_bytes)
+    if parser is None:
+        return None
+    if _dbus_activatable(parser) is not False:
+        return None
+    main_exec = parser.get('Desktop Entry', 'Exec', fallback='')
+    main_tokens = parse_exec_line(main_exec)
+    if not main_tokens:
+        return None
+    if package.get('packaging') == 'flatpak':
+        if _flatpak_run_app(main_tokens, env) != package.get('flatpak_id'):
+            return None
+        for section in parser.sections():
+            if section.startswith('Desktop Action '):
+                action = parser.get(section, 'Exec', fallback='')
+                if (not action or
+                        _flatpak_run_app(parse_exec_line(action) or [], env)
+                        != package.get('flatpak_id')):
+                    return None
+        return 'flatpak'
+    program = _exec_program(main_tokens)
+    if not _same_process_executable(program, target[2], proc):
+        return None
+    for section in parser.sections():
+        if section.startswith('Desktop Action '):
+            action_tokens = parse_exec_line(parser.get(section, 'Exec', fallback=''))
+            if not action_tokens or not _same_process_executable(
+                    _exec_program(action_tokens), target[2], proc):
+                return None
+    return program
 
 
 def _a11y_status(session_bus):
@@ -498,301 +845,471 @@ def try_runtime_a11y_activation(session_bus):
         iface = dbus.Interface(props, 'org.freedesktop.DBus.Properties')
         iface.Set('org.a11y.Status', 'IsEnabled', dbus.Boolean(True), timeout=.5)
         enabled = bool(iface.Get('org.a11y.Status', 'IsEnabled', timeout=.35))
-        return {'ok': enabled, 'a11yEnabled': enabled}
+        return {'ok': enabled, 'a11yEnabled': enabled, 'scope': 'session'}
     except Exception:
         return {'ok': False, 'error': 'a11y_activation_failed'}
 
 
-def assess_compatibility(data_dir, target, *, has_native_menu=False,
-                         session_bus=None, env=None, proc=Path('/proc')):
-    """Assess packaging, toolkit, sandbox, runtime activation & setup options.
+def _invalid_assessment(reason, has_native_menu=False):
+    return {
+        'status': 'unknown',
+        'reason': reason,
+        'packaging': 'unknown',
+        'toolkit': 'unknown',
+        'nativeMenuAvailable': bool(has_native_menu),
+        'a11yBusAvailable': False,
+        'a11yEnabled': None,
+        'sandboxBlocked': False,
+        'runtimeActivatable': False,
+        'setupSupported': False,
+        'setupMethod': 'none',
+        'setupApplied': False,
+        'restartRequired': False,
+        'userModified': False,
+        'functionalityVerified': False,
+    }
 
-    Requires verified target=(window_id, app_id, pid, start_time). Never
-    identifies processes solely by title or name.
-    """
-    if not target or len(target) != 4 or not target[3]:
-        return {
-            'status': 'unknown',
-            'reason': 'No verified focused application',
-            'packaging': 'unknown',
-            'toolkit': 'unknown',
-            'nativeMenuAvailable': bool(has_native_menu),
-            'a11yBusAvailable': False,
-            'a11yEnabled': None,
-            'sandboxBlocked': False,
-            'runtimeActivatable': False,
-            'setupSupported': False,
-            'setupMethod': 'none',
-            'setupApplied': False,
-            'restartRequired': False,
-            'userModified': False,
-        }
-    _wid, app_id, pid, start_time = target
-    if compatibility._start_time(pid) != start_time:
-        return {'status': 'unknown', 'reason': 'Process changed', 'setupSupported': False,
-                'setupApplied': False, 'restartRequired': False, 'userModified': False}
 
+def _launcher_for_target(target, package, env, proc):
+    found = find_desktop_entry(target[1], env=env)
+    if found is None:
+        return None
+    scope, desktop_id, path, raw = found
+    identity = _desktop_launcher_identity(raw, target, package, proc, env)
+    if identity is None:
+        return None
+    return scope, desktop_id, path, raw, identity
+
+
+def _backup_file_state(data_dir, app_id, backup, env):
+    method = backup.get('method')
+    if method == 'desktop_entry':
+        desktop_id = _safe_desktop_id(backup.get('desktopId'))
+        user_dir = _user_applications_dir(env)
+        if not desktop_id or user_dir is None:
+            return False, False, None
+        path = user_dir / desktop_id
+    elif method == 'flatpak_override':
+        fp_id = _safe_flatpak_id(backup.get('flatpakId'))
+        path = _flatpak_override_path(fp_id, env) if fp_id else None
+        if path is None:
+            return False, False, None
+    else:
+        return False, False, None
+    try:
+        exists, current = _private_file_state(path)
+    except FileNotFoundError:
+        exists, current = False, None
+    matches_applied = (
+        exists and current is not None
+        and hashlib.sha256(current).hexdigest() == backup.get('appliedSha256')
+    )
+    original = _decode_original(backup)
+    matches_original = (
+        exists == bool(backup.get(
+            'originalExists', backup.get('existedBefore', False)))
+        and (not exists or (original is not None and current == original))
+    )
+    return matches_applied, matches_original, path
+
+
+def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=False,
+                         session_bus=None, env=None, proc=Path('/proc'),
+                         flatpak_runner=None):
+    """Assess available mechanisms; only a live menu verifies functionality."""
+    if not _target_is_current(target):
+        return _invalid_assessment('No verified focused application', has_native_menu)
+    _wid, app_id, pid, _start_time = target
     build = compatibility.application_build(target)
     pkg = detect_packaging(pid, proc=proc)
     toolkit, has_flag = detect_toolkit(pid, proc=proc, exe_dir=pkg.get('exe_dir'))
     a11y_bus, a11y_enabled = _a11y_status(session_bus)
     backup = _read_backup(data_dir, app_id) if data_dir else None
-    desktop = find_desktop_entry(app_id, env=env)
-    sandbox_blocked = (pkg['packaging'] == 'flatpak' and pkg.get('has_flatpak_atspi_bus') is False)
-
-    user_modified = False
-    setup_applied = False
-    if backup is not None:
-        setup_applied = True
-        if backup.get('method') == 'desktop_entry' and backup.get('desktopId'):
-            user_dir = _user_applications_dir(env)
-            if user_dir is not None:
-                override_path = user_dir / backup['desktopId']
-                curr = _read_regular_file(override_path)
-                if curr is None:
-                    user_modified = True
-                else:
-                    user_modified = (hashlib.sha256(curr).hexdigest() != backup.get('appliedSha256'))
-
-    runtime_activatable = bool(
-        not has_native_menu and a11y_bus and a11y_enabled is False and not sandbox_blocked
+    launcher = _launcher_for_target(target, pkg, env, proc)
+    sandbox_blocked = (
+        pkg['packaging'] == 'flatpak'
+        and pkg.get('has_flatpak_atspi_bus') is not True
     )
     setup_method = 'none'
     setup_supported = False
-    if sandbox_blocked and pkg.get('flatpak_id') and shutil.which('flatpak'):
+    if pkg['packaging'] == 'flatpak' and pkg.get('flatpak_id') and launcher:
         setup_method = 'flatpak_override'
-        setup_supported = True
-    elif toolkit == 'chromium_electron' and desktop is not None:
+        setup_supported = bool(
+            pkg.get('has_flatpak_atspi_bus') is True
+            and (shutil.which('flatpak') or flatpak_runner)
+        )
+    elif toolkit == 'chromium_electron' and pkg['packaging'] != 'flatpak' and launcher:
         setup_method = 'desktop_entry'
         setup_supported = True
 
-    restart_required = False
-    if has_native_menu:
-        status, reason = 'ready', 'Native menu is active'
-    elif setup_applied and toolkit == 'chromium_electron' and not has_flag:
-        status, reason = 'restart_required', 'Restart application to enable menu compatibility'
-        restart_required = True
-    elif setup_applied and sandbox_blocked:
-        status, reason = 'restart_required', 'Restart Flatpak application to apply accessibility access'
-        restart_required = True
+    setup_applied = backup is not None
+    user_modified = False
+    recoverable_backup = backup is not None
+    if backup is not None:
+        if backup.get('schema') == 1 and backup.get('method') == 'flatpak_override':
+            setup_supported = False
+            setup_applied = False
+            recoverable_backup = False
+        else:
+            applied, original, _path = _backup_file_state(data_dir, app_id, backup, env)
+            user_modified = not applied and not original
+            if backup.get('state') == 'prepared' and original:
+                recoverable_backup = False
+            setup_supported = setup_supported and not user_modified
+
+    runtime_activatable = bool(
+        not has_menu and a11y_bus and a11y_enabled is False
+        and pkg['packaging'] != 'flatpak'
+    )
+    restart_required = bool(
+        setup_applied and not has_menu
+        and ((setup_method == 'flatpak_override'
+              and backup.get('targetStartTime', _start_time) == _start_time)
+             or (setup_method == 'desktop_entry' and not has_flag))
+    )
+    functionality_verified = bool(has_menu)
+    if functionality_verified:
+        status, reason = 'ready', 'A live application menu was verified'
+    elif backup is not None and backup.get('schema') == 1 and backup.get('method') == 'flatpak_override':
+        status, reason = 'recovery_required', 'Previous Flatpak setup has no exact restore record'
+    elif user_modified:
+        status, reason = 'user_modified', 'Configuration changed outside Global Menu'
+    elif backup is not None and backup.get('state') == 'prepared':
+        status, reason = 'recovery_required', 'Setup was interrupted; restore or retry to recover'
+    elif restart_required:
+        status, reason = 'restart_required', 'Restart the application, then verify its live menu'
     elif setup_applied:
-        status, reason = 'ready', 'Compatibility setup is applied'
+        status, reason = 'verification_required', 'Setup is present; menu functionality is not verified'
     elif runtime_activatable:
-        status, reason = 'runtime_available', 'Accessibility can be enabled without restarting'
+        status, reason = 'runtime_available', 'Accessibility can be enabled for this session'
+    elif pkg['packaging'] == 'flatpak' and pkg.get('has_flatpak_atspi_bus') is not True:
+        status, reason = 'unsupported', (
+            'The Flatpak AT-SPI socket is unavailable; bus permission alone is insufficient'
+        )
     elif setup_supported and setup_method == 'flatpak_override':
-        status, reason = 'setup_available', 'Flatpak lacks accessibility bus access'
+        status, reason = 'setup_available', (
+            'Grant app-specific AT-SPI bus access, then verify a live menu after restart'
+        )
     elif setup_supported and setup_method == 'desktop_entry':
-        status, reason = 'setup_available', 'Add accessibility flag to user launcher override'
+        status, reason = 'setup_available', 'Add the accessibility flag to the verified user launcher'
     else:
-        status, reason = 'unsupported', 'No automatic compatibility setup available'
+        status, reason = 'unsupported', 'No verified automatic compatibility setup is available'
 
     return {
         'appId': app_id,
         'build': build or '',
         'packaging': pkg['packaging'],
         'toolkit': toolkit,
-        'nativeMenuAvailable': bool(has_native_menu),
+        'nativeMenuAvailable': bool(has_native_menu and has_menu),
         'a11yBusAvailable': a11y_bus,
         'a11yEnabled': a11y_enabled,
         'sandboxBlocked': sandbox_blocked,
+        'flatpakAtspiSocketAvailable': pkg.get('has_flatpak_atspi_bus'),
         'runtimeActivatable': runtime_activatable,
+        'runtimeActivationScope': 'session',
         'setupSupported': setup_supported,
         'setupMethod': setup_method,
-        'setupApplied': setup_applied,
+        'setupApplied': setup_applied and recoverable_backup,
         'restartRequired': restart_required,
         'userModified': user_modified,
+        'functionalityVerified': functionality_verified,
         'status': status,
         'reason': reason,
     }
 
 
-def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'), flatpak_runner=None):
-    """Apply minimal, reversible, user-approved per-application compatibility setup."""
-    if not target or len(target) != 4 or not target[3]:
-        return {'ok': False, 'error': 'no_verified_target'}
-    _wid, app_id, pid, start_time = target
-    if compatibility._start_time(pid) != start_time:
-        return {'ok': False, 'error': 'process_changed'}
+def _encode_original(original):
+    return base64.b64encode(original or b'').decode('ascii')
 
-    build = compatibility.application_build(target) or ''
-    pkg = detect_packaging(pid, proc=proc)
-    toolkit, _has_flag = detect_toolkit(pid, proc=proc, exe_dir=pkg.get('exe_dir'))
 
-    # Case 1: Flatpak missing org.a11y.Bus — minimal talk-name override ONLY.
-    if pkg['packaging'] == 'flatpak' and pkg.get('has_flatpak_atspi_bus') is False:
-        fp_id = pkg.get('flatpak_id')
-        if not fp_id:
-            return {'ok': False, 'error': 'invalid_flatpak_id'}
-        runner = flatpak_runner or (lambda argv: subprocess.run(
-            argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5.0))
-        existing = _read_backup(data_dir, app_id)
-        if existing and existing.get('method') == 'flatpak_override':
-            return {'ok': True, 'status': 'already_applied', 'method': 'flatpak_override',
-                    'restartRequired': True}
-        try:
-            shown = runner(['flatpak', 'override', '--user', '--show', fp_id])
-            prior_text = (shown.stdout.decode('utf-8', errors='replace')
-                          if hasattr(shown, 'stdout') and isinstance(shown.stdout, (bytes, bytearray))
-                          else str(getattr(shown, 'stdout', '') or ''))
-            had_talk = 'org.a11y.Bus=talk' in prior_text or 'org.a11y.Bus' in prior_text
-            if had_talk:
-                return {'ok': True, 'status': 'already_present', 'method': 'flatpak_override',
-                        'restartRequired': False}
-            runner(['flatpak', 'override', '--user', '--talk-name=org.a11y.Bus', fp_id])
-        except (OSError, subprocess.SubprocessError):
-            return {'ok': False, 'error': 'flatpak_override_failed'}
-        _write_backup(data_dir, app_id, {
-            'schema': COMPAT_SCHEMA,
-            'appId': app_id,
-            'build': build,
-            'method': 'flatpak_override',
-            'flatpakId': fp_id,
-            'appliedAt': int(time.time()),
-        })
-        return {'ok': True, 'status': 'applied', 'method': 'flatpak_override',
-                'restartRequired': True}
-
-    # Case 2: Chromium/Electron user desktop-entry override.
-    if toolkit != 'chromium_electron':
-        return {'ok': False, 'error': 'setup_unsupported'}
-    found = find_desktop_entry(app_id, env=env)
-    if found is None:
-        return {'ok': False, 'error': 'desktop_entry_not_found'}
-    scope, desktop_id, src_path, raw_bytes = found
-    user_dir = _user_applications_dir(env)
-    if user_dir is None:
-        return {'ok': False, 'error': 'missing_user_data_dir'}
-    if not _is_under(user_dir / desktop_id, user_dir):
-        return {'ok': False, 'error': 'unsafe_path'}
-
-    existing_backup = _read_backup(data_dir, app_id)
-    override_path = user_dir / desktop_id
-    if existing_backup and existing_backup.get('method') == 'desktop_entry':
-        curr = _read_regular_file(override_path)
-        if curr is not None and hashlib.sha256(curr).hexdigest() == existing_backup.get('appliedSha256'):
-            return {'ok': True, 'status': 'already_applied', 'method': 'desktop_entry',
-                    'restartRequired': True}
-        # Refuse silently overwriting a user-edited override.
-        if curr is not None:
-            return {'ok': False, 'error': 'user_modified'}
-
-    try:
-        rewritten, changed = rewrite_desktop_entry(raw_bytes, CHROMIUM_A11Y_FLAG)
-    except ValueError as exc:
-        return {'ok': False, 'error': str(exc)}
-    if not changed:
-        return {'ok': True, 'status': 'already_present', 'method': 'desktop_entry',
-                'restartRequired': False}
-
-    # Refuse writing through a symlink in ~/.local/share/applications.
-    if override_path.is_symlink():
-        return {'ok': False, 'error': 'unsafe_symlink'}
-    existed_before = (scope == 'user')
-    original_bytes = raw_bytes if existed_before else None
-
-    os.makedirs(user_dir, mode=0o700, exist_ok=True)
-    # Atomic write using private temp file in same directory (O_NOFOLLOW).
-    tmp_path = user_dir / ('.' + desktop_id + '.gm-tmp')
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-    try:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
-        fd = os.open(tmp_path, flags, 0o600)
-        try:
-            os.write(fd, rewritten)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, override_path)
-    except OSError:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        return {'ok': False, 'error': 'write_failed'}
-
-    _write_backup(data_dir, app_id, {
+def _flatpak_record(app_id, build, fp_id, target_start_time,
+                    original_exists, original, applied):
+    return {
         'schema': COMPAT_SCHEMA,
         'appId': app_id,
         'build': build,
-        'method': 'desktop_entry',
-        'desktopId': desktop_id,
-        'existedBefore': existed_before,
-        'originalText': original_bytes.decode('utf-8') if original_bytes is not None else None,
-        'appliedSha256': hashlib.sha256(rewritten).hexdigest(),
+        'method': 'flatpak_override',
+        'flatpakId': fp_id,
+        'targetStartTime': target_start_time,
+        'originalExists': original_exists,
+        'originalBase64': _encode_original(original),
+        'appliedSha256': hashlib.sha256(applied).hexdigest(),
+        'state': 'prepared',
         'appliedAt': int(time.time()),
-    })
-    return {'ok': True, 'status': 'applied', 'method': 'desktop_entry',
-            'restartRequired': True}
+    }
 
 
-def restore_setup(data_dir, app_id, *, env=None, flatpak_runner=None):
-    """Safely restore the original per-application configuration without
-    clobbering unrelated user edits."""
-    if not isinstance(app_id, str) or not app_id.strip():
-        return {'ok': False, 'error': 'invalid_app_id'}
-    backup = _read_backup(data_dir, app_id)
-    if backup is None:
-        return {'ok': False, 'error': 'no_backup'}
-
-    method = backup.get('method')
-    if method == 'flatpak_override':
-        fp_id = _safe_flatpak_id(backup.get('flatpakId'))
-        if not fp_id:
-            return {'ok': False, 'error': 'invalid_flatpak_id'}
-        runner = flatpak_runner or (lambda argv: subprocess.run(
-            argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5.0))
-        try:
-            runner(['flatpak', 'override', '--user', '--no-talk-name=org.a11y.Bus', fp_id])
-        except (OSError, subprocess.SubprocessError):
-            return {'ok': False, 'error': 'flatpak_restore_failed'}
-        _remove_backup(data_dir, app_id)
-        return {'ok': True, 'status': 'restored', 'method': 'flatpak_override'}
-
-    if method == 'desktop_entry':
-        desktop_id = _safe_desktop_id(backup.get('desktopId'))
-        user_dir = _user_applications_dir(env)
-        if not desktop_id or user_dir is None:
+def _apply_flatpak(data_dir, target, package, launcher, build, *, env, proc,
+                   authorize, runner):
+    app_id = target[1]
+    fp_id = _safe_flatpak_id(package.get('flatpak_id'))
+    if not fp_id or launcher[4] != 'flatpak':
+        return {'ok': False, 'error': 'flatpak_launcher_unverified'}
+    if package.get('has_flatpak_atspi_bus') is not True:
+        return {'ok': False, 'error': 'flatpak_atspi_unavailable'}
+    if not runner:
+        runner = lambda argv: subprocess.run(
+            argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5.0)
+    try:
+        policy = _flatpak_show_policy(runner, fp_id)
+        if policy == 'talk':
+            return {'ok': True, 'status': 'already_present',
+                    'method': 'flatpak_override', 'restartRequired': False}
+        path = _flatpak_override_path(fp_id, env)
+        if path is None:
             return {'ok': False, 'error': 'unsafe_path'}
-        override_path = user_dir / desktop_id
-        if override_path.is_symlink():
-            return {'ok': False, 'error': 'unsafe_symlink'}
-        curr = _read_regular_file(override_path)
-        if curr is None:
+        with private_state.folder(path.parent, create=True):
+            original_exists, original = _private_file_state(path)
+        updated = _flatpak_override_bytes(original or b'', fp_id)
+        backup = _read_backup(data_dir, app_id)
+        if backup is not None:
+            if backup.get('method') != 'flatpak_override':
+                return {'ok': False, 'error': 'other_setup_active'}
+            if backup.get('schema') == 1:
+                return {'ok': False, 'error': 'legacy_backup_unrecoverable'}
+            applied, original_state, _ = _backup_file_state(data_dir, app_id, backup, env)
+            if applied and backup.get('method') == 'flatpak_override':
+                if backup.get('state') == 'prepared':
+                    backup['state'] = 'applied'
+                    _write_backup(data_dir, app_id, backup)
+                return {'ok': True, 'status': 'already_applied',
+                        'method': 'flatpak_override', 'restartRequired': True}
+            if not original_state:
+                return {'ok': False, 'error': 'user_modified'}
             _remove_backup(data_dir, app_id)
-            return {'ok': True, 'status': 'already_removed', 'method': 'desktop_entry'}
-        if hashlib.sha256(curr).hexdigest() != backup.get('appliedSha256'):
-            return {'ok': False, 'error': 'user_modified'}
-        if backup.get('existedBefore') and isinstance(backup.get('originalText'), str):
-            raw = backup['originalText'].encode('utf-8')
-            tmp_path = user_dir / ('.' + desktop_id + '.gm-restore')
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        record = _flatpak_record(
+            app_id, build, fp_id, target[3], original_exists, original, updated)
+        if not _target_is_current(target, authorize):
+            return {'ok': False, 'error': 'stale_request'}
+        _write_backup(data_dir, app_id, record)
+        try:
+            latest_package = detect_packaging(target[2], proc=proc)
+            if (latest_package.get('packaging') != 'flatpak'
+                    or latest_package.get('flatpak_id') != fp_id
+                    or latest_package.get('has_flatpak_atspi_bus') is not True):
+                _remove_backup(data_dir, app_id)
+                return {'ok': False, 'error': 'flatpak_atspi_unavailable'}
+            if not _target_is_current(target, authorize):
+                _remove_backup(data_dir, app_id)
+                return {'ok': False, 'error': 'stale_request'}
+            _replace_if_unchanged(path, updated, original if original_exists else None)
+            actual_policy = _flatpak_show_policy(runner, fp_id)
+            if actual_policy != 'talk':
+                raise ValueError('flatpak_access_unverified')
+        except Exception as exc:
+            if _restore_snapshot_if_unchanged(path, record):
+                _remove_backup(data_dir, app_id)
+                return {'ok': False, 'error': (
+                    'flatpak_access_unverified' if isinstance(exc, ValueError)
+                    else 'flatpak_override_failed'
+                )}
             try:
-                try:
-                    os.unlink(tmp_path)
-                except FileNotFoundError:
-                    pass
-                fd = os.open(tmp_path, flags, 0o600)
-                try:
-                    os.write(fd, raw)
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                os.replace(tmp_path, override_path)
-            except OSError:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                return {'ok': False, 'error': 'restore_failed'}
-        else:
-            try:
-                os.unlink(override_path)
-            except FileNotFoundError:
-                pass
-        _remove_backup(data_dir, app_id)
-        return {'ok': True, 'status': 'restored', 'method': 'desktop_entry'}
+                exists_now, current_now = _private_file_state(path)
+                original_matches = (
+                    exists_now == original_exists
+                    and (not original_exists or current_now == original)
+                )
+            except (OSError, ValueError):
+                original_matches = False
+            if original_matches:
+                _remove_backup(data_dir, app_id)
+                return {'ok': False, 'error': 'flatpak_override_failed'}
+            return {'ok': False, 'error': 'recovery_required'}
+        record['state'] = 'applied'
+        try:
+            _write_backup(data_dir, app_id, record)
+        except Exception:
+            return {'ok': False, 'error': 'recovery_required'}
+        return {'ok': True, 'status': 'applied', 'method': 'flatpak_override',
+                'restartRequired': True, 'functionalityVerified': False}
+    except (OSError, subprocess.SubprocessError, ValueError, configparser.Error):
+        return {'ok': False, 'error': 'flatpak_override_failed'}
 
-    return {'ok': False, 'error': 'unknown_method'}
+
+def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
+                flatpak_runner=None, authorize=None):
+    """Apply a user-approved setup only for the still-authorized process."""
+    if not _target_is_current(target, authorize):
+        return {'ok': False, 'error': 'no_verified_target'}
+    _wid, app_id, pid, _start = target
+    try:
+        with _setup_lock(data_dir, app_id):
+            if not _target_is_current(target, authorize):
+                return {'ok': False, 'error': 'stale_request'}
+            build = compatibility.application_build(target) or ''
+            package = detect_packaging(pid, proc=proc)
+            toolkit, _has_flag = detect_toolkit(pid, proc=proc,
+                                                exe_dir=package.get('exe_dir'))
+            launcher = _launcher_for_target(target, package, env, proc)
+            if launcher is None:
+                return {'ok': False, 'error': 'launcher_identity_unverified'}
+            if package['packaging'] == 'flatpak':
+                return _apply_flatpak(
+                    data_dir, target, package, launcher, build,
+                    env=env, proc=proc, authorize=authorize,
+                    runner=flatpak_runner)
+            if toolkit != 'chromium_electron' or launcher[4] == 'flatpak':
+                return {'ok': False, 'error': 'setup_unsupported'}
+
+            scope, desktop_id, source_path, raw_bytes, _identity = launcher
+            user_dir = _user_applications_dir(env)
+            if user_dir is None:
+                return {'ok': False, 'error': 'missing_user_data_dir'}
+            override_path = user_dir / desktop_id
+            with private_state.folder(user_dir, create=True):
+                original_exists, original = _private_file_state(override_path)
+            existing = _read_backup(data_dir, app_id)
+            if existing is not None:
+                if existing.get('method') != 'desktop_entry':
+                    return {'ok': False, 'error': 'other_setup_active'}
+                if (existing.get('schema') == 1
+                        and existing.get('method') == 'desktop_entry'):
+                    old = _read_regular_file(override_path)
+                    if old is not None and hashlib.sha256(old).hexdigest() == existing.get('appliedSha256'):
+                        return {'ok': True, 'status': 'already_applied',
+                                'method': 'desktop_entry', 'restartRequired': True}
+                    return {'ok': False, 'error': 'user_modified'}
+                else:
+                    applied, original_state, _ = _backup_file_state(
+                        data_dir, app_id, existing, env)
+                    if applied and existing.get('method') == 'desktop_entry':
+                        if existing.get('state') == 'prepared':
+                            existing['state'] = 'applied'
+                            _write_backup(data_dir, app_id, existing)
+                        return {'ok': True, 'status': 'already_applied',
+                                'method': 'desktop_entry', 'restartRequired': True}
+                    if not original_state:
+                        return {'ok': False, 'error': 'user_modified'}
+                    _remove_backup(data_dir, app_id)
+            rewritten, changed = rewrite_desktop_entry(
+                raw_bytes, CHROMIUM_A11Y_FLAG)
+            if not changed:
+                return {'ok': True, 'status': 'already_present',
+                        'method': 'desktop_entry', 'restartRequired': False}
+            original = original if original_exists else None
+            record = {
+                'schema': COMPAT_SCHEMA,
+                'appId': app_id,
+                'build': build,
+                'method': 'desktop_entry',
+                'desktopId': desktop_id,
+                'targetStartTime': target[3],
+                'originalExists': original_exists,
+                'originalBase64': _encode_original(original),
+                'appliedSha256': hashlib.sha256(rewritten).hexdigest(),
+                'state': 'prepared',
+                'appliedAt': int(time.time()),
+            }
+            if not _target_is_current(target, authorize):
+                return {'ok': False, 'error': 'stale_request'}
+            _write_backup(data_dir, app_id, record)
+            try:
+                latest = find_desktop_entry(app_id, env=env)
+                if (not latest or latest[2] != source_path
+                        or latest[3] != raw_bytes
+                        or _desktop_launcher_identity(
+                            latest[3], target, package, proc, env) is None):
+                    raise PermissionError('launcher_changed')
+                if not _target_is_current(target, authorize):
+                    raise PermissionError('stale_request')
+                _replace_if_unchanged(override_path, rewritten, original)
+            except Exception as exc:
+                if _restore_snapshot_if_unchanged(override_path, record):
+                    _remove_backup(data_dir, app_id)
+                else:
+                    try:
+                        exists_now, current_now = _private_file_state(override_path)
+                        original_matches = (
+                            exists_now == original_exists
+                            and (not original_exists or current_now == original)
+                        )
+                    except (OSError, ValueError):
+                        original_matches = False
+                    if original_matches:
+                        _remove_backup(data_dir, app_id)
+                    else:
+                        return {'ok': False, 'error': 'recovery_required'}
+                return {'ok': False, 'error': (
+                    'stale_request' if str(exc) == 'stale_request'
+                    else 'user_modified' if str(exc) == 'user_modified'
+                    else 'write_failed'
+                )}
+            record['state'] = 'applied'
+            try:
+                _write_backup(data_dir, app_id, record)
+            except Exception:
+                return {'ok': False, 'error': 'recovery_required'}
+            return {'ok': True, 'status': 'applied', 'method': 'desktop_entry',
+                    'restartRequired': True, 'functionalityVerified': False}
+    except PermissionError as exc:
+        return {'ok': False, 'error': str(exc) if str(exc) in
+                ('user_modified', 'stale_request') else 'unsafe_path'}
+    except (OSError, ValueError, TypeError, configparser.Error) as exc:
+        return {'ok': False, 'error': str(exc) if str(exc) in
+                ('malformed_exec', 'unsupported_field_code',
+                 'dbus_activatable_unsupported', 'unsupported_desktop_action')
+                else 'setup_failed'}
+
+
+def restore_setup(data_dir, target, *, env=None, proc=Path('/proc'),
+                  authorize=None):
+    """Restore exact prior bytes only while the target and applied state match."""
+    if not _target_is_current(target, authorize):
+        return {'ok': False, 'error': 'no_verified_target'}
+    app_id = target[1]
+    try:
+        with _setup_lock(data_dir, app_id):
+            if not _target_is_current(target, authorize):
+                return {'ok': False, 'error': 'stale_request'}
+            backup = _read_backup(data_dir, app_id)
+            if backup is None:
+                return {'ok': False, 'error': 'no_backup'}
+            if backup.get('schema') == 1 and backup.get('method') == 'flatpak_override':
+                return {'ok': False, 'error': 'legacy_backup_unrecoverable'}
+            package = detect_packaging(target[2], proc=proc)
+            launcher = _launcher_for_target(target, package, env, proc)
+            if launcher is None:
+                return {'ok': False, 'error': 'launcher_identity_unverified'}
+            if backup.get('method') == 'flatpak_override':
+                if (package.get('packaging') != 'flatpak'
+                        or package.get('flatpak_id') != backup.get('flatpakId')):
+                    return {'ok': False, 'error': 'target_mismatch'}
+                path = _flatpak_override_path(backup['flatpakId'], env)
+            elif backup.get('method') == 'desktop_entry':
+                if launcher[1] != backup.get('desktopId'):
+                    return {'ok': False, 'error': 'target_mismatch'}
+                user_dir = _user_applications_dir(env)
+                if user_dir is None:
+                    return {'ok': False, 'error': 'unsafe_path'}
+                path = user_dir / backup['desktopId']
+            else:
+                return {'ok': False, 'error': 'unknown_method'}
+            applied, original_state, _ = _backup_file_state(
+                data_dir, app_id, backup, env)
+            if not applied and original_state:
+                _remove_backup(data_dir, app_id)
+                return {'ok': True, 'status': 'already_restored',
+                        'method': backup.get('method')}
+            if not applied:
+                return {'ok': False, 'error': 'user_modified'}
+            current_exists, current = _private_file_state(path)
+            if not current_exists or current is None:
+                return {'ok': False, 'error': 'user_modified'}
+            original = _decode_original(backup)
+            if backup.get('originalExists', backup.get('existedBefore', False)):
+                if original is None:
+                    return {'ok': False, 'error': 'invalid_backup'}
+            if not _target_is_current(target, authorize):
+                return {'ok': False, 'error': 'stale_request'}
+            if backup.get('originalExists', backup.get('existedBefore', False)):
+                _replace_if_unchanged(path, original, current)
+            else:
+                _remove_if_unchanged(path, current)
+            _remove_backup(data_dir, app_id)
+            return {'ok': True, 'status': 'restored',
+                    'method': backup.get('method')}
+    except PermissionError as exc:
+        return {'ok': False, 'error': str(exc) if str(exc) in
+                ('user_modified', 'stale_request') else 'unsafe_path'}
+    except (OSError, ValueError, TypeError):
+        return {'ok': False, 'error': 'restore_failed'}

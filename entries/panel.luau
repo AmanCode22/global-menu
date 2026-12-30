@@ -329,7 +329,11 @@ local function appendCompatibilitySetup(items, feats)
         end
         if compat.runtimeActivatable == true then
             items[#items + 1] = {
-                label = "Enable runtime accessibility",
+                label = "Accessibility activation affects this session",
+                enabled = false,
+            }
+            items[#items + 1] = {
+                label = "Enable accessibility for this session",
                 action = { cmd = "activateRuntimeA11y" },
             }
         end

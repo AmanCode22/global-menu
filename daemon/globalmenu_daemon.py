@@ -1304,9 +1304,12 @@ class GlobalMenuDaemon(object):
                 return True
             token = self.generation
             has_native = self.source_name in ('dbusmenu', 'gtk')
+            has_menu = bool(self.last_tree) and self.source_name in (
+                'dbusmenu', 'gtk', 'atspi')
             def _run_assess():
                 result = compat_setup.assess_compatibility(
-                    self.data_dir, target, has_native_menu=has_native, session_bus=self.session)
+                    self.data_dir, target, has_native_menu=has_native,
+                    has_menu=has_menu, session_bus=self.session)
                 GLib.idle_add(self._emit_compatibility, token, target, result)
             try:
                 self.worker.submit(_run_assess)
@@ -1321,7 +1324,8 @@ class GlobalMenuDaemon(object):
             def _run_a11y():
                 res = compat_setup.try_runtime_a11y_activation(self.session)
                 def _done():
-                    if token == self.generation:
+                    if (token == self.generation and target == self.target
+                            and compatibility._start_time(target[2]) == target[3]):
                         self._compat_cache.pop(tuple(target), None)
                         self.out.line({'type': 'compatibility-result', **res})
                         if res.get('ok'):
@@ -1341,15 +1345,32 @@ class GlobalMenuDaemon(object):
                 return False
             token = self.generation
             is_apply = (cmd == 'applyCompatibility')
+            has_native = self.source_name in ('dbusmenu', 'gtk')
+            has_menu = bool(self.last_tree) and self.source_name in (
+                'dbusmenu', 'gtk', 'atspi')
+            def _authorized():
+                try:
+                    bridge = self.wayland
+                    return bool(
+                        token == self.generation and target == self.target
+                        and bridge is not None and self.window is not None
+                        and self._same_window(self.window, bridge.focused_window())
+                    )
+                except Exception:
+                    return False
             def _run_setup():
-                res = (compat_setup.apply_setup(self.data_dir, target)
-                       if is_apply else compat_setup.restore_setup(self.data_dir, target[1]))
+                if not _authorized():
+                    return
+                res = (compat_setup.apply_setup(
+                    self.data_dir, target, authorize=_authorized)
+                    if is_apply else compat_setup.restore_setup(
+                        self.data_dir, target, authorize=_authorized))
                 updated = compat_setup.assess_compatibility(
                     self.data_dir, target,
-                    has_native_menu=self.source_name in ('dbusmenu', 'gtk'),
+                    has_native_menu=has_native, has_menu=has_menu,
                     session_bus=self.session)
                 def _done():
-                    if token == self.generation:
+                    if token == self.generation and target == self.target:
                         self._compat_cache.pop(tuple(target), None)
                         self.out.line({'type': 'compatibility-result', **res})
                         self._emit_compatibility(token, target, updated)
@@ -1832,7 +1853,8 @@ class GlobalMenuDaemon(object):
         require(perm.allowed, perm.reason or 'unauthorized')
 
     def _emit_compatibility(self, token, target, data):
-        if token == self.generation and target == self.target:
+        if (token == self.generation and target == self.target
+                and compatibility._start_time(target[2]) == target[3]):
             self._compat_state = data
             self.out.line({'type': 'compatibility', 'data': data})
         return False

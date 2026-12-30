@@ -1,8 +1,10 @@
 """Phase 8B.1 regression tests: compatibility assessment, safe overrides and restore."""
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import Mock, patch
 
@@ -20,8 +22,11 @@ def _make_fake_proc(base, pid, *, flatpak=None, has_atspi=False, appimage=None,
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(f'[Application]\nname={flatpak}\n[Instance]\napp-commit={"a"*64}\n')
         if has_atspi:
-            # Cannot mknod socket easily in temp dir; create marker and test stat separately.
-            (root / 'root' / 'run' / 'flatpak').mkdir(parents=True, exist_ok=True)
+            socket_path = root / 'root' / 'run' / 'flatpak' / 'at-spi-bus'
+            socket_path.parent.mkdir(parents=True, exist_ok=True)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(socket_path))
+            listener.close()
     env_bytes = f'APPIMAGE={appimage}\x00'.encode() if appimage else b'PATH=/usr/bin\x00'
     (root / 'environ').write_bytes(env_bytes)
     (root / 'cmdline').write_bytes(cmdline)
@@ -48,6 +53,11 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
         out2, changed2 = cs.inject_exec_flag(out, cs.CHROMIUM_A11Y_FLAG)
         self.assertFalse(changed2)
         self.assertEqual(out2, out)
+        escaped, _ = cs.inject_exec_flag(
+            r'/opt/My\ App/chrome --profile-directory=Default',
+            cs.CHROMIUM_A11Y_FLAG)
+        self.assertEqual(cs.parse_exec_line(escaped)[:2],
+                         ['/opt/My App/chrome', cs.CHROMIUM_A11Y_FLAG])
         # Forbidden flags always refused.
         for bad in cs.FORBIDDEN_FLAGS:
             with self.assertRaises(ValueError):
@@ -57,6 +67,8 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             cs.inject_exec_flag('"/unclosed', cs.CHROMIUM_A11Y_FLAG)
         with self.assertRaises(ValueError):
             cs.inject_exec_flag('/usr/bin/app\nrm -rf /', cs.CHROMIUM_A11Y_FLAG)
+        with self.assertRaises(ValueError):
+            cs.inject_exec_flag('/usr/bin/app %Z', cs.CHROMIUM_A11Y_FLAG)
 
     def test_desktop_override_preserves_metadata_idempotent_and_safe_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -66,7 +78,9 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             data_dir = tmp_p / 'plugin_data'
             sys_apps.mkdir(parents=True)
             user_data.mkdir(parents=True)
+            user_data.chmod(0o700)
             data_dir.mkdir(parents=True)
+            data_dir.chmod(0o700)
             sys_entry = sys_apps / 'org.example.Browser.desktop'
             original_sys = (
                 '[Desktop Entry]\n'
@@ -74,11 +88,11 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                 'Icon=example-browser\n'
                 'MimeType=text/html;\n'
                 'StartupWMClass=org.example.Browser\n'
-                'Exec=/opt/example/chrome-app --enable-features=Foo %U\n'
+                f'Exec={tmp_p}/opt/example/chrome-app --enable-features=Foo %U\n'
                 'Actions=NewWindow;\n\n'
                 '[Desktop Action NewWindow]\n'
                 'Name=New Window\n'
-                'Exec=/opt/example/chrome-app --new-window\n'
+                f'Exec={tmp_p}/opt/example/chrome-app --new-window\n'
             )
             sys_entry.write_text(original_sys)
             fake_exe = tmp_p / 'opt' / 'example' / 'chrome-app'
@@ -100,6 +114,10 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                 self.assertTrue(res1['ok'])
                 self.assertEqual(res1['status'], 'applied')
                 self.assertTrue(res1['restartRequired'])
+                applied_state = cs.assess_compatibility(
+                    data_dir, target, env=env, proc=proc)
+                self.assertEqual(applied_state['status'], 'restart_required')
+                self.assertTrue(applied_state['restartRequired'])
                 self.assertEqual(sys_entry.read_text(), original_sys)
                 override = user_data / 'applications' / 'org.example.Browser.desktop'
                 text = override.read_text()
@@ -113,17 +131,19 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                 res2 = cs.apply_setup(data_dir, target, env=env, proc=proc)
                 self.assertTrue(res2['ok'])
                 self.assertEqual(res2['status'], 'already_applied')
-                self.assertEqual(text.count(cs.CHROMIUM_A11Y_FLAG), 1)
+                self.assertEqual(text.count('Exec=' + str(fake_exe) + ' '
+                                            + cs.CHROMIUM_A11Y_FLAG), 2)
 
                 # User edit blocks both overwrite and destructive restore.
                 override.write_text(text + '# user custom comment\n')
                 self.assertEqual(cs.apply_setup(data_dir, target, env=env, proc=proc)['error'], 'user_modified')
-                self.assertEqual(cs.restore_setup(data_dir, 'org.example.Browser', env=env)['error'], 'user_modified')
+                self.assertEqual(cs.restore_setup(
+                    data_dir, target, env=env, proc=proc)['error'], 'user_modified')
                 self.assertIn('# user custom comment', override.read_text())
 
                 # Restore works cleanly when file matches our applied hash.
                 override.write_text(text)
-                res_r = cs.restore_setup(data_dir, 'org.example.Browser', env=env)
+                res_r = cs.restore_setup(data_dir, target, env=env, proc=proc)
                 self.assertTrue(res_r['ok'])
                 self.assertEqual(res_r['status'], 'restored')
                 self.assertFalse(override.exists())
@@ -136,7 +156,9 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             data_dir = tmp_p / 'plugin_data'
             user_apps.mkdir(parents=True)
             sys_apps.mkdir(parents=True)
+            (tmp_p / 'user_data').chmod(0o700)
             data_dir.mkdir(parents=True)
+            data_dir.chmod(0o700)
             self.assertIsNone(cs._safe_desktop_id('../evil.desktop'))
             self.assertIsNone(cs._safe_desktop_id('sub/evil.desktop'))
             self.assertIsNone(cs._safe_flatpak_id('../bad'))
@@ -144,46 +166,253 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             # Pre-existing symlink target in user_apps must be refused.
             victim = tmp_p / 'victim.desktop'
             victim.write_text('[Desktop Entry]\nExec=/usr/bin/chrome-app\n')
-            (sys_apps / 'org.example.Link.desktop').write_text('[Desktop Entry]\nExec=/usr/bin/chrome-app\n')
+            fake_exe = tmp_p / 'chrome-app'
+            fake_exe.write_bytes(b'bin')
+            (sys_apps / 'org.example.Link.desktop').write_text(
+                f'[Desktop Entry]\nExec={fake_exe}\n')
             (user_apps / 'org.example.Link.desktop').symlink_to(victim)
-            proc = _make_fake_proc(tmp_p / 'proc', 2222, exe_target='/usr/bin/chrome-app')
+            proc = _make_fake_proc(tmp_p / 'proc', 2222, exe_target=str(fake_exe))
             env = {'XDG_DATA_HOME': str(tmp_p / 'user_data'), 'XDG_DATA_DIRS': str(tmp_p / 'sys')}
             target = (2, 'org.example.Link', 2222, '77777')
 
             with patch.object(cs.compatibility, '_start_time', return_value='77777'):
+                other_exe = tmp_p / 'different-chrome'
+                other_exe.write_bytes(b'other')
+                other_proc = _make_fake_proc(
+                    tmp_p / 'proc', 2223, exe_target=str(other_exe))
+                with patch.object(cs.compatibility, '_start_time', return_value='77778'):
+                    mismatch = cs.apply_setup(
+                        data_dir, (2, 'org.example.Link', 2223, '77778'),
+                        env=env, proc=other_proc)
+                self.assertEqual(mismatch['error'], 'launcher_identity_unverified')
                 res = cs.apply_setup(data_dir, target, env=env, proc=proc)
                 self.assertFalse(res['ok'])
                 self.assertIn(res['error'], ('unsafe_path', 'unsafe_symlink'))
 
             # Stale PID start_time refused.
             with patch.object(cs.compatibility, '_start_time', return_value='99999'):
-                self.assertEqual(cs.apply_setup(data_dir, target, env=env, proc=proc)['error'], 'process_changed')
+                self.assertIn(cs.apply_setup(data_dir, target, env=env, proc=proc)['error'],
+                              ('process_changed', 'no_verified_target'))
                 self.assertEqual(cs.assess_compatibility(data_dir, target, env=env, proc=proc)['status'], 'unknown')
 
     def test_flatpak_minimal_override_and_restore_never_grants_broad_access(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
+            user_data = tmp_p / 'user_data'
+            user_apps = user_data / 'applications'
+            user_apps.mkdir(parents=True)
+            user_data.chmod(0o700)
             data_dir = tmp_p / 'plugin_data'
             data_dir.mkdir()
-            proc = _make_fake_proc(tmp_p / 'proc', 3333, flatpak='org.example.ElectronApp', has_atspi=False)
+            data_dir.chmod(0o700)
+            flatpak_bin = tmp_p / 'bin' / 'flatpak'
+            flatpak_bin.parent.mkdir()
+            flatpak_bin.write_bytes(b'fake flatpak')
+            (user_apps / 'org.example.ElectronApp.desktop').write_text(
+                f'[Desktop Entry]\nExec={flatpak_bin} run org.example.ElectronApp %U\n')
+            proc = _make_fake_proc(tmp_p / 'proc', 3333, flatpak='org.example.ElectronApp', has_atspi=True)
             target = (3, 'org.example.ElectronApp', 3333, '12345')
             calls = []
+            override = user_data / 'flatpak' / 'overrides' / 'org.example.ElectronApp'
+            original = (
+                b'[Context]\nshared=network;\n\n'
+                b'[Session Bus Policy]\norg.a11y.Bus=none\n')
+            override.parent.mkdir(parents=True)
+            override.parent.parent.chmod(0o700)
+            override.parent.chmod(0o700)
+            override.write_bytes(original)
+            override.chmod(0o600)
 
             def fake_runner(argv):
                 calls.append(argv)
-                return subprocess.CompletedProcess(argv, 0, stdout=b'', stderr=b'')
+                output = override.read_bytes() if override.exists() else b''
+                return subprocess.CompletedProcess(argv, 0, stdout=output, stderr=b'')
 
             with patch.object(cs.compatibility, '_start_time', return_value='12345'):
-                res = cs.apply_setup(data_dir, target, proc=proc, flatpak_runner=fake_runner)
+                with patch.object(cs.shutil, 'which', return_value=str(flatpak_bin)):
+                    res = cs.apply_setup(
+                        data_dir, target,
+                        env={'XDG_DATA_HOME': str(user_data),
+                             'PATH': str(flatpak_bin.parent)},
+                        proc=proc, flatpak_runner=fake_runner)
                 self.assertTrue(res['ok'])
                 self.assertEqual(res['method'], 'flatpak_override')
+                self.assertTrue(res['restartRequired'])
                 self.assertEqual(calls[0], ['flatpak', 'override', '--user', '--show', 'org.example.ElectronApp'])
-                self.assertEqual(calls[1], ['flatpak', 'override', '--user', '--talk-name=org.a11y.Bus', 'org.example.ElectronApp'])
+                self.assertEqual(cs._parse_flatpak_policy(override.read_text()),
+                                 'talk')
+                self.assertTrue(all('--talk-name=org.a11y.Bus' not in cmd for cmd in calls))
                 self.assertFalse(any('--filesystem=' in a or '--no-sandbox' in a for cmd in calls for a in cmd))
 
-                res_r = cs.restore_setup(data_dir, 'org.example.ElectronApp', flatpak_runner=fake_runner)
+                with patch.object(cs.shutil, 'which', return_value=str(flatpak_bin)):
+                    res_r = cs.restore_setup(
+                        data_dir, target,
+                        env={'XDG_DATA_HOME': str(user_data),
+                             'PATH': str(flatpak_bin.parent)}, proc=proc)
                 self.assertTrue(res_r['ok'])
-                self.assertEqual(calls[2], ['flatpak', 'override', '--user', '--no-talk-name=org.a11y.Bus', 'org.example.ElectronApp'])
+                self.assertEqual(override.read_bytes(), original)
+                override.unlink()
+                with patch.object(cs.shutil, 'which', return_value=str(flatpak_bin)):
+                    applied = cs.apply_setup(
+                        data_dir, target,
+                        env={'XDG_DATA_HOME': str(user_data),
+                             'PATH': str(flatpak_bin.parent)},
+                        proc=proc, flatpak_runner=fake_runner)
+                    restored = cs.restore_setup(
+                        data_dir, target,
+                        env={'XDG_DATA_HOME': str(user_data),
+                             'PATH': str(flatpak_bin.parent)}, proc=proc)
+                self.assertTrue(applied['ok'])
+                self.assertTrue(restored['ok'])
+                self.assertFalse(override.exists())
+                own_policy = b'[Session Bus Policy]\norg.a11y.Bus=own\n'
+                override.write_bytes(own_policy)
+                override.chmod(0o600)
+                with patch.object(cs.shutil, 'which', return_value=str(flatpak_bin)):
+                    applied = cs.apply_setup(
+                        data_dir, target,
+                        env={'XDG_DATA_HOME': str(user_data),
+                             'PATH': str(flatpak_bin.parent)},
+                        proc=proc, flatpak_runner=fake_runner)
+                self.assertTrue(applied['ok'])
+                self.assertEqual(cs._parse_flatpak_policy(override.read_text()),
+                                 'talk')
+                with patch.object(cs.shutil, 'which', return_value=str(flatpak_bin)):
+                    restored = cs.restore_setup(
+                        data_dir, target,
+                        env={'XDG_DATA_HOME': str(user_data),
+                             'PATH': str(flatpak_bin.parent)}, proc=proc)
+                self.assertTrue(restored['ok'])
+                self.assertEqual(override.read_bytes(), own_policy)
+
+                (Path(proc) / str(target[2]) / 'root' / 'run' / 'flatpak'
+                 / 'at-spi-bus').unlink()
+                assessment = cs.assess_compatibility(
+                    data_dir, target, env={'XDG_DATA_HOME': str(user_data),
+                                            'PATH': str(flatpak_bin.parent)},
+                    proc=proc)
+                self.assertEqual(assessment['status'], 'unsupported')
+                self.assertFalse(assessment['setupSupported'])
+                with patch.object(cs.shutil, 'which', return_value=str(flatpak_bin)):
+                    blocked = cs.apply_setup(
+                        data_dir, target,
+                        env={'XDG_DATA_HOME': str(user_data),
+                             'PATH': str(flatpak_bin.parent)},
+                        proc=proc, flatpak_runner=fake_runner)
+                self.assertEqual(blocked['error'], 'flatpak_atspi_unavailable')
+
+    def test_flatpak_policy_parser_requires_exact_key(self):
+        self.assertEqual(cs._parse_flatpak_policy(
+            '[Session Bus Policy]\norg.a11y.Bus=talk\n'), 'talk')
+        self.assertEqual(cs._parse_flatpak_policy(
+            '[Session Bus Policy]\norg.a11y.Bus=none\n'), 'none')
+        self.assertIsNone(cs._parse_flatpak_policy(
+            '[Session Bus Policy]\norg.a11y.Bus.extra=talk\n'))
+        self.assertIsNone(cs._parse_flatpak_policy(
+            '[Context]\nshared=org.a11y.Bus=talk\n'))
+
+    def test_exec_setup_refuses_wrappers_dbus_activation_and_other_action_binary(self):
+        with self.assertRaises(ValueError):
+            cs.rewrite_desktop_entry(
+                b'[Desktop Entry]\nExec=/usr/bin/env APP=1 /usr/bin/chrome\n',
+                cs.CHROMIUM_A11Y_FLAG)
+        with self.assertRaises(ValueError):
+            cs.rewrite_desktop_entry(
+                b'[Desktop Entry]\nDBusActivatable=true\nExec=/usr/bin/chrome\n',
+                cs.CHROMIUM_A11Y_FLAG)
+        with self.assertRaises(ValueError):
+            cs.rewrite_desktop_entry(
+                b'[Desktop Entry]\nDBusActivatable=maybe\nExec=/usr/bin/chrome\n',
+                cs.CHROMIUM_A11Y_FLAG)
+        with self.assertRaises(ValueError):
+            cs.rewrite_desktop_entry(
+                b'[Desktop Entry]\nExec=/usr/bin/chrome\nActions=Other;\n'
+                b'[Desktop Action Other]\nName=Other\nExec=/usr/bin/other\n',
+                cs.CHROMIUM_A11Y_FLAG)
+
+    def test_desktop_setup_recovers_failed_writes_rechecks_authorization_and_serializes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_apps = root / 'system' / 'applications'
+            user_data = root / 'user_data'
+            system_apps.mkdir(parents=True)
+            user_data.mkdir()
+            user_data.chmod(0o700)
+            data_dir = root / 'plugin_data'
+            data_dir.mkdir()
+            data_dir.chmod(0o700)
+            executable = root / 'chrome'
+            executable.write_bytes(b'chrome')
+            (system_apps / 'org.example.Browser.desktop').write_text(
+                f'[Desktop Entry]\nExec={executable} %U\n')
+            proc = _make_fake_proc(root / 'proc', 5555, exe_target=str(executable),
+                                   asar=True)
+            env = {'XDG_DATA_HOME': str(user_data),
+                   'XDG_DATA_DIRS': str(root / 'system')}
+            target = (1, 'org.example.Browser', 5555, '88888')
+            override = user_data / 'applications' / 'org.example.Browser.desktop'
+
+            with patch.object(cs.compatibility, '_start_time', return_value='88888'):
+                with patch.object(cs, '_write_backup', side_effect=OSError('backup failed')):
+                    failed = cs.apply_setup(data_dir, target, env=env, proc=proc)
+                self.assertFalse(failed['ok'])
+                self.assertFalse(override.exists())
+
+                with patch.object(cs, '_replace_if_unchanged',
+                                  side_effect=OSError('write failed')):
+                    failed_write = cs.apply_setup(
+                        data_dir, target, env=env, proc=proc)
+                self.assertEqual(failed_write['error'], 'write_failed')
+                self.assertFalse(override.exists())
+                self.assertIsNone(cs._read_backup(data_dir, target[1]))
+
+                original_write = cs._write_backup
+                calls = []
+                def fail_applied_record(*args):
+                    calls.append(args)
+                    if len(calls) == 2:
+                        raise OSError('post-write backup failure')
+                    return original_write(*args)
+                with patch.object(cs, '_write_backup', side_effect=fail_applied_record):
+                    interrupted = cs.apply_setup(data_dir, target, env=env, proc=proc)
+                self.assertEqual(interrupted['error'], 'recovery_required')
+                self.assertTrue(override.exists())
+                self.assertEqual(cs._read_backup(data_dir, target[1])['state'], 'prepared')
+                recovered = cs.restore_setup(data_dir, target, env=env, proc=proc)
+                self.assertTrue(recovered['ok'])
+                self.assertFalse(override.exists())
+
+                auth_calls = []
+                def stale_before_write():
+                    auth_calls.append(True)
+                    return len(auth_calls) < 4
+                stale = cs.apply_setup(
+                    data_dir, target, env=env, proc=proc,
+                    authorize=stale_before_write)
+                self.assertEqual(stale['error'], 'stale_request')
+                self.assertFalse(override.exists())
+                self.assertIsNone(cs._read_backup(data_dir, target[1]))
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(
+                        lambda _: cs.apply_setup(data_dir, target, env=env, proc=proc),
+                        range(2)))
+                self.assertCountEqual(
+                    [item.get('status') for item in results],
+                    ['applied', 'already_applied'])
+                changed_bytes = override.read_bytes()
+                restore_calls = []
+                def stale_restore():
+                    restore_calls.append(True)
+                    return len(restore_calls) < 3
+                stale_result = cs.restore_setup(
+                    data_dir, target, env=env, proc=proc,
+                    authorize=stale_restore)
+                self.assertEqual(stale_result['error'], 'stale_request')
+                self.assertEqual(override.read_bytes(), changed_bytes)
+                restored = cs.restore_setup(data_dir, target, env=env, proc=proc)
+                self.assertTrue(restored['ok'])
+                self.assertFalse(override.exists())
 
     def test_daemon_requires_explicit_confirmation_for_setup_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:

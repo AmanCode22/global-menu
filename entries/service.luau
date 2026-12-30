@@ -266,11 +266,15 @@ local function onLine(line)
             local err = tostring(msg.error or "failed")
             if err == "user_modified" then
                 noctalia.notifyError("Global Menu", "Compatibility override was modified by you; original preserved.")
+            elseif err == "flatpak_atspi_unavailable" then
+                noctalia.notifyError("Global Menu", "Flatpak AT-SPI access is unavailable; no permission was changed.")
             else
                 noctalia.notifyError("Global Menu", "Compatibility setup failed.")
             end
         elseif msg.restartRequired == true then
             noctalia.notify("Global Menu", "Compatibility enabled. Restart the application to apply.")
+        elseif msg.scope == "session" then
+            noctalia.notify("Global Menu", "Accessibility was enabled for this session.")
         elseif msg.status == "restored" then
             noctalia.notify("Global Menu", "Original application configuration restored.")
         end
