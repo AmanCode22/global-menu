@@ -72,7 +72,7 @@ def _is_under(path, root):
         base = Path(root).resolve(strict=False)
         resolved.relative_to(base)
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return False
 
 
@@ -541,13 +541,23 @@ def _remove_backup(data_dir, app_id):
 @contextmanager
 def _setup_lock(data_dir, app_id):
     backup = _backup_path(data_dir, app_id)
-    name = backup.stem + '.lock'
+    # Different window/app identifiers can resolve to the same launcher or
+    # Flatpak override. Serialize all compatibility mutations in this store.
+    name = '.setup.lock'
     with private_state.folder(backup.parent) as directory_fd:
         fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW |
                      os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
         try:
             private_state.checked(os.fstat(fd))
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('setup_busy')
+                    time.sleep(.025)
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -608,7 +618,7 @@ def _read_at(directory_fd, name):
         os.close(fd)
 
 
-def _replace_if_unchanged(path, data, expected):
+def _replace_if_unchanged(path, data, expected, authorize=None):
     path = Path(path)
     with private_state.folder(path.parent, create=True) as directory_fd:
         exists, current = _read_at(directory_fd, path.name)
@@ -631,6 +641,8 @@ def _replace_if_unchanged(path, data, expected):
             exists, current = _read_at(directory_fd, path.name)
             if current != expected or exists != (expected is not None):
                 raise PermissionError('user_modified')
+            if authorize is not None and not authorize():
+                raise PermissionError('stale_request')
             os.replace(name, path.name, src_dir_fd=directory_fd,
                        dst_dir_fd=directory_fd)
             os.fsync(directory_fd)
@@ -641,12 +653,14 @@ def _replace_if_unchanged(path, data, expected):
                 pass
 
 
-def _remove_if_unchanged(path, expected):
+def _remove_if_unchanged(path, expected, authorize=None):
     path = Path(path)
     with private_state.folder(path.parent, create=False) as directory_fd:
         exists, current = _read_at(directory_fd, path.name)
         if not exists or current != expected:
             raise PermissionError('user_modified')
+        if authorize is not None and not authorize():
+            raise PermissionError('stale_request')
         os.unlink(path.name, dir_fd=directory_fd)
         os.fsync(directory_fd)
 
@@ -1281,7 +1295,9 @@ def _apply_flatpak(data_dir, target, package, launcher, build, *, env, proc,
             if not _target_is_current(target, authorize):
                 _remove_backup(data_dir, app_id)
                 return {'ok': False, 'error': 'stale_request'}
-            _replace_if_unchanged(path, updated, original if original_exists else None)
+            _replace_if_unchanged(
+                path, updated, original if original_exists else None,
+                authorize=lambda: _target_is_current(target, authorize))
             actual_policy = _flatpak_show_policy(runner, fp_id)
             if actual_policy != 'talk':
                 raise ValueError('flatpak_access_unverified')
@@ -1302,7 +1318,9 @@ def _apply_flatpak(data_dir, target, package, launcher, build, *, env, proc,
                 original_matches = False
             if original_matches:
                 _remove_backup(data_dir, app_id)
-                return {'ok': False, 'error': 'flatpak_override_failed'}
+                return {'ok': False, 'error': (
+                    'stale_request' if str(exc) == 'stale_request'
+                    else 'flatpak_override_failed')}
             return {'ok': False, 'error': 'recovery_required'}
         record['state'] = 'applied'
         try:
@@ -1415,7 +1433,9 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                     raise PermissionError('launcher_changed')
                 if not _target_is_current(target, authorize):
                     raise PermissionError('stale_request')
-                _replace_if_unchanged(override_path, rewritten, original)
+                _replace_if_unchanged(
+                    override_path, rewritten, original,
+                    authorize=lambda: _target_is_current(target, authorize))
             except Exception as exc:
                 if _restore_snapshot_if_unchanged(override_path, record):
                     _remove_backup(data_dir, app_id)
@@ -1449,7 +1469,7 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                 ('user_modified', 'stale_request') else 'unsafe_path'}
     except (OSError, ValueError, TypeError, configparser.Error) as exc:
         return {'ok': False, 'error': str(exc) if str(exc) in
-                ('malformed_exec', 'unsupported_field_code',
+                ('setup_busy', 'malformed_exec', 'unsupported_field_code',
                  'dbus_activatable_unsupported', 'unsupported_desktop_action')
                 else 'setup_failed'}
 
@@ -1507,14 +1527,19 @@ def restore_setup(data_dir, target, *, env=None, proc=Path('/proc'),
             if not _target_is_current(target, authorize):
                 return {'ok': False, 'error': 'stale_request'}
             if backup.get('originalExists', backup.get('existedBefore', False)):
-                _replace_if_unchanged(path, original, current)
+                _replace_if_unchanged(
+                    path, original, current,
+                    authorize=lambda: _target_is_current(target, authorize))
             else:
-                _remove_if_unchanged(path, current)
+                _remove_if_unchanged(
+                    path, current,
+                    authorize=lambda: _target_is_current(target, authorize))
             _remove_backup(data_dir, app_id)
             return {'ok': True, 'status': 'restored',
                     'method': backup.get('method')}
     except PermissionError as exc:
         return {'ok': False, 'error': str(exc) if str(exc) in
                 ('user_modified', 'stale_request') else 'unsafe_path'}
-    except (OSError, ValueError, TypeError):
-        return {'ok': False, 'error': 'restore_failed'}
+    except (OSError, ValueError, TypeError) as exc:
+        return {'ok': False, 'error': (
+            'setup_busy' if str(exc) == 'setup_busy' else 'restore_failed')}

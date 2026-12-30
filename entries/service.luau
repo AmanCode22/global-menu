@@ -276,6 +276,10 @@ local function onLine(line)
                 noctalia.notifyError("Global Menu", "Compatibility override was modified by you; original preserved.")
             elseif err == "stale_request" then
                 noctalia.notifyError("Global Menu", "The application or menu changed. Retry compatibility check.")
+            elseif err == "setup_busy" then
+                noctalia.notifyError("Global Menu", "Another compatibility setup is in progress. Retry after it completes.")
+            elseif err == "recovery_required" or err == "legacy_backup_unrecoverable" then
+                noctalia.notifyError("Global Menu", "Compatibility recovery is required. Existing configuration and recovery records were preserved.")
             elseif err == "flatpak_atspi_unavailable" then
                 noctalia.notifyError("Global Menu", "Flatpak AT-SPI access is unavailable; no permission was changed.")
             else

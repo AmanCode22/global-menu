@@ -341,7 +341,9 @@ local function appendCompatibilitySetup(items, feats)
         if compat.setupSupported == true and compat.setupApplied ~= true and
                 compat.functionalityVerified ~= true then
             items[#items + 1] = {
-                label = "Enable compatibility",
+                label = compat.setupMethod == "desktop_entry" and
+                    "Configure app launcher (restart required)" or
+                    "Grant app-specific accessibility bus permission",
                 action = { cmd = "applyCompatibility", confirmed = true },
             }
         elseif compat.setupApplied == true then

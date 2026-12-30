@@ -149,6 +149,28 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                 cs._read_backup(tmp, 'org.example.App')
             self.assertEqual(path.read_bytes(), b'{bad')
 
+    def test_final_config_mutations_revalidate_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'override'
+            path.write_bytes(b'original')
+            path.chmod(0o600)
+            with self.assertRaisesRegex(PermissionError, 'stale_request'):
+                cs._replace_if_unchanged(path, b'new', b'original',
+                                         authorize=lambda: False)
+            self.assertEqual(path.read_bytes(), b'original')
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+            with self.assertRaisesRegex(PermissionError, 'stale_request'):
+                cs._remove_if_unchanged(path, b'original', authorize=lambda: False)
+            self.assertEqual(path.read_bytes(), b'original')
+
+    def test_compatibility_lock_serializes_aliases_and_times_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with cs._setup_lock(tmp, 'org.example.One'):
+                with patch.object(cs.time, 'monotonic', side_effect=[0.0, 2.0]):
+                    with self.assertRaisesRegex(TimeoutError, 'setup_busy'):
+                        with cs._setup_lock(tmp, 'org.example.Alias'):
+                            self.fail('overlapping compatibility transaction')
+
     def test_failed_config_fsync_cleans_temporary_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'override'
