@@ -323,7 +323,7 @@ def format_exec_token(token):
     return token
 
 
-def inject_exec_flag(exec_line, flag):
+def inject_exec_flag(exec_line, flag, *, allow_env=False):
     """Insert one safe flag into the primary Exec= line while preserving all
     arguments, field codes (%u/%U/%f/%F/%i/%c/%k), and quotes.
 
@@ -332,7 +332,8 @@ def inject_exec_flag(exec_line, flag):
     if flag != CHROMIUM_A11Y_FLAG or flag in FORBIDDEN_FLAGS:
         raise ValueError('forbidden_flag')
     tokens = parse_exec_line(exec_line)
-    if not tokens or _exec_program(tokens) is None:
+    program_index = _exec_program_index(tokens, allow_env=allow_env)
+    if program_index is None:
         raise ValueError('malformed_exec')
     for token in tokens[1:]:
         index = 0
@@ -343,31 +344,21 @@ def inject_exec_flag(exec_line, flag):
                 index += 2
             else:
                 index += 1
-    if flag in tokens:
+    arguments = tokens[program_index + 1:]
+    if '--' in arguments:
+        arguments = arguments[:arguments.index('--')]
+    if flag in arguments:
         return exec_line, False
-    # Preserve the original serialized argument tail. Reformatting the
-    # parsed tokens changes empty arguments, quoting and desktop escapes.
-    quoted = False
-    escaped = False
-    started = False
-    for index, ch in enumerate(exec_line):
-        if escaped:
-            escaped = False
-        elif ch == '\\':
-            escaped = True
-            started = True
-        elif ch == '"':
-            quoted = not quoted
-            started = True
-        elif not quoted and ch in (' ', '\t'):
-            if started:
-                return exec_line[:index] + ' ' + flag + exec_line[index:], True
-        else:
-            started = True
-    return exec_line + ' ' + flag, True
+    spans = _exec_token_spans(exec_line)
+    if (len(spans) <= program_index
+            or parse_exec_line(exec_line[slice(*spans[program_index])])
+            != [tokens[program_index]]):
+        raise ValueError('malformed_exec')
+    end = spans[program_index][1]
+    return exec_line[:end] + ' ' + flag + exec_line[end:], True
 
 
-def rewrite_desktop_entry(raw_bytes, flag):
+def rewrite_desktop_entry(raw_bytes, flag, *, allow_env=False):
     """Rewrite only the [Desktop Entry] Exec= line (and desktop action Exec= lines
     launching the same binary) while preserving icons, field codes, MimeType,
     StartupWMClass, comments, and unrelated sections verbatim.
@@ -383,6 +374,11 @@ def rewrite_desktop_entry(raw_bytes, flag):
         raise ValueError('malformed_desktop_entry')
     if _dbus_activatable(parser) is not False:
         raise ValueError('dbus_activatable_unsupported')
+    main_program = _exec_program(
+        parse_exec_line(parser.get('Desktop Entry', 'Exec', fallback='')),
+        allow_env=allow_env)
+    if main_program is None:
+        raise ValueError('malformed_exec')
     in_relevant = False
     saw_main = False
     primary_exec = None
@@ -400,9 +396,12 @@ def rewrite_desktop_entry(raw_bytes, flag):
         if in_relevant and line.startswith('Exec='):
             ending = '\r\n' if line.endswith('\r\n') else ('\n' if line.endswith('\n') else '')
             body = line[5:].rstrip('\r\n')
-            updated_exec, did_change = inject_exec_flag(body, flag)
-            if not primary_exec and line.startswith('Exec=') and not saw_main:
-                raise ValueError('missing_desktop_exec')
+            if section != 'Desktop Entry':
+                action_program = _exec_program(parse_exec_line(body), allow_env=allow_env)
+                if not _same_launcher_program(main_program, action_program):
+                    out.append(line)
+                    continue
+            updated_exec, did_change = inject_exec_flag(body, flag, allow_env=allow_env)
             if section == 'Desktop Entry':
                 primary_exec = updated_exec
             changed = changed or did_change
@@ -411,16 +410,6 @@ def rewrite_desktop_entry(raw_bytes, flag):
         out.append(line)
     if not saw_main or primary_exec is None:
         raise ValueError('missing_desktop_exec')
-    for section in parser.sections():
-        if section.startswith('Desktop Action '):
-            action_exec = parser.get(section, 'Exec', fallback='')
-            if not action_exec:
-                raise ValueError('unsupported_desktop_action')
-            action_tokens = parse_exec_line(action_exec)
-            main_tokens = parse_exec_line(parser.get('Desktop Entry', 'Exec', fallback=''))
-            if (not action_tokens or not main_tokens
-                    or _exec_program(action_tokens) != _exec_program(main_tokens)):
-                raise ValueError('unsupported_desktop_action')
     return ''.join(out).encode('utf-8'), changed
 
 
@@ -446,7 +435,7 @@ def _read_desktop_candidate(path, directory, scope):
     return _read_regular_file(path) if _is_under(path, directory) else None
 
 
-def find_desktop_entry(app_id, env=None):
+def find_desktop_entry(app_id, env=None, *, include_user=True):
     """Locate the effective desktop entry for app_id (user override takes priority).
 
     Returns (scope, desktop_id, path, raw_bytes) or None.
@@ -454,6 +443,8 @@ def find_desktop_entry(app_id, env=None):
     if not isinstance(app_id, str) or not app_id.strip():
         return None
     dirs = _application_search_dirs(env)
+    if not include_user:
+        dirs = [(scope, directory) for scope, directory in dirs if scope != 'user']
     candidate_names = []
     for raw in (app_id, app_id.lower()):
         safe = _safe_desktop_id(raw)
@@ -789,16 +780,48 @@ def _dbus_activatable(parser):
     return value == 'true' if value in ('true', 'false') else None
 
 
-def _exec_program(tokens):
+def _same_launcher_program(first, second):
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _exec_program_index(tokens, *, allow_env=False):
     if not tokens or not tokens[0] or '%' in tokens[0]:
         return None
-    program = tokens[0]
-    name = os.path.basename(program)
-    if name in ('env', 'flatpak', 'snap', 'sh', 'bash', 'dash', 'zsh',
-                'fish', 'python', 'python2', 'python3', 'perl', 'ruby',
-                'busybox', 'gtk-launch', 'gio', 'systemd-run'):
+    index = 0
+    if os.path.basename(tokens[0]) == 'env':
+        # Only system env, plain assignments and an absolute executable.
+        if (not allow_env or not os.path.isabs(tokens[0])
+                or not _same_launcher_program('/usr/bin/env', tokens[0])):
+            return None
+        index = 1
+        if index < len(tokens) and tokens[index] == '--':
+            index += 1
+        while index < len(tokens) and re.fullmatch(
+                r'[A-Za-z_][A-Za-z0-9_]*=.*', tokens[index]):
+            index += 1
+        if index >= len(tokens):
+            return None
+    program = tokens[index]
+    if not program or '%' in program or not os.path.isabs(program):
         return None
-    return program if os.path.isabs(program) else None
+    if os.path.basename(program) in (
+            'env', 'flatpak', 'snap', 'sh', 'bash', 'dash', 'zsh',
+            'fish', 'python', 'python2', 'python3', 'perl', 'ruby',
+            'busybox', 'gtk-launch', 'gio', 'systemd-run'):
+        return None
+    return index
+
+
+def _exec_program(tokens, *, allow_env=False):
+    index = _exec_program_index(tokens, allow_env=allow_env)
+    return tokens[index] if index is not None else None
 
 
 def _same_process_executable(program, pid, proc):
@@ -981,15 +1004,9 @@ def _desktop_launcher_identity(raw_bytes, target, package, proc, env=None):
                         != package.get('flatpak_id')):
                     return None
         return 'flatpak'
-    program = _exec_program(main_tokens)
+    program = _exec_program(main_tokens, allow_env=True)
     if not _same_process_executable(program, target[2], proc):
         return None
-    for section in parser.sections():
-        if section.startswith('Desktop Action '):
-            action_tokens = parse_exec_line(parser.get(section, 'Exec', fallback=''))
-            if not action_tokens or not _same_process_executable(
-                    _exec_program(action_tokens), target[2], proc):
-                return None
     return program
 
 
@@ -1096,6 +1113,18 @@ def _backup_file_state(data_dir, app_id, backup, env):
     return matches_applied, matches_original, path
 
 
+def _outdated_launcher(backup, build, env):
+    if backup.get('method') != 'desktop_entry':
+        return False
+    if backup.get('build') and build and backup['build'] != build:
+        return True
+    if backup.get('sourceScope') == 'system' and backup.get('sourceSha256'):
+        found = find_desktop_entry(backup.get('desktopId'), env=env, include_user=False)
+        return (not found or found[1] != backup.get('desktopId')
+                or hashlib.sha256(found[3]).hexdigest() != backup['sourceSha256'])
+    return False
+
+
 def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=False,
                          session_bus=None, env=None, proc=Path('/proc'),
                          flatpak_runner=None):
@@ -1136,6 +1165,7 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
 
     setup_applied = backup is not None
     user_modified = False
+    outdated = False
     recoverable_backup = backup is not None
     if backup is not None:
         setup_method = backup.get('method', setup_method)
@@ -1151,6 +1181,7 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
                 result.update(appId=app_id, status='recovery_required')
                 return result
             user_modified = not applied and not original
+            outdated = applied and _outdated_launcher(backup, build, env)
             if backup.get('state') == 'prepared' and original:
                 recoverable_backup = False
             setup_supported = setup_supported and not user_modified
@@ -1167,14 +1198,16 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
                       if pkg['packaging'] == 'flatpak' else not has_flag)))
     )
     functionality_verified = bool(has_menu)
-    if functionality_verified:
-        status, reason = 'ready', 'A live application menu was verified'
-    elif backup is not None and backup.get('schema') == 1 and backup.get('method') == 'flatpak_override':
+    if backup is not None and backup.get('schema') == 1 and backup.get('method') == 'flatpak_override':
         status, reason = 'recovery_required', 'Previous Flatpak setup has no exact restore record'
     elif user_modified:
         status, reason = 'user_modified', 'Configuration changed outside Global Menu'
     elif backup is not None and backup.get('state') == 'prepared':
         status, reason = 'recovery_required', 'Setup was interrupted; restore or retry to recover'
+    elif outdated:
+        status, reason = 'update_required', 'Application or system launcher changed; restore and reconfigure'
+    elif functionality_verified:
+        status, reason = 'ready', 'A live application menu was verified'
     elif restart_required:
         status, reason = 'restart_required', 'Restart the application, then verify its live menu'
     elif setup_applied:
@@ -1215,6 +1248,7 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
         'setupApplied': setup_applied and recoverable_backup,
         'restartRequired': restart_required,
         'userModified': user_modified,
+        'outdatedLauncher': outdated,
         'functionalityVerified': functionality_verified,
         'status': status,
         'reason': reason,
@@ -1404,7 +1438,7 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                     renderer=toolkit == 'chromium_electron', env=env)
             else:
                 rewritten, changed = rewrite_desktop_entry(
-                    raw_bytes, CHROMIUM_A11Y_FLAG)
+                    raw_bytes, CHROMIUM_A11Y_FLAG, allow_env=True)
             if not changed:
                 return {'ok': True, 'status': 'already_present',
                         'method': 'desktop_entry', 'restartRequired': False}
@@ -1415,6 +1449,8 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                 'build': build,
                 'method': 'desktop_entry',
                 'desktopId': desktop_id,
+                'sourceScope': scope,
+                'sourceSha256': hashlib.sha256(raw_bytes).hexdigest(),
                 'flatpakId': package.get('flatpak_id') if flatpak_desktop else None,
                 'targetStartTime': target[3],
                 'originalExists': original_exists,
@@ -1493,6 +1529,13 @@ def restore_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                 return {'ok': False, 'error': 'legacy_backup_unrecoverable'}
             package = detect_packaging(target[2], proc=proc)
             launcher = _launcher_for_target(target, package, env, proc)
+            if (launcher is None and backup.get('method') == 'desktop_entry'
+                    and backup.get('sourceScope') == 'system'):
+                found = find_desktop_entry(backup.get('desktopId'), env=env, include_user=False)
+                if found and found[1] == backup.get('desktopId'):
+                    identity = _desktop_launcher_identity(found[3], target, package, proc, env)
+                    if identity is not None:
+                        launcher = (*found, identity)
             if launcher is None:
                 return {'ok': False, 'error': 'launcher_identity_unverified'}
             if backup.get('method') == 'flatpak_override':

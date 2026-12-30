@@ -503,7 +503,7 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
         self.assertIsNone(cs._parse_flatpak_policy(
             '[Context]\nshared=org.a11y.Bus=talk\n'))
 
-    def test_exec_setup_refuses_wrappers_dbus_activation_and_other_action_binary(self):
+    def test_exec_setup_refuses_unverified_wrappers_and_dbus_activation(self):
         with self.assertRaises(ValueError):
             cs.rewrite_desktop_entry(
                 b'[Desktop Entry]\nExec=/usr/bin/env APP=1 /usr/bin/chrome\n',
@@ -516,11 +516,53 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             cs.rewrite_desktop_entry(
                 b'[Desktop Entry]\nDBusActivatable=maybe\nExec=/usr/bin/chrome\n',
                 cs.CHROMIUM_A11Y_FLAG)
-        with self.assertRaises(ValueError):
-            cs.rewrite_desktop_entry(
-                b'[Desktop Entry]\nExec=/usr/bin/chrome\nActions=Other;\n'
-                b'[Desktop Action Other]\nName=Other\nExec=/usr/bin/other\n',
-                cs.CHROMIUM_A11Y_FLAG)
+        rewritten, changed = cs.rewrite_desktop_entry(
+            b'[Desktop Entry]\nExec=/usr/bin/chrome\nActions=Other;\n'
+            b'[Desktop Action Other]\nName=Other\nExec=/usr/bin/other\n',
+            cs.CHROMIUM_A11Y_FLAG)
+        self.assertTrue(changed)
+        self.assertIn(b'Exec=/usr/bin/other\n', rewritten)
+        self.assertEqual(rewritten.count(cs.CHROMIUM_A11Y_FLAG.encode()), 1)
+
+    def test_verified_env_launcher_preserves_assignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / 'chrome'
+            executable.write_bytes(b'fake')
+            proc = _make_fake_proc(root / 'proc', 123, exe_target=str(executable))
+            raw = (f'[Desktop Entry]\nExec=/usr/bin/env APP=1 {executable} %U\n'
+                   f'[Desktop Action Other]\nExec=/usr/bin/env APP=2 {executable} --new-window\n'
+                   '[Desktop Action Helper]\nExec=/usr/bin/other\n').encode()
+            target = (1, 'org.example.App', 123, '42')
+            self.assertEqual(cs._desktop_launcher_identity(
+                raw, target, {'packaging': 'system'}, proc), str(executable))
+            updated, changed = cs.rewrite_desktop_entry(
+                raw, cs.CHROMIUM_A11Y_FLAG, allow_env=True)
+            self.assertTrue(changed)
+            self.assertIn(f'APP=1 {executable} --force-renderer-accessibility %U'.encode(), updated)
+            self.assertIn(f'APP=2 {executable} --force-renderer-accessibility --new-window'.encode(), updated)
+            self.assertIn(b'Exec=/usr/bin/other\n', updated)
+            self.assertIsNone(cs._exec_program(
+                ['/usr/bin/env', '-S', '/usr/bin/chrome'], allow_env=True))
+
+    def test_system_launcher_update_is_detected_without_overwriting_user_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apps = root / 'system' / 'applications'
+            apps.mkdir(parents=True)
+            app = 'org.example.App'
+            entry = apps / (app + '.desktop')
+            old = b'[Desktop Entry]\nExec=/opt/chrome %U\n'
+            entry.write_bytes(old)
+            backup = {'method': 'desktop_entry', 'desktopId': entry.name,
+                      'sourceScope': 'system', 'sourceSha256': cs.hashlib.sha256(old).hexdigest(),
+                      'build': 'old'}
+            env = {'XDG_DATA_HOME': str(root / 'user'), 'XDG_DATA_DIRS': str(root / 'system')}
+            self.assertFalse(cs._outdated_launcher(backup, 'old', env))
+            entry.write_bytes(old + b'Name=Updated\n')
+            self.assertTrue(cs._outdated_launcher(backup, 'old', env))
+            self.assertTrue(cs._outdated_launcher(backup, 'new', env))
+            self.assertFalse((root / 'user').exists())
 
     def test_desktop_setup_recovers_failed_writes_rechecks_authorization_and_serializes(self):
         with tempfile.TemporaryDirectory() as tmp:
