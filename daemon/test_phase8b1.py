@@ -48,6 +48,80 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
         self.assertEqual(out, line.replace(
             '"/opt/My App/chrome"', '"/opt/My App/chrome" ' + cs.CHROMIUM_A11Y_FLAG, 1))
 
+    def test_flatpak_launcher_inserts_options_in_correct_argument_domain(self):
+        app_id = 'org.example.App'
+        raw = (
+            b'[Desktop Entry]\nExec=/usr/bin/flatpak run --branch=stable --command=app '
+            b'--file-forwarding org.example.App @@u %U @@\n'
+            b'[Desktop Action Other]\nExec=/usr/bin/flatpak run --command=helper '
+            b'org.example.App %U\n')
+        with patch.object(cs.shutil, 'which', return_value='/usr/bin/flatpak'):
+            rewritten, changed = cs.rewrite_flatpak_desktop_entry(
+                raw, app_id, enable_bus=True, renderer=True)
+            self.assertTrue(changed)
+            self.assertIn(b'--file-forwarding --a11y-bus org.example.App '
+                          b'--force-renderer-accessibility @@u %U @@', rewritten)
+            self.assertIn(b'--command=helper --a11y-bus org.example.App %U', rewritten)
+            again, changed = cs.rewrite_flatpak_desktop_entry(
+                rewritten, app_id, enable_bus=True, renderer=True)
+            self.assertFalse(changed)
+            self.assertEqual(again, rewritten)
+
+    def test_flatpak_export_symlink_is_read_only_and_contained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'flatpak'
+            exports = root / 'exports' / 'share' / 'applications'
+            exports.mkdir(parents=True)
+            app = 'org.example.App'
+            deployment = (root / 'app' / app / 'x86_64' / 'stable' / 'commit'
+                          / 'export' / 'share' / 'applications')
+            deployment.mkdir(parents=True)
+            source = deployment / (app + '.desktop')
+            raw = b'[Desktop Entry]\nExec=/usr/bin/flatpak run org.example.App\n'
+            source.write_bytes(raw)
+            link = exports / source.name
+            link.symlink_to(source)
+            self.assertEqual(cs._read_desktop_candidate(link, exports, 'system'), raw)
+            self.assertIsNone(cs._read_desktop_candidate(link, exports, 'user'))
+            link.unlink()
+            outside = Path(tmp) / source.name
+            outside.write_bytes(raw)
+            link.symlink_to(outside)
+            self.assertIsNone(cs._read_desktop_candidate(link, exports, 'system'))
+
+    def test_flatpak_missing_socket_can_use_verified_launcher_with_host_bus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user_data = root / 'user'
+            system_apps = root / 'system' / 'applications'
+            system_apps.mkdir(parents=True)
+            data_dir = root / 'plugin'
+            app = 'org.example.App'
+            source = system_apps / (app + '.desktop')
+            raw = b'[Desktop Entry]\nExec=/usr/bin/flatpak run --file-forwarding org.example.App @@u %U @@\n'
+            source.write_bytes(raw)
+            target = (1, app, 123, '42')
+            proc = _make_fake_proc(root / 'proc', 123, flatpak=app, has_atspi=False)
+            env = {'XDG_DATA_HOME': str(user_data), 'XDG_DATA_DIRS': str(root / 'system')}
+            with patch.object(cs.compatibility, '_start_time', return_value='42'), \
+                    patch.object(cs.shutil, 'which', return_value='/usr/bin/flatpak'), \
+                    patch.object(cs, '_a11y_status', return_value=(True, True)), \
+                    patch.object(cs, 'detect_toolkit', return_value=('chromium_electron', False)):
+                state = cs.assess_compatibility(data_dir, target, env=env, proc=proc)
+                self.assertTrue(state['setupSupported'])
+                self.assertFalse(state['functionalityVerified'])
+                self.assertEqual(state['setupMethod'], 'desktop_entry')
+                applied = cs.apply_setup(data_dir, target, env=env, proc=proc)
+                self.assertTrue(applied['ok'], applied)
+                override = user_data / 'applications' / source.name
+                self.assertIn(b'--a11y-bus org.example.App --force-renderer-accessibility',
+                              override.read_bytes())
+                self.assertFalse((user_data / 'flatpak').exists())
+                self.assertEqual(source.read_bytes(), raw)
+                restored = cs.restore_setup(data_dir, target, env=env, proc=proc)
+                self.assertTrue(restored['ok'], restored)
+                self.assertFalse(override.exists())
+
     def test_flatpak_policy_without_a11y_key_is_valid(self):
         def runner(argv):
             return subprocess.CompletedProcess(argv, 0, stdout=b'[Context]\nshared=network;\n')

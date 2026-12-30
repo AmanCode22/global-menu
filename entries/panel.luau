@@ -338,7 +338,8 @@ local function appendCompatibilitySetup(items, feats)
                 action = { cmd = "activateRuntimeA11y", confirmed = true },
             }
         end
-        if compat.setupSupported == true and compat.setupApplied ~= true then
+        if compat.setupSupported == true and compat.setupApplied ~= true and
+                compat.functionalityVerified ~= true then
             items[#items + 1] = {
                 label = "Enable compatibility",
                 action = { cmd = "applyCompatibility", confirmed = true },

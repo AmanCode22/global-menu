@@ -1354,7 +1354,8 @@ class GlobalMenuDaemon(object):
                         self.session, authorize=_authorized)
                 elif cmd == 'applyCompatibility':
                     res = compat_setup.apply_setup(
-                        self.data_dir, target, authorize=_authorized)
+                        self.data_dir, target, authorize=_authorized,
+                        session_bus=self.session)
                 else:
                     res = compat_setup.restore_setup(
                         self.data_dir, target, authorize=_authorized)

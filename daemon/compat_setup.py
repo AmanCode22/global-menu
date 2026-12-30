@@ -424,6 +424,28 @@ def rewrite_desktop_entry(raw_bytes, flag):
     return ''.join(out).encode('utf-8'), changed
 
 
+def _read_desktop_candidate(path, directory, scope):
+    # Flatpak exports are normally symlinks into their own deployment.
+    # Permit read-only access to this exact layout, never a user override
+    # symlink or an arbitrary target. The launcher identity is checked later.
+    if scope == 'system' and directory.parts[-4:] == (
+            'flatpak', 'exports', 'share', 'applications') and path.is_symlink():
+        try:
+            resolved = path.resolve(strict=True)
+            install = directory.parents[2].resolve(strict=True)
+            relative = resolved.relative_to(install / 'app')
+            app_id = _safe_flatpak_id(relative.parts[0])
+            if (app_id and relative.parts[-4:] ==
+                    ('export', 'share', 'applications', path.name)
+                    and (path.name == app_id + '.desktop'
+                         or path.name.startswith((app_id + '.', app_id + '-')))):
+                return _read_regular_file(resolved)
+        except (OSError, ValueError, RuntimeError, IndexError):
+            return None
+        return None
+    return _read_regular_file(path) if _is_under(path, directory) else None
+
+
 def find_desktop_entry(app_id, env=None):
     """Locate the effective desktop entry for app_id (user override takes priority).
 
@@ -440,9 +462,7 @@ def find_desktop_entry(app_id, env=None):
     for name in candidate_names:
         for scope, directory in dirs:
             path = directory / name
-            if not _is_under(path, directory):
-                continue
-            data = _read_regular_file(path)
+            data = _read_desktop_candidate(path, directory, scope)
             if data is not None:
                 return scope, name, path, data
     # Fallback: match StartupWMClass (bounded scan, no symlinks).
@@ -465,9 +485,7 @@ def find_desktop_entry(app_id, env=None):
             if scanned > MAX_DESKTOP_SCAN:
                 return None
             path = directory / safe
-            if not _is_under(path, directory):
-                continue
-            data = _read_regular_file(path)
+            data = _read_desktop_candidate(path, directory, scope)
             if data is None:
                 continue
             try:
@@ -780,7 +798,7 @@ def _same_process_executable(program, pid, proc):
         return False
 
 
-def _flatpak_run_app(tokens, env=None):
+def _flatpak_run_app_index(tokens, env=None):
     if not tokens or os.path.basename(tokens[0]) != 'flatpak':
         return None
     environ = os.environ if env is None else env
@@ -798,7 +816,7 @@ def _flatpak_run_app(tokens, env=None):
     while index < len(tokens):
         token = tokens[index]
         if not token.startswith('-'):
-            return _safe_flatpak_id(token)
+            return index if _safe_flatpak_id(token) else None
         option = token.split('=', 1)[0]
         if '=' in token:
             if option not in takes_value:
@@ -811,6 +829,121 @@ def _flatpak_run_app(tokens, env=None):
             return None
         index += 1
     return None
+
+
+def _flatpak_run_app(tokens, env=None):
+    index = _flatpak_run_app_index(tokens, env)
+    return tokens[index] if index is not None else None
+
+
+def _exec_token_spans(line):
+    """Locate original token boundaries without reserializing arguments."""
+    spans = []
+    start = None
+    quoted = escaped = False
+    for index, ch in enumerate(line):
+        if start is None:
+            if ch in (' ', '\t'):
+                continue
+            start = index
+        if escaped:
+            escaped = False
+        elif ch == '\\':
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif not quoted and ch in (' ', '\t'):
+            spans.append((start, index))
+            start = None
+    if quoted or escaped:
+        raise ValueError('malformed_exec')
+    if start is not None:
+        spans.append((start, len(line)))
+    return spans
+
+
+def _flatpak_command(tokens, index):
+    for pos, token in enumerate(tokens[2:index], 2):
+        if token.startswith('--command='):
+            return token.split('=', 1)[1]
+        if token == '--command':
+            return tokens[pos + 1]
+    return None
+
+
+def _inject_flatpak_accessibility(line, app_id, *, enable_bus, renderer, env):
+    tokens = parse_exec_line(line) or []
+    index = _flatpak_run_app_index(tokens, env)
+    if index is None or tokens[index] != app_id:
+        raise ValueError('flatpak_launcher_unverified')
+    spans = _exec_token_spans(line)
+    if len(spans) <= index or parse_exec_line(line[slice(*spans[index])]) != [app_id]:
+        raise ValueError('malformed_exec')
+    changes = []
+    prefix = tokens[2:index]
+    if enable_bus:
+        for pos in range(2, index):
+            if tokens[pos] == '--no-a11y-bus':
+                start, end = spans[pos]
+                if parse_exec_line(line[start:end]) != ['--no-a11y-bus']:
+                    raise ValueError('malformed_exec')
+                changes.append((start, end, '--a11y-bus'))
+        if '--a11y-bus' not in prefix and '--no-a11y-bus' not in prefix:
+            start = spans[index][0]
+            changes.append((start, start, '--a11y-bus '))
+    tail = tokens[index + 1:]
+    if '--' in tail:
+        tail = tail[:tail.index('--')]
+    if renderer and CHROMIUM_A11Y_FLAG not in tail:
+        end = spans[index][1]
+        changes.append((end, end, ' ' + CHROMIUM_A11Y_FLAG))
+    for start, end, replacement in sorted(changes, reverse=True):
+        line = line[:start] + replacement + line[end:]
+    return line
+
+
+def rewrite_flatpak_desktop_entry(raw_bytes, app_id, *, enable_bus, renderer, env=None):
+    parser = _desktop_sections(raw_bytes)
+    if parser is None or _dbus_activatable(parser) is not False:
+        raise ValueError('flatpak_launcher_unverified')
+    main = parse_exec_line(parser.get('Desktop Entry', 'Exec', fallback='')) or []
+    index = _flatpak_run_app_index(main, env)
+    if index is None or main[index] != app_id:
+        raise ValueError('flatpak_launcher_unverified')
+    main_command = _flatpak_command(main, index)
+    out = []
+    section = ''
+    saw_main = changed = False
+    for line in raw_bytes.decode('utf-8').splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            section = stripped[1:-1]
+        if (line.startswith('Exec=') and
+                (section == 'Desktop Entry' or section.startswith('Desktop Action '))):
+            body = line[5:].rstrip('\r\n')
+            ending = line[5 + len(body):]
+            tokens = parse_exec_line(body) or []
+            pos = _flatpak_run_app_index(tokens, env)
+            if pos is None or tokens[pos] != app_id:
+                raise ValueError('flatpak_launcher_unverified')
+            if section == 'Desktop Entry':
+                saw_main = True
+            updated = _inject_flatpak_accessibility(
+                body, app_id, enable_bus=enable_bus,
+                renderer=renderer and _flatpak_command(tokens, pos) == main_command,
+                env=env)
+            changed = changed or updated != body
+            line = 'Exec=' + updated + ending
+        out.append(line)
+    if not saw_main:
+        raise ValueError('missing_desktop_exec')
+    return ''.join(out).encode('utf-8'), changed
+
+
+def _flatpak_desktop_supported(package, toolkit, host_bus):
+    socket_available = package.get('has_flatpak_atspi_bus') is True
+    return bool((socket_available and toolkit == 'chromium_electron')
+                or (not socket_available and host_bus))
 
 
 def _desktop_launcher_identity(raw_bytes, target, package, proc, env=None):
@@ -906,6 +1039,8 @@ def _invalid_assessment(reason, has_native_menu=False):
 
 def _launcher_for_target(target, package, env, proc):
     found = find_desktop_entry(target[1], env=env)
+    if found is None and package.get('packaging') == 'flatpak':
+        found = find_desktop_entry(package.get('flatpak_id'), env=env)
     if found is None:
         return None
     scope, desktop_id, path, raw = found
@@ -972,11 +1107,15 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
     setup_method = 'none'
     setup_supported = False
     if pkg['packaging'] == 'flatpak' and pkg.get('flatpak_id') and launcher:
-        setup_method = 'flatpak_override'
-        setup_supported = bool(
-            pkg.get('has_flatpak_atspi_bus') is True
-            and (shutil.which('flatpak') or flatpak_runner)
-        )
+        if _flatpak_desktop_supported(pkg, toolkit, a11y_bus):
+            setup_method = 'desktop_entry'
+            setup_supported = True
+        else:
+            setup_method = 'flatpak_override'
+            setup_supported = bool(
+                pkg.get('has_flatpak_atspi_bus') is True
+                and (shutil.which('flatpak') or flatpak_runner)
+            )
     elif toolkit == 'chromium_electron' and pkg['packaging'] != 'flatpak' and launcher:
         setup_method = 'desktop_entry'
         setup_supported = True
@@ -985,6 +1124,7 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
     user_modified = False
     recoverable_backup = backup is not None
     if backup is not None:
+        setup_method = backup.get('method', setup_method)
         if backup.get('schema') == 1 and backup.get('method') == 'flatpak_override':
             setup_supported = False
             setup_applied = False
@@ -1003,13 +1143,14 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
 
     runtime_activatable = bool(
         not has_menu and a11y_bus and a11y_enabled is False
-        and pkg['packaging'] != 'flatpak'
     )
     restart_required = bool(
         setup_applied and not has_menu
         and ((setup_method == 'flatpak_override'
               and backup.get('targetStartTime', _start_time) == _start_time)
-             or (setup_method == 'desktop_entry' and not has_flag))
+             or (setup_method == 'desktop_entry'
+                 and (backup.get('targetStartTime') == _start_time
+                      if pkg['packaging'] == 'flatpak' else not has_flag)))
     )
     functionality_verified = bool(has_menu)
     if functionality_verified:
@@ -1026,7 +1167,8 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
         status, reason = 'verification_required', 'Setup is present; menu functionality is not verified'
     elif runtime_activatable:
         status, reason = 'runtime_available', 'Accessibility can be enabled for this session'
-    elif pkg['packaging'] == 'flatpak' and pkg.get('has_flatpak_atspi_bus') is not True:
+    elif (pkg['packaging'] == 'flatpak' and pkg.get('has_flatpak_atspi_bus') is not True
+          and not setup_supported):
         status, reason = 'unsupported', (
             'The Flatpak AT-SPI socket is unavailable; bus permission alone is insufficient'
         )
@@ -1035,7 +1177,10 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
             'Grant app-specific AT-SPI bus access, then verify a live menu after restart'
         )
     elif setup_supported and setup_method == 'desktop_entry':
-        status, reason = 'setup_available', 'Add the accessibility flag to the verified user launcher'
+        status, reason = 'setup_available', (
+            'Configure the verified Flatpak launcher for accessibility; restart and verify its menu'
+            if pkg['packaging'] == 'flatpak' else
+            'Add the accessibility flag to the verified user launcher')
     else:
         status, reason = 'unsupported', 'No verified automatic compatibility setup is available'
 
@@ -1171,7 +1316,7 @@ def _apply_flatpak(data_dir, target, package, launcher, build, *, env, proc,
 
 
 def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
-                flatpak_runner=None, authorize=None):
+                flatpak_runner=None, authorize=None, session_bus=None):
     """Apply a user-approved setup only for the still-authorized process."""
     if not _target_is_current(target, authorize):
         return {'ok': False, 'error': 'no_verified_target'}
@@ -1187,12 +1332,19 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
             launcher = _launcher_for_target(target, package, env, proc)
             if launcher is None:
                 return {'ok': False, 'error': 'launcher_identity_unverified'}
+            flatpak_desktop = False
             if package['packaging'] == 'flatpak':
-                return _apply_flatpak(
-                    data_dir, target, package, launcher, build,
-                    env=env, proc=proc, authorize=authorize,
-                    runner=flatpak_runner)
-            if toolkit != 'chromium_electron' or launcher[4] == 'flatpak':
+                previous = _read_backup(data_dir, app_id)
+                flatpak_desktop = (
+                    (not previous or previous.get('method') == 'desktop_entry')
+                    and _flatpak_desktop_supported(
+                        package, toolkit, _a11y_status(session_bus)[0]))
+                if not flatpak_desktop:
+                    return _apply_flatpak(
+                        data_dir, target, package, launcher, build,
+                        env=env, proc=proc, authorize=authorize,
+                        runner=flatpak_runner)
+            elif toolkit != 'chromium_electron':
                 return {'ok': False, 'error': 'setup_unsupported'}
 
             scope, desktop_id, source_path, raw_bytes, _identity = launcher
@@ -1225,8 +1377,14 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                     if not original_state:
                         return {'ok': False, 'error': 'user_modified'}
                     _remove_backup(data_dir, app_id)
-            rewritten, changed = rewrite_desktop_entry(
-                raw_bytes, CHROMIUM_A11Y_FLAG)
+            if flatpak_desktop:
+                rewritten, changed = rewrite_flatpak_desktop_entry(
+                    raw_bytes, package['flatpak_id'],
+                    enable_bus=package.get('has_flatpak_atspi_bus') is not True,
+                    renderer=toolkit == 'chromium_electron', env=env)
+            else:
+                rewritten, changed = rewrite_desktop_entry(
+                    raw_bytes, CHROMIUM_A11Y_FLAG)
             if not changed:
                 return {'ok': True, 'status': 'already_present',
                         'method': 'desktop_entry', 'restartRequired': False}
@@ -1237,6 +1395,7 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                 'build': build,
                 'method': 'desktop_entry',
                 'desktopId': desktop_id,
+                'flatpakId': package.get('flatpak_id') if flatpak_desktop else None,
                 'targetStartTime': target[3],
                 'originalExists': original_exists,
                 'originalBase64': _encode_original(original),
@@ -1248,11 +1407,11 @@ def apply_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                 return {'ok': False, 'error': 'stale_request'}
             _write_backup(data_dir, app_id, record)
             try:
-                latest = find_desktop_entry(app_id, env=env)
+                latest_package = detect_packaging(pid, proc=proc)
+                latest = _launcher_for_target(target, latest_package, env, proc)
                 if (not latest or latest[2] != source_path
-                        or latest[3] != raw_bytes
-                        or _desktop_launcher_identity(
-                            latest[3], target, package, proc, env) is None):
+                        or latest[3] != raw_bytes or latest[4] != launcher[4]
+                        or latest_package.get('flatpak_id') != package.get('flatpak_id')):
                     raise PermissionError('launcher_changed')
                 if not _target_is_current(target, authorize):
                     raise PermissionError('stale_request')
@@ -1320,7 +1479,8 @@ def restore_setup(data_dir, target, *, env=None, proc=Path('/proc'),
                     return {'ok': False, 'error': 'target_mismatch'}
                 path = _flatpak_override_path(backup['flatpakId'], env)
             elif backup.get('method') == 'desktop_entry':
-                if launcher[1] != backup.get('desktopId'):
+                if (launcher[1] != backup.get('desktopId')
+                        or package.get('flatpak_id') != backup.get('flatpakId')):
                     return {'ok': False, 'error': 'target_mismatch'}
                 user_dir = _user_applications_dir(env)
                 if user_dir is None:
