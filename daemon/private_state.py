@@ -105,5 +105,6 @@ def remove(path):
         with folder(path.parent, create=False) as fd:
             if _existing(fd, path.name):
                 os.unlink(path.name, dir_fd=fd)
+                os.fsync(fd)
     except FileNotFoundError:
         pass

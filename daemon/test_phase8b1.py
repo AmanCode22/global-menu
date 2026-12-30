@@ -163,6 +163,22 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                 cs._remove_if_unchanged(path, b'original', authorize=lambda: False)
             self.assertEqual(path.read_bytes(), b'original')
 
+    def test_edit_during_final_approval_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'override'
+            path.write_bytes(b'original')
+            path.chmod(0o600)
+            def approval():
+                path.write_bytes(b'user edit')
+                return True
+            with self.assertRaisesRegex(PermissionError, 'user_modified'):
+                cs._replace_if_unchanged(path, b'new', b'original', authorize=approval)
+            self.assertEqual(path.read_bytes(), b'user edit')
+            path.write_bytes(b'original')
+            with self.assertRaisesRegex(PermissionError, 'user_modified'):
+                cs._remove_if_unchanged(path, b'original', authorize=approval)
+            self.assertEqual(path.read_bytes(), b'user edit')
+
     def test_compatibility_lock_serializes_aliases_and_times_out(self):
         with tempfile.TemporaryDirectory() as tmp:
             with cs._setup_lock(tmp, 'org.example.One'):

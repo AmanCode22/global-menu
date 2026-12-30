@@ -638,11 +638,11 @@ def _replace_if_unchanged(path, data, expected, authorize=None):
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            if authorize is not None and not authorize():
+                raise PermissionError('stale_request')
             exists, current = _read_at(directory_fd, path.name)
             if current != expected or exists != (expected is not None):
                 raise PermissionError('user_modified')
-            if authorize is not None and not authorize():
-                raise PermissionError('stale_request')
             os.replace(name, path.name, src_dir_fd=directory_fd,
                        dst_dir_fd=directory_fd)
             os.fsync(directory_fd)
@@ -656,11 +656,11 @@ def _replace_if_unchanged(path, data, expected, authorize=None):
 def _remove_if_unchanged(path, expected, authorize=None):
     path = Path(path)
     with private_state.folder(path.parent, create=False) as directory_fd:
+        if authorize is not None and not authorize():
+            raise PermissionError('stale_request')
         exists, current = _read_at(directory_fd, path.name)
         if not exists or current != expected:
             raise PermissionError('user_modified')
-        if authorize is not None and not authorize():
-            raise PermissionError('stale_request')
         os.unlink(path.name, dir_fd=directory_fd)
         os.fsync(directory_fd)
 
@@ -1251,8 +1251,9 @@ def _apply_flatpak(data_dir, target, package, launcher, build, *, env, proc,
     if package.get('has_flatpak_atspi_bus') is not True:
         return {'ok': False, 'error': 'flatpak_atspi_unavailable'}
     if not runner:
-        runner = lambda argv: subprocess.run(
-            argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5.0)
+        runner = lambda argv: subprocess.CompletedProcess(
+            argv, 0, stdout=compatibility.bounded_output(
+                argv, timeout=5.0, limit=MAX_DESKTOP_BYTES))
     try:
         policy = _flatpak_show_policy(runner, fp_id)
         if policy == 'talk':
@@ -1329,7 +1330,8 @@ def _apply_flatpak(data_dir, target, package, launcher, build, *, env, proc,
             return {'ok': False, 'error': 'recovery_required'}
         return {'ok': True, 'status': 'applied', 'method': 'flatpak_override',
                 'restartRequired': True, 'functionalityVerified': False}
-    except (OSError, subprocess.SubprocessError, ValueError, configparser.Error):
+    except (OSError, subprocess.SubprocessError, ValueError, configparser.Error,
+            compatibility.Refused):
         return {'ok': False, 'error': 'flatpak_override_failed'}
 
 
