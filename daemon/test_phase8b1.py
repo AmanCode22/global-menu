@@ -41,6 +41,73 @@ def _make_fake_proc(base, pid, *, flatpak=None, has_atspi=False, appimage=None,
 
 
 class Phase8B1CompatSetupTests(unittest.TestCase):
+    def test_exec_injection_preserves_raw_argument_tail(self):
+        line = r'"/opt/My App/chrome" "" "literal\\\\backslash" -- %U'
+        out, changed = cs.inject_exec_flag(line, cs.CHROMIUM_A11Y_FLAG)
+        self.assertTrue(changed)
+        self.assertEqual(out, line.replace(
+            '"/opt/My App/chrome"', '"/opt/My App/chrome" ' + cs.CHROMIUM_A11Y_FLAG, 1))
+
+    def test_flatpak_policy_without_a11y_key_is_valid(self):
+        def runner(argv):
+            return subprocess.CompletedProcess(argv, 0, stdout=b'[Context]\nshared=network;\n')
+        self.assertIsNone(cs._flatpak_show_policy(runner, 'org.example.App'))
+        def malformed(argv):
+            return subprocess.CompletedProcess(argv, 0, stdout=b'[invalid')
+        with self.assertRaises(ValueError):
+            cs._flatpak_show_policy(malformed, 'org.example.App')
+
+    def test_flatpak_exported_file_forwarding_launcher(self):
+        with patch.object(cs.shutil, 'which', return_value='/usr/bin/flatpak'):
+            self.assertEqual(cs._flatpak_run_app([
+                '/usr/bin/flatpak', 'run', '--branch=stable', '--arch=x86_64',
+                '--command=app', '--file-forwarding', 'org.example.App',
+                '@@u', '%U', '@@']), 'org.example.App')
+            self.assertIsNone(cs._flatpak_run_app([
+                '/usr/bin/flatpak', 'run', '--no-talk-name', 'org.example.App']))
+
+    def test_corrupt_backup_is_not_treated_as_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = cs._backup_path(tmp, 'org.example.App')
+            path.write_bytes(b'{bad')
+            path.chmod(0o600)
+            with self.assertRaises(ValueError):
+                cs._read_backup(tmp, 'org.example.App')
+            self.assertEqual(path.read_bytes(), b'{bad')
+
+    def test_failed_config_fsync_cleans_temporary_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'override'
+            with patch.object(cs.os, 'fsync', side_effect=OSError('failed')):
+                with self.assertRaises(OSError):
+                    cs._replace_if_unchanged(path, b'new', None)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_restore_checks_hash_of_second_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / 'plugin'
+            user_data = root / 'user'
+            app_id = 'org.example.App'
+            path = user_data / 'applications' / (app_id + '.desktop')
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'new user edit')
+            target = (1, app_id, 123, '42')
+            record = {
+                'schema': cs.COMPAT_SCHEMA, 'appId': app_id, 'method': 'desktop_entry',
+                'desktopId': path.name, 'originalExists': False,
+                'appliedSha256': cs.hashlib.sha256(b'old applied file').hexdigest(),
+            }
+            cs._write_backup(data_dir, app_id, record)
+            with patch.object(cs.compatibility, '_start_time', return_value='42'), \
+                    patch.object(cs, '_launcher_for_target', return_value=(
+                        'user', path.name, path, b'old applied file', '/opt/chrome')), \
+                    patch.object(cs, '_backup_file_state', return_value=(True, False, path)):
+                result = cs.restore_setup(data_dir, target, env={'XDG_DATA_HOME': str(user_data)})
+            self.assertEqual(result['error'], 'user_modified')
+            self.assertEqual(path.read_bytes(), b'new user edit')
+            self.assertIsNotNone(cs._read_backup(data_dir, app_id))
+
     def test_exec_parsing_flag_injection_and_forbidden_flags(self):
         out, changed = cs.inject_exec_flag(
             '"/opt/My App/bin" --existing=1 %U', cs.CHROMIUM_A11Y_FLAG)

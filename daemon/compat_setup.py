@@ -30,6 +30,7 @@ MAX_DESKTOP_SCAN = 512
 MAX_ENVIRON_BYTES = 128 * 1024
 MAX_CMDLINE_BYTES = 16 * 1024
 COMPAT_SCHEMA = 2
+MAX_BACKUP_BYTES = MAX_DESKTOP_BYTES * 3
 
 # Exact flag permitted for Chromium/Electron desktop-entry overrides.
 CHROMIUM_A11Y_FLAG = '--force-renderer-accessibility'
@@ -335,9 +336,26 @@ def inject_exec_flag(exec_line, flag):
                 index += 1
     if flag in tokens:
         return exec_line, False
-    insert_at = 1
-    updated = tokens[:insert_at] + [flag] + tokens[insert_at:]
-    return ' '.join(format_exec_token(t) for t in updated), True
+    # Preserve the original serialized argument tail. Reformatting the
+    # parsed tokens changes empty arguments, quoting and desktop escapes.
+    quoted = False
+    escaped = False
+    started = False
+    for index, ch in enumerate(exec_line):
+        if escaped:
+            escaped = False
+        elif ch == '\\':
+            escaped = True
+            started = True
+        elif ch == '"':
+            quoted = not quoted
+            started = True
+        elif not quoted and ch in (' ', '\t'):
+            if started:
+                return exec_line[:index] + ' ' + flag + exec_line[index:], True
+        else:
+            started = True
+    return exec_line + ' ' + flag, True
 
 
 def rewrite_desktop_entry(raw_bytes, flag):
@@ -464,23 +482,24 @@ def _backup_path(data_dir, app_id):
 
 
 def _read_backup(data_dir, app_id):
+    # Only actual absence permits a new transaction. An unreadable or
+    # malformed journal may be the sole copy of the original configuration.
     try:
         path = _backup_path(data_dir, app_id)
-        with private_state.stream(path) as stream:
-            raw = stream.read(MAX_DESKTOP_BYTES * 2)
-        data = json.loads(raw)
-        if (isinstance(data, dict) and data.get('schema') in (1, COMPAT_SCHEMA)
-                and data.get('appId') == app_id):
-            return data
-    except (FileNotFoundError, OSError, ValueError, TypeError):
-        pass
-    return None
+        raw = private_state.read(path, MAX_BACKUP_BYTES)
+    except FileNotFoundError:
+        return None
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or data.get('schema') not in (1, COMPAT_SCHEMA)
+            or data.get('appId') != app_id):
+        raise ValueError('invalid_backup')
+    return data
 
 
 def _write_backup(data_dir, app_id, record):
     path = _backup_path(data_dir, app_id)
     raw = json.dumps(record).encode('utf-8')
-    if len(raw) > MAX_DESKTOP_BYTES * 3:
+    if len(raw) > MAX_BACKUP_BYTES:
         raise ValueError('backup_too_large')
     private_state.replace(path, raw)
 
@@ -572,16 +591,16 @@ def _replace_if_unchanged(path, data, expected):
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                      os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
         try:
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    raise OSError('short write')
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError('short write')
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             exists, current = _read_at(directory_fd, path.name)
             if current != expected or exists != (expected is not None):
                 raise PermissionError('user_modified')
@@ -661,14 +680,18 @@ def _flatpak_override_path(fp_id, env=None):
     return Path(data_home) / 'flatpak' / 'overrides' / fp_id
 
 
-def _parse_flatpak_policy(text):
+def _parse_flatpak_policy(text, *, strict=False):
     if not isinstance(text, str) or len(text) > MAX_DESKTOP_BYTES:
+        if strict:
+            raise ValueError('invalid_flatpak_policy')
         return None
     parser = configparser.RawConfigParser(interpolation=None, strict=True)
     parser.optionxform = str
     try:
         parser.read_string(text)
     except (configparser.Error, ValueError):
+        if strict:
+            raise ValueError('invalid_flatpak_policy')
         return None
     if not parser.has_section('Session Bus Policy'):
         return None
@@ -685,10 +708,9 @@ def _flatpak_show_policy(runner, fp_id):
         output = output.decode('utf-8', errors='strict')
     if not isinstance(output, str):
         raise ValueError('invalid_flatpak_policy')
-    policy = _parse_flatpak_policy(output)
-    if output.strip() and policy is None:
-        raise ValueError('invalid_flatpak_policy')
-    return policy
+    if getattr(result, 'returncode', 0) != 0:
+        raise ValueError('flatpak_query_failed')
+    return _parse_flatpak_policy(output, strict=True)
 
 
 def _flatpak_override_bytes(original, fp_id):
@@ -759,9 +781,10 @@ def _flatpak_run_app(tokens, env=None):
         return None
     if len(tokens) < 3 or tokens[1] != 'run':
         return None
-    takes_value = {'--branch', '--arch', '--command', '--cwd'}
+    takes_value = {'--branch', '--arch', '--command', '--cwd',
+                   '--installation', '--no-talk-name', '--no-system-talk-name'}
     flags = {'--devel', '--die-with-parent', '--no-a11y-bus',
-             '--no-talk-name', '--no-system-talk-name'}
+             '--a11y-bus', '--file-forwarding', '--user', '--system'}
     index = 2
     while index < len(tokens):
         token = tokens[index]
@@ -924,7 +947,12 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
     pkg = detect_packaging(pid, proc=proc)
     toolkit, has_flag = detect_toolkit(pid, proc=proc, exe_dir=pkg.get('exe_dir'))
     a11y_bus, a11y_enabled = _a11y_status(session_bus)
-    backup = _read_backup(data_dir, app_id) if data_dir else None
+    try:
+        backup = _read_backup(data_dir, app_id) if data_dir else None
+    except (OSError, ValueError, TypeError):
+        result = _invalid_assessment('Compatibility recovery record is unreadable')
+        result.update(appId=app_id, status='recovery_required')
+        return result
     launcher = _launcher_for_target(target, pkg, env, proc)
     sandbox_blocked = (
         pkg['packaging'] == 'flatpak'
@@ -951,7 +979,12 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
             setup_applied = False
             recoverable_backup = False
         else:
-            applied, original, _path = _backup_file_state(data_dir, app_id, backup, env)
+            try:
+                applied, original, _path = _backup_file_state(data_dir, app_id, backup, env)
+            except (OSError, ValueError, TypeError):
+                result = _invalid_assessment('Compatibility configuration is unreadable or unsafe')
+                result.update(appId=app_id, status='recovery_required')
+                return result
             user_modified = not applied and not original
             if backup.get('state') == 'prepared' and original:
                 recoverable_backup = False
@@ -1293,7 +1326,8 @@ def restore_setup(data_dir, target, *, env=None, proc=Path('/proc'),
             if not applied:
                 return {'ok': False, 'error': 'user_modified'}
             current_exists, current = _private_file_state(path)
-            if not current_exists or current is None:
+            if (not current_exists or current is None
+                    or hashlib.sha256(current).hexdigest() != backup.get('appliedSha256')):
                 return {'ok': False, 'error': 'user_modified'}
             original = _decode_original(backup)
             if backup.get('originalExists', backup.get('existedBefore', False)):
