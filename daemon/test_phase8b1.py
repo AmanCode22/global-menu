@@ -90,8 +90,10 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             user_data = root / 'user'
             app_id = 'org.example.App'
             path = user_data / 'applications' / (app_id + '.desktop')
-            path.parent.mkdir(parents=True)
+            path.parent.mkdir(parents=True, mode=0o700)
+            user_data.chmod(0o700)
             path.write_bytes(b'new user edit')
+            path.chmod(0o600)
             target = (1, app_id, 123, '42')
             record = {
                 'schema': cs.COMPAT_SCHEMA, 'appId': app_id, 'method': 'desktop_entry',
