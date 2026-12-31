@@ -104,8 +104,13 @@ Search every item of the focused application's menus by typing, like the
 Unity HUD: type `/hud` in the launcher followed by a few letters of the
 item ("export png", "new tab", "zoom"). Each result shows the item's label,
 its menu path (e.g. *File › Export*) and its accelerator; a checkmark marks
-toggles that are on. Every word you type must appear in the label or the
-path. Activating a result runs the item in the application, exactly like
+toggles that are on. Exact labels and label prefixes rank above ordinary
+word matches, menu-path matches and bounded fuzzy matches. Try `sve` for
+Save, `nt` or `nwtb` for New Tab, `file save` to disambiguate a path, or
+`Ctrl+S` to find an exported keyboard shortcut. Initials and abbreviated
+words are matched against command labels, not menu paths; disabled commands
+remain excluded. The HUD is available through the launcher even without the
+bar widget, provided the plugin service is running. Activating a result runs the item in the application, exactly like
 clicking it in the popup.
 
 It works without the bar widget, so it is also handy on bars with no room
