@@ -45,7 +45,62 @@ def flatten(nodes, path=()):
         if node.children:
             yield from flatten(node.children, path + ((node.label,) if node.label else ()))
         elif node.label:
-            yield node, path, node.label.lower(), (node.label + ' ' + SEP.join(path)).lower()
+            label = node.label.casefold()
+            # Index command tokens and shortcuts once per menu revision.
+            candidates = tuple(''.join(c if c.isalnum() else ' ' for c in label).split())
+            yield (node, path, label, (node.label + ' ' + SEP.join(path)).casefold(),
+                   shortcut(node.accel), candidates, ''.join(candidates),
+                   ''.join(word[0] for word in candidates))
+
+
+def shortcut(text):
+    # Only explicit chord queries use this; normal words keep their usual ranking.
+    return ''.join(text.casefold().split())
+
+
+def fuzzy_word(word, candidates, compact, initials):
+    # Bound approximate matching and favor abbreviations over arbitrary gaps.
+    if not 2 <= len(word) <= 64:
+        return False
+    if len(word) >= 2 and word == initials:
+        return True
+    if len(word) < 3:
+        return False
+    for candidate in candidates + (compact,):
+        if not candidate or candidate[0] != word[0]:
+            continue
+        pos = 0
+        for char in word[1:]:
+            pos = candidate.find(char, pos + 1, len(word) + 3)
+            if pos < 0:
+                break
+        else:
+            return True
+    return False
+
+
+def search_rank(query, words, chord, label, hay, accel, candidates, compact, initials):
+    if not query:
+        return 0
+    if chord and chord == accel:
+        return 6
+    if label == query:
+        return 5
+    if label.startswith(query):
+        return 4
+    if query in label:
+        return 3
+    if all(word in label for word in words):
+        return 2
+    if all(word in hay for word in words):
+        return 1
+    # Paths can disambiguate a fuzzy command, but are never fuzzy-matched
+    # themselves. Short or excessive tokens cannot trigger approximate matches.
+    if len(words) <= 12 and all(
+            word in hay or fuzzy_word(word, candidates, compact, initials)
+            for word in words):
+        return 0
+    return None
 
 
 class HudIndex:
@@ -98,16 +153,15 @@ class HudIndex:
                     break
         else:
             items = self.items if nodes is self.nodes else tuple(flatten(nodes, path))
-            q = text.lower()
+            q = ' '.join(text.casefold().split())
             words = q.split()
+            chord = shortcut(q) if '+' in q else ''
             # Stable ranking without sorting the whole result set.
-            groups = [[], [], [], []]
-            for node, parent, label, hay in items:
-                if not all(word in hay for word in words):
-                    continue
-                rank = (3 if label.startswith(q) else 2 if q in label else
-                        1 if words and words[0] in label else 0) if q else 0
-                if len(groups[rank]) < LIMIT:
+            groups = [[] for _ in range(7)]
+            for node, parent, label, hay, accel, candidates, compact, initials in items:
+                rank = search_rank(q, words, chord, label, hay, accel,
+                                   candidates, compact, initials)
+                if rank is not None and len(groups[rank]) < LIMIT:
                     groups[rank].append((node, parent))
             rows = [action(node, parent, True) for group in reversed(groups)
                     for node, parent in group][:LIMIT]
