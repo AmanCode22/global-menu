@@ -64,7 +64,7 @@ widget to your bar. With no focused window it shows a Finder-style menu.
   closes every window of the app. A menu the app names after itself (or a GTK
   app menu) is not repeated in the bar; its items appear in this menu under
   *About*.
-- Every focused app gets a **Window** menu. Shell window controls appear in a separate *Window Controls* subgroup when an application already supplies its own Window menu, otherwise in a new Window menu before *Help*. Native actions are preserved; only known duplicate built-in fallback controls are replaced.
+- Plugin-generated **Window** and **Session** menus are hidden by default. Native menus remain visible. Enable either generated menu independently in plugin settings, or enable compact Minimize, Maximize / Restore and Close Window buttons. Controls are shown only for a supported focused window.
 - On a workspace with no visible window, the name reads **Finder**. Its menu
   holds *New Finder Window*, *Preferences...* and *Open Trash*; decorative
   *File*, *Edit*, *View*, *Window* and *Help* menus follow it.
@@ -144,7 +144,15 @@ plugin row); the two widget settings are edited where the widget is added.
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `show_app_name` | `bool` | `true` | Show the focused app's name in front of its menus. |
+| `show_app_name` | `bool` | `true` | Master visibility switch for the application indicator. |
+| `app_indicator` | `select` | `icon` | Icon, name, both or hidden. |
+| `app_indicator_tooltip` | `bool` | `true` | Show the application/window title on hover. |
+| `app_icon_size` | `int` | `16` | Application icon size in logical px (12–32). |
+| `show_fallback_window` | `bool` | `false` | Show plugin-generated Window menus and controls, without hiding native menus. |
+| `show_fallback_session` | `bool` | `false` | Show the generated Session menu. |
+| `show_window_buttons` | `bool` | `false` | Show compact window controls. |
+| `window_button_minimize`, `window_button_maximize`, `window_button_close` | `bool` | `true` | Individual button visibility when controls are enabled. |
+| `window_buttons_position` | `select` | `after` | Place controls before or after the menu labels. |
 | `hover_navigation` | `bool` | `true` | Switch top-level menus and select rows by hovering; submenus still require click or `Right`. |
 | `shortcut_menus` | `bool` | `true` | Curated menus for apps that export none; clicks activate GTK actions or send keystrokes (`wtype`). |
 | `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
