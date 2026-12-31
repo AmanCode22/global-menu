@@ -77,7 +77,8 @@ assert(not sm.isFallbackPower("Session  »  Restart", "gtk"))
 print("menu composition, fallback deduplication and confirmation models OK")
 
 local store, watchers = {}, {}
-local cfg = {max_menus=1,bar_max_width=1000,show_app_name=true,highlight_style="solid"}
+local cfg = {max_menus=1,bar_max_width=1000,show_app_name=true,highlight_style="solid",
+    show_fallback_window=true,show_fallback_session=true,app_indicator="name"}
 local posted, ran, errors = {}, {}, {}
 local clock = 20000
 local widgetTree, panelTree, panelEnv
@@ -192,6 +193,42 @@ assert(#posted==1,"stale row may not dispatch")
 set("openMenu","Missing")
 assert(not hasText(panelTree,"Open"),"missing selection must not fall back to File")
 panelEnv.onClose()
+
+-- Appearance modes, menu provenance and guarded direct window controls.
+cfg.show_fallback_window=false
+cfg.show_fallback_session=false
+local fallbackSnapshot=snapshot(90,"fallback",{
+    {label="Window",key="Window",children={leaf("Minimize","Window  »  Minimize")}},
+    {label="Session",key="Session",children={leaf("Lock Screen","Session  »  Lock Screen")}},
+})
+assert(#mt.forApp(fallbackSnapshot,{toplevels=true},{},false)==0)
+assert(#mt.forApp(snapshot(91,"gtk",source),{toplevels=true},{},false)==3)
+assert(mt.forApp(snapshot(91,"gtk",source),{toplevels=true},{},false)[2].children[1]==nativeZoom)
+cfg.app_indicator="icon"
+set("configRev",101)
+assert(byKey(widgetTree,"app-name") and not hasText(widgetTree,"Demo"))
+cfg.app_indicator="both"
+set("configRev",102)
+assert(hasText(widgetTree,"Demo"))
+cfg.app_indicator="hidden"
+set("configRev",103)
+assert(not byKey(widgetTree,"app-name"))
+cfg.app_indicator="name"
+cfg.show_window_buttons=true
+set("configRev",104)
+local oldClose=assert(byKey(widgetTree,"window-close")).props.onClick
+set("menu",snapshot(92,"gtk",{{label="File",children={leaf("Open","open")}}}))
+oldClose()
+assert(#posted==1,"stale direct control must not dispatch")
+local closeButton=assert(byKey(widgetTree,"window-close"))
+closeButton.props.onClick()
+assert(#posted==2 and posted[2].action=="close" and posted[2].windowId==23 and posted[2].menuId==92)
+table.remove(posted)
+cfg.show_window_buttons=false
+cfg.show_fallback_window=true
+cfg.show_fallback_session=true
+set("configRev",105)
+assert(not byKey(widgetTree,"window-close"))
 
 -- A system action is inert until a distinct confirmation row is clicked.
 assert(byKey(widgetTree,"logo")).props.onClick()
