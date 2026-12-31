@@ -219,6 +219,17 @@ def detect_packaging(pid, proc=Path('/proc')):
     return info
 
 
+def _has_renderer_a11y_flag(args):
+    """Detect CHROMIUM_A11Y_FLAG across NUL-separated or space-joined argv[0] forms."""
+    for entry in args:
+        for token in entry.split():
+            if token == '--':
+                return False
+            if token == CHROMIUM_A11Y_FLAG:
+                return True
+    return False
+
+
 def detect_toolkit(pid, proc=Path('/proc'), exe_dir=None):
     """Detect generic UI toolkit family from runtime files and flags (never app names)."""
     if type(pid) is not int or pid <= 0:
@@ -226,7 +237,7 @@ def detect_toolkit(pid, proc=Path('/proc'), exe_dir=None):
     root = proc / str(pid)
     cmdline_raw = _read_bounded_proc(root / 'cmdline', MAX_CMDLINE_BYTES)
     args = [a.decode('utf-8', errors='replace') for a in cmdline_raw.split(b'\x00') if a]
-    has_flag = CHROMIUM_A11Y_FLAG in args
+    has_flag = _has_renderer_a11y_flag(args)
 
     try:
         exe_name = os.path.basename(os.readlink(root / 'exe')).lower()
@@ -1041,7 +1052,11 @@ def try_runtime_a11y_activation(session_bus, authorize=None):
         iface = dbus.Interface(props, 'org.freedesktop.DBus.Properties')
         if authorize is not None and not authorize():
             return {'ok': False, 'error': 'stale_request'}
-        iface.Set('org.a11y.Status', 'IsEnabled', dbus.Boolean(True), timeout=.5)
+        try:
+            value = dbus.Boolean(True, variant_level=1)
+        except TypeError:
+            value = dbus.Boolean(True)
+        iface.Set('org.a11y.Status', 'IsEnabled', value, signature='ssv', timeout=.5)
         enabled = bool(iface.Get('org.a11y.Status', 'IsEnabled', timeout=.35))
         return {'ok': enabled, 'a11yEnabled': enabled, 'scope': 'session'}
     except Exception:

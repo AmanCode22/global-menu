@@ -697,6 +697,34 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             self.assertTrue(res['ok'])
             mock_obj.Set.assert_called_once()
             self.assertEqual(mock_obj.Set.call_args.args[:2], ('org.a11y.Status', 'IsEnabled'))
+            self.assertEqual(mock_obj.Set.call_args.kwargs.get('signature'), 'ssv')
+
+    def test_detect_toolkit_space_joined_argv0_and_double_dash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = _make_fake_proc(
+                tmp, 5555,
+                exe_target='/usr/bin/chrome-fake',
+                cmdline=b'/app/lib/example/App --force-renderer-accessibility\x00',
+            )
+            toolkit, has_flag = cs.detect_toolkit(5555, proc=proc)
+            self.assertEqual(toolkit, 'chromium_electron')
+            self.assertTrue(has_flag)
+
+            proc2 = _make_fake_proc(
+                tmp, 5556,
+                exe_target='/usr/bin/chrome-fake',
+                cmdline=b'/app/lib/example/App -- --force-renderer-accessibility\x00',
+            )
+            _, has_flag2 = cs.detect_toolkit(5556, proc=proc2)
+            self.assertFalse(has_flag2)
+
+            proc3 = _make_fake_proc(
+                tmp, 5557,
+                exe_target='/usr/bin/chrome-fake',
+                cmdline=b'/app/lib/example/App --force-renderer-accessibility=false\x00',
+            )
+            _, has_flag3 = cs.detect_toolkit(5557, proc=proc3)
+            self.assertFalse(has_flag3)
 
 
 if __name__ == '__main__':
