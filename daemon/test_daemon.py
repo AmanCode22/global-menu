@@ -817,6 +817,46 @@ assert index.response(dict(req, mode='browse', query=''))['rows'][0]['id'] == '\
 assert index.response(dict(req, mode='browse', query='File › save'))['rows'][0]['id'].endswith(':save')
 assert not index.response(dict(req, menuId=41))['ok']
 assert not index.response(dict(req, windowId=8))['ok']
+# Command-palette ranking: exact, prefix, path, abbreviations and chords.
+palette = HudIndex('demo', 'fallback', 7, 42, [
+    {'label': 'File', 'children': [
+        {'label': 'Save As', 'key': 'save-as', 'accelLabel': 'Ctrl+Shift+S'},
+        {'label': 'Save', 'key': 'save', 'accelLabel': 'Ctrl+S'},
+        {'label': 'New Tab', 'key': 'new-tab', 'accelLabel': 'Ctrl+T'},
+        {'label': 'Developer Tools', 'key': 'devtools'},
+        {'label': 'Restart', 'key': 'Session  »  Restart'},
+        {'label': 'Disabled Command', 'key': 'disabled', 'enabled': False},
+    ]},
+    {'label': 'Edit', 'children': [
+        {'label': 'Save Selection', 'key': 'selection'},
+        {'label': 'Café', 'key': 'cafe'},
+    ]},
+])
+
+def palette_keys(query, mode='search'):
+    return [row['id'].split(':', 4)[-1] for row in
+            palette.response(dict(req, query=query, mode=mode))['rows']]
+
+assert palette_keys('save')[:3] == ['save', 'save-as', 'selection']
+assert palette_keys('  SAVE   AS ') == ['save-as']
+assert palette_keys('file save') == ['save-as', 'save']
+assert palette_keys('sv') == []
+assert palette_keys('sve')[:2] == ['save-as', 'save']
+assert palette_keys('nt') == ['new-tab']
+assert palette_keys('nwtb') == ['new-tab']
+assert palette_keys('dt') == ['devtools']
+assert palette_keys('file dvt') == ['devtools']
+assert palette_keys('Ctrl + Shift + S') == ['save-as']
+assert palette_keys('ctrl+s') == ['save']
+assert palette_keys('CAFÉ') == ['cafe']
+assert palette_keys('File › nt', 'browse') == ['new-tab']
+assert palette_keys('Edit › nt', 'browse') == []
+assert palette_keys('restart') == []
+assert palette_keys('disabled') == []
+assert palette_keys('zzzz') == []
+assert not palette.response(dict(req, query='a' * 2049))['ok']
+assert len(index.response(dict(req, query=''))['rows']) == 80
+
 print('daemon HUD search index OK')
 
 # --- failed synthesized keystrokes surface their actual error ---------------
