@@ -17,6 +17,87 @@ description_key = "settings.show_app_name.description"
 default  = true
 
 [[setting]]
+key      = "app_indicator"
+type     = "select"
+label_key = "settings.app_indicator.label"
+description_key = "settings.app_indicator.description"
+default  = "icon"
+options  = [
+  { value = "icon", label_key = "settings.app_indicator.option.icon" },
+  { value = "name", label_key = "settings.app_indicator.option.name" },
+  { value = "both", label_key = "settings.app_indicator.option.both" },
+  { value = "hidden", label_key = "settings.app_indicator.option.hidden" },
+]
+
+[[setting]]
+key      = "app_indicator_tooltip"
+type     = "bool"
+label_key = "settings.app_indicator_tooltip.label"
+description_key = "settings.app_indicator_tooltip.description"
+default  = true
+
+
+[[setting]]
+key      = "app_icon_size"
+type     = "int"
+label_key = "settings.app_icon_size.label"
+description_key = "settings.app_icon_size.description"
+default  = 16
+min      = 12
+max      = 32
+
+[[setting]]
+key      = "show_fallback_window"
+type     = "bool"
+label_key = "settings.show_fallback_window.label"
+description_key = "settings.show_fallback_window.description"
+default  = false
+
+
+[[setting]]
+key      = "show_fallback_session"
+type     = "bool"
+label_key = "settings.show_fallback_session.label"
+description_key = "settings.show_fallback_session.description"
+default  = false
+
+
+[[setting]]
+key      = "show_window_buttons"
+type     = "bool"
+label_key = "settings.show_window_buttons.label"
+description_key = "settings.show_window_buttons.description"
+default  = false
+
+
+[[setting]]
+key      = "window_button_maximize"
+type     = "bool"
+label_key = "settings.window_button_maximize.label"
+description_key = "settings.window_button_maximize.description"
+default  = true
+
+
+[[setting]]
+key      = "window_button_close"
+type     = "bool"
+label_key = "settings.window_button_close.label"
+description_key = "settings.window_button_close.description"
+default  = true
+
+
+[[setting]]
+key      = "window_buttons_position"
+type     = "select"
+label_key = "settings.window_buttons_position.label"
+description_key = "settings.window_buttons_position.description"
+default  = "after"
+options  = [
+  { value = "before", label_key = "settings.window_buttons_position.option.before" },
+  { value = "after", label_key = "settings.window_buttons_position.option.after" },
+]
+
+[[setting]]
 key      = "hover_navigation"
 type     = "bool"
 label_key = "settings.hover_navigation.label"

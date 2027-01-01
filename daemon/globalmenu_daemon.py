@@ -828,6 +828,11 @@ class GlobalMenuDaemon(object):
             self.resolve()
             return True
         elif cmd == 'window':
+            # Direct bar controls bind to the rendered menu revision as well
+            # as the focused window; retain compatibility with popup requests.
+            if 'menuId' in request and (type(request['menuId']) is not int or
+                                       request['menuId'] != self.out.tree_seq):
+                return False
             return bool(self.wayland and self.wayland.window_action(
                     request.get('action', '')))
         elif cmd == 'session':

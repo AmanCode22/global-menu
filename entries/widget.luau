@@ -98,12 +98,38 @@ local lastOverflowKey = nil
 
 -- ---------------------------------------------------------------- helpers
 
+local function indicatorMode()
+    if noctalia.getConfig("show_app_name") == false then return "hidden" end
+    local mode = noctalia.getConfig("app_indicator")
+    if mode == "name" or mode == "both" or mode == "hidden" then return mode end
+    return "icon"
+end
+
+local function appearanceOpts()
+    local showWindow = noctalia.getConfig("show_fallback_window") == true
+    local showSession = noctalia.getConfig("show_fallback_session") == true
+    return { showWindow = showWindow, showSession = showSession }
+end
+
+local function publishAppearanceConfig()
+    local opts = appearanceOpts()
+    local cur = noctalia.state.get("appearanceConfig")
+    if type(cur) ~= "table" or cur.showFallbackWindow ~= opts.showWindow or
+            cur.showFallbackSession ~= opts.showSession then
+        noctalia.state.set("appearanceConfig", {
+            showFallbackWindow = opts.showWindow,
+            showFallbackSession = opts.showSession,
+        })
+    end
+end
+
 local function visibleMenus()
     -- the decorative Finder menus stay even with "Available menus only" on
     local tree = finderShown and Finder.menus
             or MenuTree.forApp(data, noctalia.state.get("features"),
                                noctalia.state.get("window"),
-                               noctalia.getConfig("available_menus_only") == true)
+                               noctalia.getConfig("available_menus_only") == true,
+                               appearanceOpts())
     if tree == nil then return {} end
     if finderShown then
         local labels = {}
@@ -113,7 +139,7 @@ local function visibleMenus()
     local labels = {}
     -- the app's own menu lives under the app-name pill; it stays a bar
     -- label only when that pill is hidden
-    local mergeAppMenu = noctalia.getConfig("show_app_name") ~= false
+    local mergeAppMenu = indicatorMode() ~= "hidden"
     for _, node in ipairs(tree) do
         if type(node) == "table" and node.separator ~= true and
                 not (mergeAppMenu and AppMenu.isAppMenu(node, data)) then
@@ -169,8 +195,76 @@ local function logoImage()
 end
 
 local function showAppName()
-    if noctalia.getConfig("show_app_name") == false then return false end
-    return appName() ~= nil
+    return indicatorMode() ~= "hidden" and appName() ~= nil
+end
+
+local function indicatorSize()
+    return math.max(12, math.min(32, math.floor(tonumber(noctalia.getConfig("app_icon_size")) or 16)))
+end
+
+-- Shell icon resolution respects desktop IDs and the active icon theme.
+-- One-entry cache bounds memory and avoids a lookup on every hover render;
+-- update() periodically re-checks so system icon theme changes propagate.
+local ICON_REFRESH_MS = 2000
+local cachedIconKey, cachedIconPath, cachedIconAt = nil, nil, 0
+local function indicatorIcon(forceRefresh)
+    if finderShown or not data or not data.app or data.app == "" then return nil end
+    local key = tostring(data.app) .. ":" .. tostring(indicatorSize())
+    local now = noctalia.nowMs()
+    if forceRefresh or key ~= cachedIconKey or now - cachedIconAt >= ICON_REFRESH_MS then
+        local ok, path = pcall(noctalia.appIconPath, tostring(data.app), indicatorSize())
+        cachedIconKey = key
+        cachedIconAt = now
+        cachedIconPath = ok and type(path) == "string" and path ~= "" and path or nil
+    end
+    return cachedIconPath
+end
+
+local function windowButtons()
+    if noctalia.getConfig("show_window_buttons") ~= true or finderShown or
+            noctalia.state.get("desktop") == true or not data or data.windowId == nil or
+            (data.app or "") == "" then return {} end
+    local feats = noctalia.state.get("features") or {}
+    local win = noctalia.state.get("window")
+    if feats.toplevels ~= true or type(win) ~= "table" or win.minimized == true then return {} end
+    local buttons = {}
+    if noctalia.getConfig("window_button_maximize") ~= false then
+        buttons[#buttons + 1] = { action = "maximize", glyph = win.maximized and "copy" or "square",
+            label = win.maximized and "Restore" or "Maximize" }
+    end
+    if noctalia.getConfig("window_button_close") ~= false then
+        buttons[#buttons + 1] = { action = "close", glyph = "x", label = "Close Window" }
+    end
+    return buttons
+end
+
+local controlSequence = 0
+local function dispatchWindowButton(button, rendered)
+    local live = noctalia.state.get("menu")
+    if not live or not rendered or live.windowId ~= rendered.windowId or
+            live.id ~= rendered.id or live.epoch ~= rendered.epoch or data ~= rendered or
+            noctalia.state.get("finder") == true then return end
+    local allowed = false
+    for _, current in ipairs(windowButtons()) do
+        if current.action == button.action and current.label == button.label then allowed = true end
+    end
+    if not allowed then return end
+    local port = tonumber(noctalia.state.get("port"))
+    local token = noctalia.state.get("token")
+    if not port or type(token) ~= "string" or token == "" then return end
+    controlSequence = controlSequence + 1
+    local body = { cmd = "window", action = button.action, windowId = rendered.windowId,
+        menuId = rendered.id, label = button.label,
+        requestId = "bar-" .. tostring(noctalia.nowMs()) .. "-" .. tostring(controlSequence) }
+    local function failed()
+        noctalia.notifyError("Global Menu", button.label .. " could not be sent to the menu service.")
+    end
+    local accepted = noctalia.http({
+        url = "http://127.0.0.1:" .. tostring(port) .. "/cmd", method = "POST",
+        headers = { "Content-Type: application/json", "X-GlobalMenu-Token: " .. token },
+        body = noctalia.json.encode(body),
+    }, function(response) if not response or response.ok ~= true then failed() end end)
+    if not accepted then failed() end
 end
 
 -- text width in logical px; utf8 codepoint aware (CJK reads wider), with
@@ -204,7 +298,6 @@ end
 local function barBudget()
     if barWidget.isVertical() then return nil end
     local cfg = tonumber(noctalia.getConfig("bar_max_width")) or 0
-    if cfg > 0 then return cfg end
 
     local logical = nil
     local outName = nil
@@ -220,6 +313,12 @@ local function barBudget()
             end
         end
     end
+    if cfg > 0 then
+        if logical ~= nil and logical > 0 then
+            return math.min(cfg, math.max(120, math.floor(logical * 0.65)))
+        end
+        return cfg
+    end
     if logical == nil or logical <= 0 then return 640 end
     return logical * 0.5
 end
@@ -234,9 +333,15 @@ local function layoutLabels()
         used = PILL_PAD_H * 2 + logoSize() + pillGap()
     end
     if showAppName() and appName() ~= nil then
-        used = used + pillWidth(appName(), true) + pillGap()
+        local mode = indicatorMode()
+        local width = PILL_PAD_H * 2
+        if mode == "name" or mode == "both" then width = width + textWidth(appName(), true) end
+        if mode == "icon" or mode == "both" then width = width + indicatorSize() end
+        if mode == "both" then width = width + 5 end
+        used = used + width + pillGap()
     end
 
+    used = used + #windowButtons() * (2 * PILL_PAD_H + 14 + pillGap())
     local visible, overflow = {}, {}
     local total = used
     for _, label in ipairs(menus) do total = total + pillWidth(label, false) + pillGap() end
@@ -389,7 +494,7 @@ local function render()
     local name = appName()
     local logo = logoIcon()
     local logoImg = logoImage()
-    if logo == nil and logoImg == nil and name == nil and #visibleMenus() == 0 then
+    if logo == nil and logoImg == nil and not showAppName() and #visibleMenus() == 0 and #windowButtons() == 0 then
         barWidget.setVisible(false)
         pendingReopenSince = nil
         pendingOpen = nil
@@ -450,11 +555,39 @@ local function render()
         local appActive = panelOpen and
                 (openMenu == APP_MENU or openMenu == FINDER_MENU or
                  openMenu == "__about__")
+        if noctalia.getConfig("app_indicator_tooltip") == false then tooltip = nil end
+        local mode = indicatorMode()
+        local marks = {}
+        if mode == "icon" or mode == "both" then
+            local path = indicatorIcon()
+            marks[#marks + 1] = path and ui.image({ path = path, width = indicatorSize(),
+                height = indicatorSize(), fit = "contain" }) or ui.glyph({
+                name = finderShown and "folder" or "apps", size = indicatorSize(),
+                color = appActive and litForeground() or accentRole() })
+        end
+        if mode == "name" or mode == "both" then
+            marks[#marks + 1] = ui.label({ text = name, fontWeight = "bold",
+                color = appActive and litForeground() or accentRole() })
+        end
+        local indicatorContainer = barWidget.isVertical()
+                and ui.column({ gap = 2, align = "center" }, marks)
+                or ui.row({ gap = 5, align = "center" }, marks)
         table.insert(children, pill("app-name", function() openOrToggle() end, tooltip,
-                ui.label({ text = name, fontWeight = "bold",
-                           color = appActive and litForeground() or accentRole() }),
+                indicatorContainer,
                 appActive, finderShown and FINDER_MENU or APP_MENU))
     end
+
+    local function appendWindowButtons()
+        local rendered = data
+        for _, button in ipairs(windowButtons()) do
+            local target = button
+            table.insert(children, pill("window-" .. target.action,
+                function() dispatchWindowButton(target, rendered) end, target.label,
+                ui.glyph({ name = target.glyph, size = 14, color = "on_surface" })))
+        end
+    end
+    local controlsBefore = noctalia.getConfig("window_buttons_position") == "before"
+    if controlsBefore then appendWindowButtons() end
 
     for index, label in ipairs(visible) do
         local active = panelOpen and openMenu == label
@@ -471,6 +604,8 @@ local function render()
                 "More menus",
                 ui.glyph({ name = "chevrons-right", size = 14, color = "on_surface/0.6" })))
     end
+
+    if not controlsBefore then appendWindowButtons() end
 
     -- publish the overflowed labels for the panel's » surface
     local overflowKey = table.concat(overflow, "\n")
@@ -537,6 +672,8 @@ end)
 
 -- a plugin setting changed (the service bumps this): re-render with it
 noctalia.state.watch("configRev", function(_value)
+    cachedIconKey, cachedIconPath, cachedIconAt = nil, nil, 0
+    publishAppearanceConfig()
     render()
 end)
 
@@ -561,6 +698,15 @@ end)
 -- the popup would stay closed, so try exactly once more after a grace period
 function update()
     if desktop ~= finderShown and updateFinder() then render() end
+    -- Re-check resolved app icon periodically so icon theme changes propagate.
+    if showAppName() and not finderShown and data ~= nil and (data.app or "") ~= "" then
+        local mode = indicatorMode()
+        if (mode == "icon" or mode == "both") and
+                noctalia.nowMs() - cachedIconAt >= ICON_REFRESH_MS then
+            local previous = cachedIconPath
+            if indicatorIcon(true) ~= previous then render() end
+        end
+    end
     -- backstop for a lost panelPrepared: open anyway rather than never
     if pendingOpen ~= nil and noctalia.nowMs() - pendingOpen.since > PREPARE_TIMEOUT_MS then
         openPrepared()
@@ -590,5 +736,6 @@ data = noctalia.state.get("menu")
 openMenu = noctalia.state.get("openMenu")
 desktop = noctalia.state.get("desktop") == true
 updateFinder(desktop)
+publishAppearanceConfig()
 noctalia.state.set("finder", finderShown)
 render()
