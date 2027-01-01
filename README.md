@@ -278,9 +278,12 @@ application names, titles, window counts or list order.
 **Accessible menus** is experimental and off by default. Enable it in plugin
 settings on niri only if you want local AT-SPI discovery. This may reveal
 menus and use wtype in the focused application. Leave Show application name
-on for progress, status and controls. The plugin never enables the system
-accessibility setting, installs packages, changes Flatpak permissions or
-hides an application's own menu. See [live checks](LIVE_CHECKS.md).
+on for progress, status and controls. The plugin installs nothing and never
+hides an application's own menu. It changes Flatpak permissions, writes a
+launcher or enables accessibility only after an explicit Compatibility Setup
+approval; enabling accessibility applies to every application and, since
+at-spi2-core 2.54 on GNOME, may also be saved in your desktop settings.
+See [live checks](LIVE_CHECKS.md).
 
 Cold discovery requires the Discovery Shield. It covers the target output
 with a translucent accent tint, keeps keyboard focus in the application

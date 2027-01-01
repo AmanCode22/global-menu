@@ -145,9 +145,9 @@ kids = payload[0]['children']
 assert kids[0]['label'] == 'Save & Close', 'a literal & must survive'
 assert kids[1]['label'] == 'snake_case', kids[1]
 gmd._add_accel_labels(payload)
-assert kids[0]['accelLabel'] == 'Ctrl+Shift+s', kids[0]
+assert kids[0]['accelLabel'] == 'Ctrl+Shift+S', kids[0]
 assert 'accelLabel' not in kids[1]
-assert gmd.accel_label('<Primary>Page_Up') == 'Ctrl+Page Up'
+assert gmd.accel_label('<Primary>Page_Up') == 'Ctrl+PgUp'
 assert gmd.accel_label('<Control>+') == 'Ctrl++'
 assert gmd.accel_label('<Control><Shift>+') == 'Ctrl+Shift++'
 assert gmd.accel_label('<Control>') == 'Ctrl'

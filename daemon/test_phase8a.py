@@ -23,7 +23,7 @@ class Phase8ARegressionTests(unittest.TestCase):
         self.assertEqual(gmd.accel_label('<Control>Return'), 'Ctrl+Enter')
         self.assertEqual(gmd.accel_label('<Shift>Return'), 'Shift+Enter')
         self.assertEqual(gmd.accel_label('<Control><Shift>Escape'), 'Ctrl+Shift+Esc')
-        self.assertEqual(gmd.accel_label('<Primary>Page_Up'), 'Ctrl+Page Up')
+        self.assertEqual(gmd.accel_label('<Primary>Page_Up'), 'Ctrl+PgUp')
         self.assertEqual(gmd.accel_label('<Ctrl>ISO_Left_Tab'), 'Ctrl+Shift+Tab')
         self.assertEqual(gmd.accel_label('<Ctrl>'), 'Ctrl')
 

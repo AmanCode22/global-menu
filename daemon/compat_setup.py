@@ -1051,9 +1051,13 @@ def _a11y_status(session_bus):
 
 
 def try_runtime_a11y_activation(session_bus, authorize=None):
-    """Safely request org.a11y.Status.IsEnabled=True on the session AT-SPI bus.
+    """Request org.a11y.Status.IsEnabled=True on the session AT-SPI bus.
 
-    Never enables ScreenReaderEnabled and never modifies disk configuration.
+    Never enables ScreenReaderEnabled and never writes files itself. The
+    daemon does not record a prior value: since at-spi2-core 2.54 the launcher
+    also saves IsEnabled in org.gnome.desktop.interface toolkit-accessibility
+    where that GNOME schema exists, so the result must not promise that the
+    change is limited to this session.
     """
     if session_bus is None:
         return {'ok': False, 'error': 'bus_unavailable'}
@@ -1069,7 +1073,7 @@ def try_runtime_a11y_activation(session_bus, authorize=None):
             value = dbus.Boolean(True)
         iface.Set('org.a11y.Status', 'IsEnabled', value, signature='ssv', timeout=.5)
         enabled = bool(iface.Get('org.a11y.Status', 'IsEnabled', timeout=.35))
-        return {'ok': enabled, 'a11yEnabled': enabled, 'scope': 'session'}
+        return {'ok': enabled, 'a11yEnabled': enabled, 'scope': 'all_applications'}
     except Exception:
         return {'ok': False, 'error': 'a11y_activation_failed'}
 
@@ -1239,7 +1243,7 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
     elif setup_applied:
         status, reason = 'verification_required', 'Setup is present; menu functionality is not verified'
     elif runtime_activatable:
-        status, reason = 'runtime_available', 'Accessibility can be enabled for this session'
+        status, reason = 'runtime_available', 'Accessibility can be enabled for every application'
     elif (pkg['packaging'] == 'flatpak' and pkg.get('has_flatpak_atspi_bus') is not True
           and not setup_supported):
         status, reason = 'unsupported', (
@@ -1268,7 +1272,7 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
         'sandboxBlocked': sandbox_blocked,
         'flatpakAtspiSocketAvailable': pkg.get('has_flatpak_atspi_bus'),
         'runtimeActivatable': runtime_activatable,
-        'runtimeActivationScope': 'session',
+        'runtimeActivationScope': 'all_applications',
         'setupSupported': setup_supported,
         'setupMethod': setup_method,
         'setupApplied': setup_applied and recoverable_backup,

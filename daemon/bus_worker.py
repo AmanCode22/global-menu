@@ -130,6 +130,7 @@ def access(target, learn, entry):
             if entry and entry[0].get('surface') in ('tabs', 'strip'):
                 # Only a user-selected command can cause this lazy read. No
                 # automatic tab cycling, and never repeat a dispatched click.
+                unverified = False
                 try:
                     if entry[0].get('surface') == 'tabs':
                         # Wait briefly for the newly clicked tab to report SELECTED.
@@ -144,17 +145,27 @@ def access(target, learn, entry):
                             if tab_selected():
                                 break
                             time.sleep(.08)
+                        else:
+                            # The click was dispatched and the bounded wait
+                            # passed without the tab reporting SELECTED: the
+                            # application gave no observable confirmation, so
+                            # the command must not be reported as a success.
+                            unverified = True
                         # Selection and layout are separate events. Let the
                         # daemon's normal post-action passive read verify the
                         # selected page in a fresh session with the page cache.
                         # Never overwrite a good page with a transient tab strip.
-                        return None
-                    guard()
-                    time.sleep(.12)
-                    guard()
-                    return session.learn_surfaces(list(session.walk()))
+                        result = None
+                    else:
+                        guard()
+                        time.sleep(.12)
+                        guard()
+                        result = session.learn_surfaces(list(session.walk()))
                 except (Refused, dbus.exceptions.DBusException, IndexError):
-                    return None
+                    result = None
+                if unverified:
+                    raise Refused('Activation unverified')
+                return result
     finally:
         session.cleanup()
 

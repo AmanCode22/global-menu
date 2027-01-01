@@ -32,6 +32,7 @@ from treelib import Tree
 from menu_item import DbusGtkMenuItem, DbusAppMenuItem
 
 CLIENT_TIMEOUT = .5          # seconds; a frozen app must not hold us
+ACTION_RETRY_SEC = 2.0      # pause before a failed DescribeAll is retried
 LABEL_SEPARATOR = u'\u0020\u0020\u00bb\u0020\u0020'
 
 
@@ -186,6 +187,10 @@ class DbusMenuReader(BaseReader):
         self.interface = None
         self.results = None
         self.layout_dirty = False
+        self.ambiguous = set()
+        self._seen = {}
+        self._id_counts = {}
+        self._id_budget = MAX_NODES
 
     def start(self):
         try:
@@ -211,6 +216,7 @@ class DbusMenuReader(BaseReader):
             self._reset_budget()
             self.layout_dirty = False
             self.lazy_until = time.monotonic() + 2.0
+            self._count_ids(self.results[1])
             self.collect_entries(self.results[1])
         except dbus.exceptions.DBusException:
             self.clear()
@@ -223,6 +229,30 @@ class DbusMenuReader(BaseReader):
         self.accels = {}
         self.tree = Tree()
         self.top_level_menus = []
+        self.ambiguous = set()
+        self._seen = {}
+        self._id_counts = {}
+        self._id_budget = MAX_NODES
+
+    def _count_ids(self, item, depth=0):
+        # The initial GetLayout and each newly expanded branch are counted
+        # exactly once, before dispatching any lazy event for their children.
+        self._id_budget -= 1
+        check(self._id_budget >= 0 and depth <= MAX_DEPTH and
+              isinstance(item, (tuple, list)) and len(item) == 3 and
+              isinstance(item[2], (tuple, list)) and len(item[2]) <= MAX_NODES)
+        ident = int(item[0])
+        check(-2147483648 <= ident <= 2147483647)
+        count = self._id_counts.get(ident, 0) + 1
+        self._id_counts[ident] = count
+        if count > 1:
+            self.ambiguous.add(ident)
+            for previous in self._seen.get(ident, ()):
+                previous.ambiguous = True
+                if self.actions.get(previous.text) == ident:
+                    del self.actions[previous.text]
+        for child in item[2]:
+            self._count_ids(child, depth + 1)
 
     def collect_entries(self, item=None, labels=None, parent=None, depth=0):
         if self.results is None:
@@ -237,9 +267,14 @@ class DbusMenuReader(BaseReader):
         menu_path = labels
 
         if 'children-display' in item[1] and not item[2]:
+            if parent is None or menu_item.action in self.ambiguous:
+                return
             if not self.allow_lazy or not self.lazy_guard() or time.monotonic() >= self.lazy_until:
                 return
-            item_id = item[0]
+            try:
+                item_id = dbus.Int32(item[0])
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError('invalid or oversized native menu')
             try:
                 self.interface.AboutToShow(item_id, timeout=CLIENT_TIMEOUT)
             except Exception:
@@ -247,32 +282,63 @@ class DbusMenuReader(BaseReader):
             if self.stopped or not self.lazy_guard():
                 return
             interface = self.interface
+            closed = False
             try:
-                # Open can time out after delivery. Balance every attempted
-                # open on the original object, even during reentrant stop.
                 try:
                     interface.Event(item_id, 'opened', dbus.Int32(0, variant_level=1),
-                                    dbus.UInt32(time.time()), timeout=CLIENT_TIMEOUT)
-                    if self.stopped or not self.lazy_guard():
-                        return
-                    item = interface.GetLayout(item_id, -1, dbus.Array(signature='s'),
-                                               timeout=CLIENT_TIMEOUT)[1]
-                finally:
-                    interface.Event(item_id, 'closed', dbus.Int32(0, variant_level=1),
-                                    dbus.UInt32(time.time()), timeout=CLIENT_TIMEOUT)
-                if self.stopped or not self.lazy_guard() or item[0] != item_id or not item[2]:
+                                    dbus.UInt32(int(time.time())), timeout=CLIENT_TIMEOUT)
+                except dbus.exceptions.DBusException as exc:
+                    # A slow exporter may apply the event without replying in
+                    # time. The layout read below decides, within its own
+                    # bounded timeout; an exporter that rejected the call is
+                    # not retried here.
+                    error = getattr(exc, 'get_dbus_name', lambda: None)() or ''
+                    if not error.endswith(('NoReply', 'Timeout')):
+                        raise
+                if self.stopped or not self.lazy_guard():
                     return
-                check(len(item[2]) <= MAX_NODES)
+                item = interface.GetLayout(item_id, -1, dbus.Array(signature='s'),
+                                           timeout=CLIENT_TIMEOUT)[1]
             except dbus.exceptions.DBusException:
                 # Never expose an unresolved submenu as a leaf command.
                 return
+            finally:
+                # Open can time out after delivery. Balance every attempted
+                # open on the original object, even during reentrant stop or a
+                # refused read; an exporter that cannot confirm the close
+                # leaves the submenu unresolved, as before.
+                try:
+                    interface.Event(item_id, 'closed', dbus.Int32(0, variant_level=1),
+                                    dbus.UInt32(int(time.time())), timeout=CLIENT_TIMEOUT)
+                    closed = True
+                except dbus.exceptions.DBusException:
+                    pass
+            if not closed or self.stopped or not self.lazy_guard():
+                return
+            if item[0] != item_id or not item[2]:
+                return
+            check(len(item[2]) <= MAX_NODES)
+            self._visit(item[1], labels)
+            for child in item[2]:
+                self._count_ids(child, depth + 1)
 
         if bool(menu_item.label) and menu_item.label not in ('Root', 'DBusMenuRoot'):
             menu_path = labels + [menu_item.label]
 
+        # An exporter that reuses an id cannot tell its items apart either
+        # (ids derived from action hashes collide across e.g. recent-project
+        # entries). Keep every such item visible but disabled; none of them
+        # may reach the activatable set, so a click can never resolve to a
+        # different command than the row the user chose.
+        tag = menu_item.action
+        seen = self._seen.setdefault(tag, [])
+        seen.append(menu_item)
+        if tag in self.ambiguous:
+            menu_item.ambiguous = True
+        if len(seen) > 1:
+            tag = 'ambiguous-%d-%d' % (tag, len(seen))
         try:
-            self.tree.create_node(menu_item.label, menu_item.action, parent,
-                                  data=menu_item)
+            self.tree.create_node(menu_item.label, tag, parent, data=menu_item)
         except Exception:
             return
         children = item[2] if len(item) > 2 else []
@@ -281,8 +347,9 @@ class DbusMenuReader(BaseReader):
             if not self.top_level_menus:
                 self.top_level_menus = [c[1].get('label', '') for c in children]
             for child in children:
-                self.collect_entries(child, menu_path, menu_item.action, depth + 1)
-        elif bool(menu_item.label) or menu_item.separator:
+                self.collect_entries(child, menu_path, tag, depth + 1)
+        elif ((bool(menu_item.label) or menu_item.separator)
+              and menu_item.action not in self.ambiguous):
             self.actions[claim_key(menu_item, self.actions)] = menu_item.action
 
     # dbusmenu signals -----------------------------------------------------
@@ -314,6 +381,8 @@ class DbusMenuReader(BaseReader):
         pass
 
     def _activate_action(self, selection, action):
+        if action == 0 or action in self.ambiguous:
+            return False
         try:
             self.interface.Event(dbus.Int32(action), 'clicked',
                                  dbus.Int32(0, variant_level=1), dbus.UInt32(0),
@@ -347,6 +416,7 @@ class GtkMenuReader(BaseReader):
         self.targets = {}
         self.nodes_by_action = {}
         self.action_groups = {}
+        self._action_retry = {}
         self._node_seq = 0
         self._rebuild_id = 0
 
@@ -501,7 +571,11 @@ class GtkMenuReader(BaseReader):
 
     def _action_group(self, prefix):
         if prefix in self.action_groups:
-            return self.action_groups[prefix]
+            if (self.action_groups[prefix] is not None or
+                    time.monotonic() < self._action_retry.get(prefix, 0.0)):
+                return self.action_groups[prefix]
+            # A remembered transport failure is retried after a pause.
+            del self.action_groups[prefix]
         path = self._actions_path(prefix)
         if not path:
             self.action_groups[prefix] = None
@@ -515,8 +589,15 @@ class GtkMenuReader(BaseReader):
             group = {str(name): (desc[0], list(desc[2]))
                      for name, desc in raw.items()}
         except dbus.exceptions.DBusException:
+            # A busy application can miss the bounded reply. Remember the
+            # failure briefly (so rebuilds do not spin on a stalled app) but
+            # never turn one missed reply into a permanent state in which
+            # every action of that group stays disabled until the next focus
+            # change.
             self.action_groups[prefix] = None
+            self._action_retry[prefix] = time.monotonic() + ACTION_RETRY_SEC
             return None
+        self._action_retry.pop(prefix, None)
         self.action_groups[prefix] = group
         return group
 
@@ -571,7 +652,11 @@ class GtkMenuReader(BaseReader):
                 if node is not None:
                     self._apply_action(node.data)
                     touched = True
-        if touched:
+        if group is None:
+            # Nothing is cached for this group (an earlier DescribeAll failed);
+            # rebuild so the live action state is fetched again.
+            self.schedule_refresh(0)
+        elif touched:
             self.schedule_refresh(0)
 
     # tree -----------------------------------------------------------------

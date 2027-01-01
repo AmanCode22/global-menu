@@ -369,8 +369,13 @@ fresh("GLOBAL_MENU_STREAM_EXIT")
 assert(not sLayerShown and sState.port==nil)
 fresh({type="discovery",state="active",generation=6,workspaceId=1,output="winit"})
 assert(not sLayerShown)
-sNow = sNow + 20000
+-- A daemon that delivered its hello and then exited is respawned at the very
+-- next update tick, without waiting out the 15 s heartbeat silence window.
+local streamsBeforeExit = #sStreams
+sNow = sNow + 1000
 svc.update()
+assert(#sStreams == streamsBeforeExit + 1 and sState.port == nil,
+    "a started daemon's exit must respawn at the next tick")
 -- onExit clears active gen 9.
 sStreams[#sStreams]({type="discovery", state="active", generation=9, app="other", appName="Other", windowId=99, workspaceId=1, output="winit", stage="scanning", detail="Scan"})
 assert(sLayerShown)

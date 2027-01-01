@@ -192,7 +192,12 @@ def inspect_owner(bus, name, deadline, registered=None):
             elif GTK in interfaces and '/menubar' in path:
                 candidates.append((path, GTK))
         for node in root.findall('node'):
-            child = path.rstrip('/') + '/' + node.attrib['name']
+            child_name = node.get('name')
+            if not child_name or '/' in child_name:
+                # Same validation as inspect_exporter_owner: a malformed
+                # <node/> without a name must not fail the whole probe.
+                continue
+            child = path.rstrip('/') + '/' + child_name
             if child.startswith(('/MenuBar/', '/org/appmenu/', '/StatusNotifierItem')) or 'StatusNotifierItem' in child:
                 require(len(child) <= 1024 and len(pending) < 64, 'Menu too large')
                 pending.append(child)

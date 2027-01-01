@@ -67,7 +67,7 @@
     },
     "app_indicator": {
       "label": "Application indicator",
-      "description": "Choose how the focused application appears in the bar.",
+      "description": "Choose how the focused application appears in the bar. When hidden, the application menu (About, compatibility setup, native exporters, Quit) stays available under the » overflow.",
       "option": {
         "icon": "Icon only",
         "name": "Name only",

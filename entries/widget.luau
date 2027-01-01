@@ -276,7 +276,7 @@ local function dispatchWindowButton(button, rendered, renderedToken)
     if not port or type(token) ~= "string" or token == "" or token ~= renderedToken then return end
     controlSequence = controlSequence + 1
     local body = { cmd = "window", action = button.action, windowId = rendered.windowId,
-        menuId = rendered.id, label = button.label,
+        menuId = rendered.id, id = rendered.id, label = button.label,
         requestId = "bar-" .. tostring(noctalia.nowMs()) .. "-" .. tostring(controlSequence) }
     local function failed()
         noctalia.notifyError("Global Menu", button.label .. " could not be sent to the menu service.")
@@ -427,10 +427,16 @@ local function layoutLabels()
     local showLogo = (logoIcon() ~= nil or logoImage() ~= nil) and
         (#menus == 0 or logoExtent + gap + arrow <= extentBudget)
     local used = showLogo and logoExtent or 0
+    -- The application menu (About, compatibility and exporter controls,
+    -- accessibility refresh, Quit) lives under the app-name pill. When the
+    -- indicator setting hides that pill the menu stays reachable under »;
+    -- menu labels keep their places on the bar as before.
+    local hiddenAppMenu = not finderShown and indicatorMode() == "hidden" and
+        appName() ~= nil
     -- Keep controls within the same section budget, reserving overflow access.
     local buttons = {}
     local buttonExtent = vertical and 14 or (14 + 2 * PILL_PAD_H)
-    local reserve = (#menus > 0 or showAppName()) and (arrow + gap) or 0
+    local reserve = (#menus > 0 or showAppName() or hiddenAppMenu) and (arrow + gap) or 0
     for _, button in ipairs(windowButtons()) do
         local nextSize = used + (used > 0 and gap or 0) + buttonExtent
         if nextSize + reserve <= extentBudget then
@@ -464,13 +470,16 @@ local function layoutLabels()
     for index, label in ipairs(menus) do
         local extent = vertical and line or pillWidth(label, false, font)
         local nextSize = used + (used > 0 and gap or 0) + extent
-        local reserve = index < #menus and (arrow + gap) or 0
+        local reserve = (index < #menus or hiddenAppMenu) and (arrow + gap) or 0
         if #overflow > 0 or (cap > 0 and #visible >= cap) or nextSize + reserve > extentBudget then
             table.insert(overflow, label)
         else
             used = nextSize
             table.insert(visible, label)
         end
+    end
+    if hiddenAppMenu then
+        table.insert(overflow, 1, "__app__")
     end
     return visible, overflow, limit, budget, used * scale, showName, showLogo, buttons
 end

@@ -109,12 +109,22 @@ ADAPTIVE_WINDOW_SEC = 1.0
 
 
 class StdoutBridge(object):
-    """Serialises JSON lines to stdout (main thread only)."""
+    """Serialises JSON lines to stdout (main thread only).
+
+    The HUD index for the current menu is built lazily, on the HTTP thread
+    that serves the first /hud-search request, instead of on the main loop at
+    every publication. Focus switching publishes several menus in a row and
+    the bar never reads the index, so the eager build was main-loop time
+    proportional to menu size that the user did not see any benefit from.
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
         self.tree_seq = 0
-        self.hud_index = None
+        self._hud_lock = threading.Lock()
+        self._hud_build_lock = threading.Lock()
+        self._hud_args = None
+        self._hud_built = None
 
     def line(self, payload):
         try:
@@ -125,6 +135,28 @@ class StdoutBridge(object):
             sys.stdout.write(data + '\n')
             sys.stdout.flush()
 
+    @property
+    def hud_index(self):
+        # Only readers serialize index construction. Publications never wait
+        # for a search, and the JSON snapshot is immutable across threads.
+        with self._hud_build_lock:
+            with self._hud_lock:
+                args = self._hud_args
+                if self._hud_built is not None or args is None:
+                    return self._hud_built
+            index = HudIndex(*args[:-1], json.loads(args[-1]))
+            with self._hud_lock:
+                if self._hud_args is not args:
+                    return None
+                self._hud_built = index
+                return index
+
+    @hud_index.setter
+    def hud_index(self, index):
+        with self._hud_lock:
+            self._hud_args = None
+            self._hud_built = index
+
     def emit_menu(self, app_id, title, source, tree, app_name='', status='',
                   window_id=None, encoded_tree=None):
         self.tree_seq += 1
@@ -132,8 +164,10 @@ class StdoutBridge(object):
                   'appName': app_name or '', 'source': source,
                   'windowId': window_id, 'id': self.tree_seq,
                   'status': status}
-        self.hud_index = HudIndex(app_id or '', source, window_id, self.tree_seq, tree)
         body = encoded_tree if encoded_tree is not None else json.dumps(tree)
+        with self._hud_lock:
+            self._hud_args = (app_id or '', source, window_id, self.tree_seq, body)
+            self._hud_built = None
         if len(body) <= CHUNK_SIZE:
             header['tree'] = tree
             self.line(header)
@@ -1215,7 +1249,10 @@ class GlobalMenuDaemon(object):
             except Exception as exc:      # never die from a bad command
                 self.log('command error')
         request_id = request.get('requestId')
-        if request_id is not None:
+        # Successful scheduling is not a completed activation. The delayed
+        # dispatcher or accessibility worker reports the actual outcome.
+        deferred = ok and request.get('cmd') == 'activate' and self._manual_exporter is None
+        if request_id is not None and not deferred:
             self.out.line({
                 'type': 'command-result',
                 'id': str(request_id),
@@ -1296,9 +1333,16 @@ class GlobalMenuDaemon(object):
         if cmd in ('retryMenu', 'clearMenu', 'window', 'session', 'readMenu',
                    'discoverExporters', 'selectExporter', 'clearExporter',
                    'assessCompatibility', 'activateRuntimeA11y',
-                   'applyCompatibility', 'restoreCompatibility') \
-                and request.get('id') != self.out.tree_seq:
-            return False
+                   'applyCompatibility', 'restoreCompatibility'):
+            # The panel's Close Window row carries the published revision as
+            # "id"; the bar's direct controls carry it as "menuId" only.
+            # Either field must name the live revision, and a field that is
+            # present is never ignored, so one current value cannot vouch
+            # for a stale or malformed sibling.
+            revisions = [request[field] for field in (('id', 'menuId') if cmd == 'window' else ('id',))
+                        if field in request]
+            if not revisions or any(type(value) is not int or value != self.out.tree_seq for value in revisions):
+                return False
         if cmd == 'assessCompatibility':
             context = self._capture_compatibility_context()
             if context is None:
@@ -2358,7 +2402,7 @@ class GlobalMenuDaemon(object):
                 and (current.activated or (native_identity and source == self.source_name)),
                 'focus_changed')
 
-    def _access(self, token, target, cache, entry):
+    def _access(self, token, target, cache, entry, request_id=None):
         discovery_meta = self._discovery if (cache and self._discovery and self._discovery['generation'] == token) else None
         expected_ws = discovery_meta.get('workspaceId') if discovery_meta else None
 
@@ -2386,7 +2430,9 @@ class GlobalMenuDaemon(object):
                 return False
             GLib.idle_add(push)
 
-        status, menus = 'Discovery failed', None
+        # detail keeps the precise refusal code for the command's result
+        # (REASONS strings are internal constants, never request data).
+        status, menus, detail = 'Discovery failed', None, 'Discovery failed'
         try:
             for _ in range(10):
                 if self.window and self.window.activated:
@@ -2402,13 +2448,15 @@ class GlobalMenuDaemon(object):
                 accessible.render(menus, {})
             if menus is not None:
                 guard()
-            status = 'Ready'
+            status = detail = 'Ready'
         except Refused as exc:
             self.trace('access_rejected', reason=str(exc))
             status = str(exc) if str(exc) in accessible_reasons else 'Cancelled'
+            detail = str(exc)
         except Exception as exc:
             self.trace('access_error', error=type(exc).__name__)
             status = 'Discovery failed' if cache else 'Refresh required'
+            detail = type(exc).__name__
         replace_surface = False
         if not cache and menus and entry:
             if isinstance(entry, (list, tuple)):
@@ -2419,10 +2467,15 @@ class GlobalMenuDaemon(object):
                 replace_surface = bool(menus[0].pop('_rebuilt', False) or entry.get('structural') or
                     (entry.get('reveal') and any(n.get('surface') for n in menus)) or
                     (page and page not in entry.get('pages', {})))
-        GLib.idle_add(self._access_done, token, cache, status, menus, replace_surface)
+        GLib.idle_add(self._access_done, token, cache, status, menus, replace_surface, request_id, detail)
 
-    def _access_done(self, token, cache, status, menus, replace_surface=False):
+    def _access_done(self, token, cache, status, menus, replace_surface=False, request_id=None,
+                     detail=None):
         if token != self.generation:
+            if request_id is not None:
+                self.out.line({'type': 'command-result', 'id': str(request_id),
+                               'label': 'Menu action', 'ok': False,
+                               'error': 'generation_changed'})
             return False
         discovery_meta = self._discovery if (self._discovery and self._discovery['generation'] == token) else None
         if discovery_meta is not None:
@@ -2485,6 +2538,12 @@ class GlobalMenuDaemon(object):
         except Exception:
             self.status = 'Refresh required'
             self.last_snapshot = None
+        if request_id is not None:
+            result = {'type': 'command-result', 'id': str(request_id),
+                      'label': 'Menu action', 'ok': status == 'Ready'}
+            if status != 'Ready':
+                result['error'] = detail or self.status
+            self.out.line(result)
         if discovery_meta is not None:
             state = {'Ready': 'done', 'Cancelled': 'cancelled'}.get(self.status, 'failed')
             self._emit_discovery(state, discovery_meta, stage=state,
@@ -2595,7 +2654,9 @@ class GlobalMenuDaemon(object):
         return None
 
     def activate(self, key, request_id=None, label=None):
-        def report_failure(reason):
+        def report_failure(reason='activation_failed'):
+            # reason is an internal refusal code or exception class name,
+            # never request data; it lets the panel say why nothing happened.
             if request_id is None:
                 return
             self.out.line({
@@ -2603,12 +2664,15 @@ class GlobalMenuDaemon(object):
                 'id': str(request_id),
                 'label': 'Menu action',
                 'ok': False,
-                'error': 'activation_failed',
+                'error': reason or 'activation_failed',
             })
 
         if self.source_name == 'atspi' and self.access_busy == 'passive' and enabled_key(self.last_tree, key):
             self.generation += 1
-            self.pending.cancel()
+            # A passive read is displaced by an explicit command; a reader
+            # whose submission failed earlier left no future to cancel.
+            if self.pending is not None:
+                self.pending.cancel()
             self.access_busy = False
             self.revisions.clear()
             self.revisions[self.out.tree_seq] = (self.generation, self.source_name, self._bindings())
@@ -2627,9 +2691,15 @@ class GlobalMenuDaemon(object):
                 report_failure(str(exc))
                 return False
 
+        def report_success():
+            if request_id is not None:
+                self.out.line({'type': 'command-result', 'id': str(request_id),
+                               'label': 'Menu action', 'ok': True})
+
         def restored(remaining):
             if token != self.generation:
                 self.trace('generation_changed')
+                report_failure('generation_changed')
                 return False
             if getattr(self.reader, 'layout_dirty', False) is True:
                 self.trace('layout_pending' if remaining else 'layout_timeout')
@@ -2656,6 +2726,7 @@ class GlobalMenuDaemon(object):
                         self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT, action[1])
                         require(self.wayland.window_action(action[1], expected=requested_window),
                                 'window_changed')
+                        report_success()
                         return False
                 require(self._same_window(self.window, requested_window) and
                         (requested_target is None or requested_target == self.target),
@@ -2672,7 +2743,10 @@ class GlobalMenuDaemon(object):
                 return False
             self.trace('focus_restored', niri=bool(self.target))
             try:
-                self._dispatch(str(key))
+                if request_id is None:
+                    self._dispatch(str(key))
+                elif self._dispatch(str(key), request_id) is not True:
+                    report_success()
             except Refused as exc:
                 self.trace('rejected', reason=str(exc))
                 report_failure(str(exc))
@@ -2737,7 +2811,7 @@ class GlobalMenuDaemon(object):
         self.trace('native_request', accepted=True)
         GLib.timeout_add(RESEND_AFTER_ACTIVATE_MS, self._reemit_after_activate)
 
-    def _dispatch(self, key):
+    def _dispatch(self, key, request_id=None):
         source = self.source_name
         if self._manual_exporter is not None:
             self._dispatch_manual_exporter(key)
@@ -2795,12 +2869,23 @@ class GlobalMenuDaemon(object):
             if source == 'atspi' or 'accesskit' in entry:
                 require(self.config['accessibleMenus'], 'accessibility_disabled')
                 if self.access_busy:
+                    # Another discovery or activation owns the worker. The
+                    # command did not run; report it rather than let the
+                    # synchronous acknowledgement stand as a success.
                     self.trace('access_busy')
-                    return
+                    raise Refused('access_busy')
                 if source == 'shortcut':
                     require(self.app_id.lower() in {str(i).lower() for i in self.mapping.get('identifiers', [])})
                 self.access_busy = True
-                self.pending = self.worker.submit(self._access, self.generation, self.target, None, entry)
+                try:
+                    self.pending = self.worker.submit(self._access, self.generation, self.target, None, entry,
+                                                      request_id=request_id)
+                except Exception:
+                    self.access_busy = False
+                    self.pending = None
+                    raise
+                # True denotes a deferred completion, not an action result.
+                return True
             elif entry.get('action') and '.' in self.app_id:
                 owner = str(self.session.get_name_owner(self.app_id))
 
@@ -2867,6 +2952,17 @@ class GlobalMenuDaemon(object):
             del self.revisions[next(iter(self.revisions))]
         self.trace('publish', status=self.status, headings=len(self.last_tree),
                    published=self.out.tree_seq+1)
+        # Occupancy is the context a menu is read in. Publishing the window
+        # state first means consumers never pair a freshly focused app's menu
+        # with the previous desktop flag (the transient "Finder" flash) or a
+        # previous window's maximize/restore state. The call is idempotent:
+        # it only emits when the state or occupancy actually changed.
+        try:
+            self._emit_window_state()
+        except Exception:
+            # A failed snapshot must never suppress the menu itself; the
+            # scheduled idle emission still follows from the Wayland update.
+            self.log('window state unavailable')
         self.out.emit_menu(app, title, source, self.last_tree,
                            app_name, self.status, window_id,
                            encoded_tree=encoded)
@@ -2994,6 +3090,9 @@ def accel_label(raw):
         'ampersand': '&', 'underscore': '_', 'Return': 'Enter',
         'KP_Enter': 'Enter', 'BackSpace': 'Backspace', 'Escape': 'Esc',
         'space': 'Space', 'Prior': 'PgUp', 'Next': 'PgDn',
+        # Page_Up/Page_Down name the same keys as Prior/Next (GDK_KEY_Prior
+        # == GDK_KEY_Page_Up); show both spellings identically.
+        'Page_Up': 'PgUp', 'Page_Down': 'PgDn',
         'ISO_Left_Tab': 'Shift+Tab',
     }
     text = str(raw or '')
@@ -3005,11 +3104,17 @@ def accel_label(raw):
     elif out:
         head, sep, tail = out.rpartition('+')
         if tail == 'ISO_Left_Tab':
-            out = (head + sep + 'Tab') if 'Shift+' in head else (head + sep + 'Shift+Tab')
+            # ISO_Left_Tab is Tab with Shift held; add Shift only when the
+            # accelerator does not already name it.
+            out = head + sep + ('Tab' if 'Shift' in head.split('+') else 'Shift+Tab')
         elif tail in keysyms:
             out = head + sep + keysyms[tail]
         elif tail.lower() in keysyms and tail not in ('Page_Up', 'Page_Down'):
             out = head + sep + keysyms[tail.lower()]
+        elif len(tail) == 1 and tail.isascii() and tail.islower():
+            # '<Control>s' and a JSON "Ctrl+s" both name the same key; GTK
+            # menus print the letter in upper case, so do the same here.
+            out = head + sep + tail.upper()
     return out.replace('_', ' ')
 
 
@@ -3056,7 +3161,9 @@ def _node_to_dict(tree, node):
         'label': strip_mnemonics(str(getattr(data, 'label', '') or
                                      node.tag or '')),
         'key': str(getattr(data, 'text', '') or node.tag or ''),
-        'enabled': bool(getattr(data, 'enabled', True)),
+        # An exporter id shared by several rows stays visible but inert,
+        # whatever the exporter's later property updates claim.
+        'enabled': bool(getattr(data, 'enabled', True)) and not getattr(data, 'ambiguous', False),
         'toggleType': str(getattr(data, 'toggle_type', '') or ''),
         'toggleState': bool(getattr(data, 'toggle_state', False)),
     }

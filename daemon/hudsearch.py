@@ -51,8 +51,21 @@ def search_text(text):
 
 
 _MODIFIERS = {
-    'ctrl': 'ctrl', 'control': 'ctrl', 'alt': 'alt', 'shift': 'shift',
+    'ctrl': 'ctrl', 'control': 'ctrl', 'primary': 'ctrl', 'alt': 'alt', 'shift': 'shift',
     'super': 'super', 'meta': 'meta', 'hyper': 'hyper',
+}
+
+# Keys that toolkits name differently (keysym aliases, abbreviations, the
+# PgUp/PgDn display forms). Only the final key of a chord is folded; every
+# other word keeps its literal text.
+_KEY_ALIASES = {
+    'pgup': 'pgup', 'pageup': 'pgup', 'page_up': 'pgup', 'prior': 'pgup',
+    'pgdn': 'pgdn', 'pgdown': 'pgdn', 'pagedown': 'pgdn', 'page_down': 'pgdn', 'next': 'pgdn',
+    'esc': 'escape', 'escape': 'escape',
+    'enter': 'enter', 'return': 'enter', 'kp_enter': 'enter',
+    'del': 'delete', 'delete': 'delete',
+    'ins': 'insert', 'insert': 'insert',
+    'bksp': 'backspace', 'backspace': 'backspace',
 }
 
 
@@ -73,7 +86,7 @@ def shortcut(text):
         rest = key
     if not mods or not rest or ('+' in rest and rest != '+') or rest in _MODIFIERS:
         return ''
-    return '+'.join(sorted(mods) + [rest])
+    return '+'.join(sorted(mods) + [_KEY_ALIASES.get(rest, rest)])
 
 
 def build_index(nodes):

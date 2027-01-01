@@ -263,6 +263,74 @@ set("menu",priorMenu)
 set("features",priorFeatures)
 set("configRev",102)
 
+-- Hidden indicator: the application menu (compatibility, exporters, About,
+-- Quit) must stay reachable under » while menu labels keep their places.
+do
+    local indicator, buttons = cfg.app_indicator, cfg.show_window_buttons
+    local priorFeats, priorOverflow = store.features, store.overflow
+    cfg.app_indicator, cfg.show_window_buttons = "hidden", false
+    set("features",{toplevels=true,fullscreen=true,windowControlsSupported=true,
+        compatibilitySetupSupported=true})
+    set("menu",{id=92,windowId=23,epoch=1,app="demo",appName="Demo",source="fallback",
+        tree={{label="Window",children={leaf("Minimize","Window  »  Minimize")}},
+              {label="Session",children={leaf("Lock Screen","Session  »  Lock Screen")}}}})
+    set("configRev",103)
+    assert(not byKey(widgetTree,"app-name"),"hidden indicator shows no pill")
+    assert(byKey(widgetTree,"menu-more"),"hidden indicator keeps » for the application menu")
+    assert(store.overflow.labels[1]=="__app__","the application menu heads the overflow")
+    assert(byKey(widgetTree,"menu-1-Window"),"menus that fit stay on the bar")
+    set("openMenu","__overflow__")
+    panelEnv.onOpen({})
+    click(panelTree,"Demo")
+    assert(store.openMenu=="__app__" and hasText(panelTree,"About Demo") and
+        hasText(panelTree,"Compatibility setup…"),"overflow must open the application menu")
+    panelEnv.onClose()
+    -- icon-only indicators keep the pill itself; the overflow no longer
+    -- carries the application menu (capped menus may still overflow here)
+    cfg.app_indicator = "icon"
+    set("configRev",104)
+    assert(byKey(widgetTree,"app-name") and store.overflow.labels[1]~="__app__")
+    cfg.app_indicator, cfg.show_window_buttons = indicator, buttons
+    set("menu",priorMenu); set("features",priorFeats); set("overflow",priorOverflow)
+    set("configRev",105)
+    -- Direct bar controls carry the revision under both field names the
+    -- daemon accepts; the panel's Close Window row keeps sending "id".
+    cfg.show_window_buttons, cfg.app_indicator = true, "icon"
+    set("features",{toplevels=true,windowControlsSupported=true,fullscreen=true})
+    set("menu",snapshot(93,"gtk",source))
+    set("configRev",106)
+    local before = #posted
+    assert(byKey(widgetTree,"window-close")).props.onClick()
+    assert(#posted==before+1 and posted[#posted].menuId==93 and posted[#posted].id==93)
+    table.remove(posted)
+    cfg.show_window_buttons, cfg.app_indicator = false, indicator
+    set("menu",priorMenu); set("features",priorFeats); set("configRev",107)
+end
+
+-- A re-published tree for the same window keeps the open submenu; a changed
+-- path falls back to the top level.
+do
+    local function menu(id, tree) return snapshot(id, "gtk", tree) end
+    local nested = {{label="File",children={
+        {label="Sub",key="Sub",children={leaf("Deep item","deep")}},
+        {label="Save",key="save",enabled=true,accelLabel="Ctrl+S"}}}}
+    set("menu",menu(120,nested))
+    set("openMenu","File")
+    panelEnv.onOpen({})
+    click(panelTree,"Sub")
+    assert(hasText(panelTree,"Deep item"))
+    set("menu",menu(121,nested))
+    assert(hasText(panelTree,"Deep item") and not hasText(panelTree,"Save"),
+        "a same-window re-publish must keep the open submenu")
+    set("menu",menu(122,{{label="File",children={
+        {label="Other",key="Other",children={leaf("Deep item","deep2")}},
+        {label="Save",key="save",enabled=true,accelLabel="Ctrl+S"}}}}))
+    assert(not hasText(panelTree,"Deep item") and hasText(panelTree,"Other"),
+        "a changed path must return to the top level")
+    panelEnv.onClose()
+    set("openMenu","__app__"); set("menu",priorMenu)
+end
+
 -- A system action is inert until a distinct confirmation row is clicked.
 assert(byKey(widgetTree,"logo")).props.onClick()
 click(panelTree,"Restart...")

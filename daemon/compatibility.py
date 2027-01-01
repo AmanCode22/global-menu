@@ -309,7 +309,9 @@ class Cache:
 REASONS = {'ipc_unavailable', 'probe_pending', 'inactive', 'process_changed',
            'No accessible root', 'Interrupted', 'Cancelled', 'Discovery failed', 'Accessibility disabled',
            'Ambiguous window', 'No menubar', 'Timeout', 'Menu too large',
-           'Refresh required', 'Ready', 'Cleared', 'No focused application'}
+           'Refresh required', 'Ready', 'Cleared', 'No focused application',
+           # a dispatched tab click whose SELECTED state never appeared
+           'Activation unverified'}
 
 
 def proxy_socket(pid, owner, proc=Path('/proc')):

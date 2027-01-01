@@ -111,6 +111,7 @@ class ShortcutStore(object):
         """
         tree = []
         actions = {}
+        used = set()
         for menu in mapping.get('menus', []):
             label = str(menu.get('label', '')).strip()
             if not label:
@@ -123,7 +124,7 @@ class ShortcutStore(object):
                 'toggleState': False,
             }
             children, menu_actions = _items_to_children(
-                    menu.get('items', []), [label])
+                    menu.get('items', []), [label], actions, used)
             if children:
                 node['children'] = children
                 tree.append(node)
@@ -131,9 +132,25 @@ class ShortcutStore(object):
         return tree, actions
 
 
-def _items_to_children(items, path):
+def _claim_key(key, used, actions):
+    """Two sibling rows may share a label; each must keep its own command.
+
+    A duplicated key would let the later item's accelerator or action
+    overwrite the earlier one in `actions`, so clicking the first row would
+    run the second row's command. Disambiguate with a numbered suffix.
+    """
+    base, n = key, 2
+    while key in used or key in actions:
+        key = '%s  #%d' % (base, n)
+        n += 1
+    used.add(key)
+    return key
+
+
+def _items_to_children(items, path, actions=None, used=None):
     children = []
-    actions = {}
+    actions = {} if actions is None else actions
+    used = set() if used is None else used
     for item in items or []:
         if not isinstance(item, dict):
             continue
@@ -148,13 +165,13 @@ def _items_to_children(items, path):
         if isinstance(submenu, list) and submenu:
             node = {
                 'label': label,
-                'key': LABEL_KEY_SEP.join(path + [label]),
+                'key': _claim_key(LABEL_KEY_SEP.join(path + [label]), used, actions),
                 'enabled': True,
                 'toggleType': '',
                 'toggleState': False,
             }
             sub_children, sub_actions = _items_to_children(
-                    submenu, path + [label])
+                    submenu, path + [label], actions, used)
             node['children'] = sub_children
             node['enabled'] = any(
                     c.get('enabled') for c in sub_children
@@ -171,7 +188,7 @@ def _items_to_children(items, path):
             # upstream requires an integer target; a bad one invalidates
             # the item entirely
             continue
-        key = LABEL_KEY_SEP.join(path + [label])
+        key = _claim_key(LABEL_KEY_SEP.join(path + [label]), used, actions)
         node = {
             'label': label,
             'key': key,

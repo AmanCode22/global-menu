@@ -330,11 +330,11 @@ local function appendCompatibilitySetup(items, feats)
         end
         if compat.runtimeActivatable == true then
             items[#items + 1] = {
-                label = "Accessibility activation affects this session",
+                label = "Applies to every application; may persist in desktop settings",
                 enabled = false,
             }
             items[#items + 1] = {
-                label = "Enable accessibility for this session",
+                label = "Enable accessibility for all applications",
                 action = { cmd = "activateRuntimeA11y", confirmed = true },
             }
         end
@@ -615,6 +615,31 @@ local function surfaceRoot()
         return specialRoot
     end
     return menuTree()
+end
+
+-- A re-published tree for the same window (a state update, a refresh) may
+-- have changed shape. Keep the open submenu only while the labels along the
+-- recorded path still match; anything else falls back to the top level.
+local function navPathValid()
+    local root = surfaceRoot()
+    if nav == nil or #nav == 0 or root == nil then return true end
+    -- depthLabels records the levels below the bar-selected menu; the first
+    -- level follows the openMenu selection itself.
+    if #depthLabels ~= #nav - 1 then return false end
+    local selection = noctalia.state.get("openMenu")
+    local node = { children = root, label = "" }
+    for level, index in ipairs(nav) do
+        local chosen = childItems(node)[index]
+        if chosen == nil then return false end
+        if level == 1 then
+            if selection ~= nil and selection:sub(1, 2) ~= "__" and
+                    AppMenu.displayLabel(chosen, data) ~= selection then return false end
+        elseif (chosen.label or "") ~= depthLabels[level - 1] then
+            return false
+        end
+        node = chosen
+    end
+    return true
 end
 
 local function currentItems()
@@ -1344,12 +1369,17 @@ function syncFromState()
     local selection = noctalia.state.get("openMenu")
     local finder = noctalia.state.get("finder") == true
     local nextMode = modeForLabel(selection)
-    local changed = (previous and previous.id) ~= (data and data.id) or
+    -- A new revision for the same window and stream only refreshes the rows;
+    -- the open submenu and the selection survive it.
+    local sameWindow = (previous ~= nil and data ~= nil and
+        previous.epoch == data.epoch and previous.windowId ~= nil and
+        previous.windowId == data.windowId)
+    local changed = (not sameWindow and (previous and previous.id) ~= (data and data.id)) or
         (previous and previous.windowId) ~= (data and data.windowId) or
         (previous and previous.epoch) ~= (data and data.epoch) or
         selection ~= lastSelection or finder ~= lastFinder
     lastSelection, lastFinder = selection, finder
-    if nextMode ~= mode or changed then
+    if nextMode ~= mode or changed or not navPathValid() then
         mode = nextMode
         nav = {}
         depthLabels = {}

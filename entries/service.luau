@@ -287,8 +287,10 @@ local function onLine(line)
             end
         elseif msg.restartRequired == true then
             noctalia.notify("Global Menu", "Compatibility configuration saved. Restart the application and verify its menu.")
-        elseif msg.scope == "session" then
-            noctalia.notify("Global Menu", "Accessibility was enabled for this session.")
+        elseif msg.scope == "all_applications" then
+            -- at-spi2-core >= 2.54 also saves this in GNOME desktop settings
+            noctalia.notify("Global Menu", "Accessibility was enabled for every application. " ..
+                "It may stay enabled in your desktop settings until you turn it off.")
         elseif msg.status == "restored" then
             noctalia.notify("Global Menu", "Original application configuration restored.")
         end
@@ -443,8 +445,20 @@ local function spawnDaemon()
         if line == "GLOBAL_MENU_STREAM_EXIT" then
             streamId = streamId + 1
             clearDiscovery("stream_exit")
+            -- A daemon that had delivered its hello and then exited lost
+            -- the heartbeat: let update() respawn at its next tick instead
+            -- of waiting out the 15 s silence window, and do not count a
+            -- daemon that ran for a while as a failed start. A daemon that
+            -- never started keeps update()'s start-up grace and accounting.
+            local started = port ~= nil
             retireMenu()
-            -- Leave restart timing and failure accounting to update().
+            if started then
+                if lastSpawnMs > 0 and noctalia.nowMs() - lastSpawnMs >= 60000 then
+                    failedStarts = 0
+                end
+                lastPingMs = 0
+                lastSpawnMs = 0
+            end
             return
         end
         onLine(line)
