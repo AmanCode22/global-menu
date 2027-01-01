@@ -1155,4 +1155,49 @@ assert disabled_item.enabled is False, disabled_item.enabled
 assert checked_item.enabled is True and checked_item.toggle_type == 'checkmark' and checked_item.toggle_state is True
 print('GTK action state lookup OK: disabled excluded, checkmark preserved')
 
+from desktop_actions import dispatch as desktop_dispatch
+from tempfile import TemporaryDirectory
+from pathlib import Path
+opened = []
+class FakeAppInfo:
+    @staticmethod
+    def launch_default_for_uri(uri, context):
+        opened.append(uri)
+        return True
+    @staticmethod
+    def get_default_for_type(kind, supported):
+        assert kind == 'inode/directory'
+        return types.SimpleNamespace(launch=lambda files, context: True)
+fake_gio = types.SimpleNamespace(AppInfo=FakeAppInfo)
+with TemporaryDirectory() as folder:
+    fake_glib = types.SimpleNamespace(get_home_dir=lambda: folder)
+    assert desktop_dispatch('special', 'home', fake_gio, fake_glib)
+    assert opened[-1] == Path(folder).as_uri()
+    assert not desktop_dispatch('directory', 'relative', fake_gio, fake_glib)
+    assert desktop_dispatch('trash', '', fake_gio, fake_glib)
+    assert opened[-1] == 'trash:///'
+    assert desktop_dispatch('file-manager', '', fake_gio, fake_glib)
+    assert not desktop_dispatch('url', 'file:///tmp/test', fake_gio, fake_glib)
+    assert desktop_dispatch('url', 'https://example.org', fake_gio, fake_glib)
+    assert not desktop_dispatch('unknown', 'echo x', fake_gio, fake_glib)
+print('Desktop action isolation and typed dispatch OK')
+from recent_documents import parse as parse_recent, safe_document, MAX_BYTES
+from xml.sax.saxutils import quoteattr
+with TemporaryDirectory() as folder:
+    doc = Path(folder) / 'test document.txt'
+    doc.write_text('test')
+    launcher = Path(folder) / 'not-a-document.desktop'
+    launcher.write_text('[Desktop Entry]')
+    xml = ('<xbel><bookmark href=' + quoteattr(doc.as_uri()) + ' modified="2025-01-01T00:00:00Z"/>'
+           '<bookmark href=' + quoteattr(launcher.as_uri()) + '/>'
+           '<bookmark href="https://example.org"/>'
+           '<bookmark href=' + quoteattr(doc.as_uri()) + '/></xbel>').encode()
+    assert parse_recent(xml, 10) == [{'label': doc.name, 'uri': doc.as_uri()}]
+    assert not safe_document(launcher.as_uri())
+    doc.chmod(0o755)
+    assert not parse_recent(xml, 10)
+    assert not parse_recent(b'<!DOCTYPE xbel [<!ENTITY a "x">]><xbel/>', 10)
+    assert not parse_recent(b'x' * (MAX_BYTES + 1), 10)
+    assert not parse_recent(b'<broken', 10)
+print('Recent documents: bounds, duplicate suppression and executable rejection OK')
 print('ALL DAEMON TESTS PASSED')

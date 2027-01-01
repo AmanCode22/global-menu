@@ -512,5 +512,103 @@ noctalia.readFile = origReadFile
 noctalia.json.decode = origDecode
 
 noctalia.state.get = origGet
+local desktop = require("./entries/desktop.luau")
+local finder = require("./entries/finder.luau")
+local raw = "desktop-config-test"
+local previousDecode = noctalia.json.decode
+local previousPluginDir = noctalia.pluginDir
+noctalia.pluginDir = function() return "/plugin" end
+cfg.desktop_customization = raw
+local definition = {
+    menus = {
+        { name = "Developer", icon = "code", items = {
+            { label = "Terminal", action = { type = "argv", value = {"terminal", "--title", "a; b"} } },
+            { separator = true },
+            { label = "Projects", items = {{ label = "Home", action = { type = "directory", value = "/home/tester" } }} },
+        }},
+        { name = "Editor only", apps = {"demo"}, items = {
+            { label = "Website", action = { type = "url", value = "https://example.org" } },
+        }},
+        { name = "File", items = {{ label = "Collision", action = { type = "argv", value = {"false"} } }} },
+    },
+    system = {{ label = "Monitor", action = { type = "application", value = "org.example.Monitor.desktop" } }},
+    systemTools = { terminal = { type = "argv", value = {"terminal"} } },
+    hidden = {"Edit"}, placement = "before",
+    finderPreferences = {"file-manager", "--preferences"},
+}
+noctalia.json.decode = function(v) if v == raw then return definition end error("invalid JSON") end
+assert(desktop.validate({menus={{name="__logo__",items={}}}}) == nil)
+assert(desktop.validate({menus={{name="X",items={{label="Bad",action={type="argv",value="sh -c x"}}}}}}) == nil)
+assert(desktop.validate({menus={{name="X",items={{label="Bad",action={type="url",value="file:///tmp/x"}}}}}}) == nil)
+assert(desktop.validate({menus={{name="X",items={{label="Bad",action={type="directory",value="relative"}}}}}}) == nil)
+local tree = desktop.compose({{label="File"}, {label="Edit"}}, {app="demo"}, false)
+assert(#tree == 3 and tree[1].label == "Developer" and tree[2].label == "Editor only" and tree[3].label == "File")
+assert(#desktop.compose({{label="File"}}, {app="other"}, false) == 2)
+assert(desktop.menuGlyph(tree[1]) == "code")
+assert(desktop.config().tools[1].label == "Terminal")
+assert(desktop.validate({menus={{name="Only separator",items={{separator=true}}}}}).menus[1] == nil)
+local action = tree[1].children[1]
+assert(desktop.isLocal(action) and desktop.command(action)[3] == "a; b")
+assert(not desktop.isLocal({label="Terminal",run={"terminal"}}))
+assert(desktop.command({label="Terminal",run={"terminal"}}) == nil)
+cfg.show_finder_go = true
+local f = finder.getMenus()
+assert(f[4].label == "Go" and desktop.command(f[4].children[2])[4] == "documents")
+assert(desktop.command(f[1].children[1])[3] == "file-manager")
+assert(desktop.command(f[1].children[5])[2] == "--preferences")
+cfg.app_indicator="name"
+cfg.max_menus=1
+set("finder",false)
+set("menu",snapshot(400,"gtk",{{label="File",children={leaf("Save","save")}}}))
+set("configRev",400)
+assert(byKey(widgetTree,"menu-1-Developer"))
+assert(table.concat(store.overflow,","):find("Editor only",1,true))
+local beforeRan, beforePost = #ran, #posted
+set("openMenu","Developer")
+panelEnv.onOpen({})
+click(panelTree,"Terminal")
+assert(#ran == beforeRan + 1 and ran[#ran][3] == "a; b" and #posted == beforePost)
+cfg.desktop_customization = "bad"
+assert(desktop.command(action) == nil)
+assert(#desktop.config().menus == 0)
+-- Recent items are lazy and disabled until explicit opt-in.
+local oldRun = noctalia.runAsync
+local recentCallback
+local recentReads = 0
+noctalia.runAsync = function(args, cb)
+    if args[2] == "/plugin/daemon/recent_documents.py" then
+        recentReads = recentReads + 1
+        recentCallback = cb
+    end
+    return true
+end
+noctalia.json.decode = function(v)
+    if v == "recent-result" then return {{label="Example.txt",uri="file:///tmp/Example.txt"}} end
+    error("invalid JSON")
+end
+cfg.show_recent_items = false
+set("configRev",401)
+set("openMenu","__logo__")
+panelEnv.onOpen({})
+assert(not hasText(panelTree,"Recent Items") and recentReads == 0)
+panelEnv.onClose()
+cfg.show_recent_items = true
+set("configRev",402)
+panelEnv.onOpen({})
+assert(hasText(panelTree,"Recent Items") and recentReads == 0)
+click(panelTree,"Recent Items")
+assert(recentReads == 1)
+recentCallback({exitCode=0,stdout="recent-result"})
+assert(hasText(panelTree,"Example.txt"))
+local staleRecent = assert(row(panelTree,"Example.txt")).props.onClick
+cfg.show_recent_items = false
+set("configRev",403)
+staleRecent()
+assert(not hasText(panelTree,"Example.txt"))
+panelEnv.onClose()
+noctalia.runAsync = oldRun
+noctalia.json.decode = previousDecode
+noctalia.pluginDir = previousPluginDir
+print("desktop configuration, Finder scope, custom execution and overflow OK")
 assert(#errors==0,table.concat(errors,"; "))
 print("widget overflow, panel actions, session confirmation, stale rows and HUD guards OK")

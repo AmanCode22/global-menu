@@ -21,6 +21,7 @@
 -- entry chunks resolve require from the plugin root, not this folder
 local AppMenu = require("./entries/appmenu.luau")
 local Finder = require("./entries/finder.luau")
+local Desktop = require("./entries/desktop.luau")
 local Icons = require("./entries/icons.luau")
 local MenuTree = require("./entries/menutree.luau")
 local SessionMenu = require("./entries/sessionmenu.luau")
@@ -42,6 +43,7 @@ local depthLabels = {}    -- breadcrumb labels for the nav stack
 local selIndex = 0        -- keyboard selection; 0 = none, so menus open unhighlighted like macOS
 local hoverIndex = nil    -- pointer-hovered item within the visible items
 local specialRoot = nil   -- synthetic item list for app/overflow/Finder/logo
+local recentRoot = nil
 local lastWheelSequence = tonumber(noctalia.state.get("menuScrollSequence")) or 0
 
 -- defined near the bottom; activate() and view callbacks below call it
@@ -362,11 +364,12 @@ end
 local function buildLogoMenu()
     local user = noctalia.getenv("USER")
     local logOut = (user ~= nil and user ~= "") and ("Log Out " .. user .. "...") or "Log Out..."
-    return {
+    local items = {
         { label = "About This PC", glyph = "device-desktop", view = "__pcinfo__" },
         { separator = true },
         { label = "System Settings...", glyph = "settings",
           run = { "noctalia", "msg", "settings-open" } },
+        { label = "Application Menu / Recovery", glyph = "apps", view = "__app__", enabled = appName() ~= nil and noctalia.state.get("finder") ~= true },
         { separator = true },
         SessionMenu.confirm({ label = "Sleep", glyph = "moon", run = session("suspend") }),
         SessionMenu.confirm({ label = "Restart...", glyph = "reload", run = session("reboot") }),
@@ -375,30 +378,25 @@ local function buildLogoMenu()
         { label = "Lock Screen", glyph = "lock", run = session("lock") },
         SessionMenu.confirm({ label = logOut, glyph = "user", run = session("logout") }),
     }
-end
-
--- the freedesktop Trash of the user's home
-local function trashDir()
-    local data = noctalia.getenv("XDG_DATA_HOME")
-    if data == nil or data == "" then
-        data = (noctalia.getenv("HOME") or "") .. "/.local/share"
+    recentRoot = nil
+    if noctalia.getConfig("show_recent_items") == true then
+        recentRoot = { label = "Recent Items", glyph = "history", children = {{ label = "Open to load recent documents", enabled = false }} }
+        table.insert(items, 4, recentRoot)
     end
-    return data .. "/Trash/files"
+    local desktopConfig = Desktop.config()
+    local extra = desktopConfig.system
+    for i = #desktopConfig.tools, 1, -1 do table.insert(items, 4, desktopConfig.tools[i]) end
+    if noctalia.getConfig("system_file_manager") == true then
+        table.insert(items, 4, Desktop.row("File Manager", "folder", "file-manager"))
+    end
+    if #extra > 0 then
+        table.insert(items, 4, { label = "Custom Actions", children = extra })
+    end
+    return items
 end
 
 local function buildFinderMenu()
-    return {
-        -- the home folder in the user's default file manager (inode/directory)
-        { label = "New Finder Window", glyph = "folder",
-          run = { "xdg-open", noctalia.getenv("HOME") or "." } },
-        { label = "Preferences...", glyph = "settings",
-          run = { "noctalia", "msg", "settings-open" } },
-        { separator = true },
-        -- opens the Trash in the file manager to review and empty it there,
-        -- never deletes from the menu. The folder path, not trash:///, works
-        -- with every file manager (few register the trash: scheme)
-        { label = "Open Trash", glyph = "trash", run = { "xdg-open", trashDir() } },
-    }
+    return Finder.appMenu()
 end
 
 -- the top-level menus the bar shows: the decorative Finder menus on an
@@ -420,10 +418,10 @@ local function menuTree()
     -- read through MenuTree so "Available menus only" hides disabled items
     -- the decorative Finder menus stay even with "Available menus only" on
     if noctalia.state.get("finder") == true then
-        return Finder.menus
+        return Desktop.compose(Finder.getMenus(), nil, true)
     end
     local tree = MenuTree.forApp(data, features(), windowState(), availableOnly(), appearanceOpts())
-    return SessionMenu.protectFallback(tree, data and data.source)
+    return Desktop.compose(SessionMenu.protectFallback(tree, data and data.source), data, false)
 end
 
 -- raw position of a top-level menu in the tree, separators included -
@@ -485,6 +483,44 @@ end
 
 -- ------------------------------------------------------------- activation
 
+local function loadRecent(item)
+    local path = table.concat(nav or {}, ".")
+    local configRev = noctalia.state.get("configRev")
+    local limit = math.max(1, math.min(30, math.floor(tonumber(noctalia.getConfig("recent_items_limit")) or 10)))
+    item.children = {{ label = "Loading recent documents...", enabled = false }}
+    local function current()
+        return recentRoot == item and mode == MODE_LOGO and noctalia.state.get("panelOpen") == true
+            and noctalia.getConfig("show_recent_items") == true
+            and noctalia.state.get("configRev") == configRev
+            and table.concat(nav or {}, ".") == path
+    end
+    local started = noctalia.runAsync({ "python3", noctalia.pluginDir() .. "/daemon/recent_documents.py", tostring(limit) }, function(result)
+        if not current() then return end
+        local rows = {}
+        if result and result.exitCode == 0 and type(result.stdout) == "string" and #result.stdout <= 200000 then
+            local ok, decoded = pcall(noctalia.json.decode, result.stdout)
+            if ok and type(decoded) == "table" then
+                for i = 1, math.min(limit, #decoded) do
+                    local record = decoded[i]
+                    if type(record) == "table" and type(record.label) == "string" and #record.label <= 400
+                            and not record.label:find("[%c]") and type(record.uri) == "string"
+                            and #record.uri <= 4096 and record.uri:match("^file:///") then
+                        rows[#rows + 1] = Desktop.row(record.label, "file", "recent-document", record.uri)
+                    end
+                end
+            end
+        end
+        if #rows == 0 then rows[1] = { label = "No available recent documents", enabled = false } end
+        item.children = rows
+        selIndex = 0
+        hoverIndex = nil
+        render()
+    end)
+    if not started and current() then
+        item.children = {{ label = "Recent documents unavailable", enabled = false }}
+    end
+end
+
 local function activate(item, index)
     if item == nil or item.separator == true or item.enabled == false then return end
     selIndex = index
@@ -495,6 +531,7 @@ local function activate(item, index)
         table.insert(depthLabels, item.label or "")
         selIndex = 0
         hoverIndex = nil
+        if item == recentRoot then loadRecent(item) end
         render()
         return
     end
@@ -522,7 +559,18 @@ local function activate(item, index)
         render()
         return
     end
-    if item.run ~= nil then
+    if Desktop.isLocal(item) then
+        local ok, command = pcall(Desktop.command, item)
+        local started = ok and command and noctalia.runAsync(command, function(result)
+            if result and result.exitCode ~= 0 then
+                noctalia.notifyError("Global Menu", "Desktop action could not be completed.")
+            end
+        end)
+        if started then panel.close()
+        else noctalia.notifyError("Global Menu", "Desktop action could not be started.") end
+        return
+    end
+    if item.run ~= nil and (mode == MODE_LOGO or mode == MODE_FINDER) then
         -- a shell-side command (Settings, session actions)
         if noctalia.runAsync(item.run) then
             panel.close()
@@ -536,6 +584,7 @@ local function activate(item, index)
         if postCommand(item.action, item.label) then panel.close() end
         return
     end
+    if mode == MODE_FINDER or mode == MODE_LOGO or mode == MODE_OVERFLOW or noctalia.state.get("finder") == true then return end
     if postCommand({ cmd = "activate", key = item.key or item.label or "" },
                    item.label) then panel.close() end
 end
@@ -582,7 +631,7 @@ local function renderRow(item, index, items)
         lead = ui.glyph({ name = "check", size = 14,
                           color = enabled and (onSolid and litForeground() or accentRole())
                                   or "on_surface/0.4" })
-    else
+    elseif noctalia.getConfig("show_menu_icons") ~= false then
         local icon = item.glyph or Icons.forLabel(item.label)
         if icon ~= nil then
             lead = ui.glyph({ name = icon, size = 14,
@@ -624,6 +673,7 @@ local function renderRow(item, index, items)
     local renderedPath = table.concat(nav or {}, ".")
     local renderedFinder = noctalia.state.get("finder") == true
     local renderedSelection = noctalia.state.get("openMenu")
+    local renderedConfig = noctalia.state.get("configRev")
     return ui.row({
         key = rowKey(index),
         height = ROW_HEIGHT,
@@ -638,11 +688,13 @@ local function renderRow(item, index, items)
                     renderedEpoch ~= (live and live.epoch) or
                     renderedFinder ~= (noctalia.state.get("finder") == true) or
                     renderedSelection ~= noctalia.state.get("openMenu") or
+                    renderedConfig ~= noctalia.state.get("configRev") or
                     renderedPath ~= table.concat(nav or {}, ".") then return end
             local current = currentItems()
             local row = current and current[index]
             if row == nil or row.label ~= item.label or row.key ~= item.key or
-                    row.enabled == false then return end
+                    row.enabled == false or Desktop.isLocal(row) ~= Desktop.isLocal(item) or
+                    (Desktop.isLocal(item) and row ~= item) then return end
             activate(row, index)
         end,
         onHover = function(state)
@@ -1260,6 +1312,8 @@ function onClose()
     depthLabels = {}
     hoverIndex = nil
     data = nil
+    recentRoot = nil
+    specialRoot = nil
     popElapsed = nil
     panel.setNeedsFrameTick(false)
 end

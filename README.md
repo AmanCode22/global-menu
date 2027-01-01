@@ -169,7 +169,7 @@ plugin row); the two widget settings are edited where the widget is added.
 | `available_menus_only` | `bool` | `false` | Hide items that are disabled right now, and menus left with none (e.g. a Help menu whose items are all unavailable). The empty-desktop Finder menus always show. |
 | `highlight_color` | `select` | `primary` | Theme color for the app name in the bar and the popup's hovered or selected row: `primary`, `secondary` or `tertiary`. |
 | `highlight_style` | `select` | `tint` | `tint` shades the popup's highlighted row faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. Active and hovered bar pills reflect the selected highlight style. |
-| `logo_icon` | `glyph` (widget) | `brand-apple-filled` | *Glyph*: icon before the app name that opens *About This PC*; empty (with no custom image) hides it. |
+| `logo_icon` | `glyph` (widget) | `brand-apple-filled` | *Glyph*: icon before the app name that opens *About This PC*; empty uses a neutral menu glyph so recovery stays reachable. |
 | `logo_image` | `file` (widget) | `""` | *Custom Image*: picture used instead of the glyph; empty uses the glyph. |
 | `icon_scale` | `double` (widget) | `1.0` | *Icon Scale*: logo glyph or custom image size relative to the default glyph size (0.1 to 2.0, step 0.1). |
 | `max_menus` | `int` (widget) | `0` | Maximum number of visible top-level labels; extra labels remain accessible under ». `0` uses the width budget alone. |
@@ -178,6 +178,102 @@ plugin row); the two widget settings are edited where the widget is added.
 
 Corner radii of the menu labels and rows follow the shell's roundness setting
 (`shell.corner_radius_scale`), so a square shell gets square menus.
+
+
+## Desktop integration and customization
+
+The empty-workspace Finder menu uses local actions, never the last focused
+application's activation keys. Set **Desktop display name** and **Finder Go
+menu** in plugin settings. Home, Documents, Downloads and Desktop follow
+GLib's XDG user-directory resolution; Trash uses `trash:///`. Unsupported
+handlers or missing directories fail without invoking another application
+menu. The default file manager may reuse a window. For a manager-specific
+new-window or preferences action, explicitly supply an argument array.
+
+**Desktop customization (JSON)** is an optional string setting. Paste a JSON
+object like this (adapt application IDs and paths to your installation):
+
+```json
+{
+  "menus": [
+    {
+      "name": "Developer",
+      "icon": "code",
+      "items": [
+        {"label": "Open Terminal", "icon": "terminal", "action": {"type": "argv", "value": ["kgx"]}},
+        {"label": "Open VS Code", "action": {"type": "application", "value": "code.desktop"}},
+        {"separator": true},
+        {"label": "Links", "items": [
+          {"label": "My GitHub", "action": {"type": "url", "value": "https://github.com/"}},
+          {"label": "Projects", "action": {"type": "directory", "value": "/home/you/Projects"}}
+        ]}
+      ]
+    },
+    {
+      "name": "Editor tools",
+      "apps": ["code"],
+      "items": [{"label": "Editor", "action": {"type": "application", "value": "code.desktop"}}]
+    }
+  ],
+  "systemTools": {
+    "terminal": {"type": "argv", "value": ["kgx"]},
+    "monitor": {"type": "application", "value": "org.gnome.SystemMonitor.desktop"}
+  },
+  "system": [
+    {"label": "Projects", "action": {"type": "directory", "value": "/home/you/Projects"}}
+  ],
+  "hidden": ["Help"],
+  "placement": "after",
+  "finderNewWindow": ["thunar", "--new-window"]
+}
+```
+
+- `menus`: ordered array; reorder or edit the JSON to customize. Each menu
+  may have a glyph `icon`, an exact compositor app-ID allowlist `apps`, or
+  `enabled: false`. Items can also set `enabled: false`. Nested `items`
+  and `separator: true` are supported.
+- `action.type`: `application` (installed desktop-file ID), `directory`
+  (absolute path), `url` (HTTP or HTTPS), or `argv` (explicit executable
+  and argument array). There is no implicit shell parsing, variable
+  expansion or command substitution. Only configure commands you trust.
+- `systemTools`: optional entries `launcher`, `terminal`, `monitor`,
+  and `softwareCenter`, each an action object. Unconfigured entries are
+  omitted; use your installed applications and commands rather than distro
+  presets. `system` adds a separate Custom Actions submenu. The optional
+  File Manager switch opens the default file manager.
+- `hidden`: exact top-level labels to hide. Native application identity
+  menus and the system recovery entry stay accessible. `placement` is
+  `before` or `after` the native menus. A custom name colliding with a
+  native label is omitted rather than hijacking that label.
+- `finderNewWindow` and `finderPreferences`: optional explicit argument
+  arrays. Without a preferences command, the row remains disabled.
+- Invalid JSON or invalid action types disable the custom configuration
+  as a whole. Limits: 32 KiB input, 12 top-level custom menus, 192 total
+  rows, 4 submenu levels, and 24 arguments per command.
+- **Menu item icons** toggles glyphs without hiding active checkmarks.
+  Custom menus use the same overflow budgeting and navigation as native
+  menus. The existing logo glyph, custom image and scale controls remain.
+
+**Recent documents** is disabled by default. Enabling it adds Recent Items
+to the system menu, and reads only the user's freedesktop
+`recently-used.xbel` on entry. The limit is configurable from 1 to 30.
+Private entries, non-local URIs, symbolic links, missing files, and executable
+files are excluded. Parsing is bounded at 1 MiB; no usage history is created,
+and document labels and URIs are not written to plugin diagnostics.
+Disabling the setting invalidates pending results and visible recent actions.
+Recent applications are not inferred from XBEL application names because
+those are not reliable desktop IDs.
+
+Open Windows switching is intentionally not exposed on this branch: the
+current main bridge lacks a verified target activation path with window
+lifetime checks. This can be integrated independently after PR #13.
+Global custom keyboard shortcuts are likewise not registered; configured
+actions use normal menu keyboard navigation. No live desktop validation
+is claimed.
+
+Feature inspiration: [ShiroOSL/global-menu-for-gnome](https://github.com/ShiroOSL/global-menu-for-gnome)
+(GPL-3.0). The implementation is independent of GNOME Shell and does not
+copy its code.
 
 ## IPC
 
@@ -221,7 +317,7 @@ sources, in order of preference per focused application:
 4. Fallback window and session actions
 
 The bar widget renders the focused app's name and its top-level menu labels
-and hides itself entirely when there is nothing to show. Because the shell
+and retains a system-menu recovery entry even when app headings are hidden. Because the shell
 gives a bar widget no width to read, the strip is budgeted from the bar's
 output width (or the *Menu bar width budget* setting) using conservative text
 estimates.
