@@ -403,13 +403,26 @@ end
 
 -- the top-level menus the bar shows: the decorative Finder menus on an
 -- empty desktop (the widget publishes "finder"), else the app's tree
+local function appearanceOpts()
+    local ownWindow = noctalia.getConfig("show_fallback_window") == true
+    local ownSession = noctalia.getConfig("show_fallback_session") == true
+    local shared = noctalia.state.get("appearanceConfig")
+    if type(shared) == "table" then
+        return {
+            showWindow = shared.showFallbackWindow == true,
+            showSession = shared.showFallbackSession == true,
+        }
+    end
+    return { showWindow = ownWindow, showSession = ownSession }
+end
+
 local function menuTree()
     -- read through MenuTree so "Available menus only" hides disabled items
     -- the decorative Finder menus stay even with "Available menus only" on
     if noctalia.state.get("finder") == true then
         return Finder.menus
     end
-    local tree = MenuTree.forApp(data, features(), windowState(), availableOnly())
+    local tree = MenuTree.forApp(data, features(), windowState(), availableOnly(), appearanceOpts())
     return SessionMenu.protectFallback(tree, data and data.source)
 end
 
@@ -1217,6 +1230,7 @@ end
 
 function onOpen(_context)
     noctalia.state.set("panelOpen", true)
+    iconCache = {}
     nav = nil
     depthLabels = {}
     selIndex = 0
@@ -1301,18 +1315,34 @@ noctalia.state.watch("finder", function(_value)
     end
 end)
 
-noctalia.state.watch("configRev", function(_value)
+local function refreshForConfigChange()
+    iconCache = {}
     if noctalia.state.get("panelOpen") == true then
+        local selection = noctalia.state.get("openMenu")
+        if type(selection) == "string" and selection:sub(1, 2) ~= "__" and
+                topIndexForLabel(selection) == nil then
+            panel.close()
+            return
+        end
         nav = nil; selIndex = 0; hoverIndex = nil; depthLabels = {}
         syncFromState()
         render()
     end
+end
+
+noctalia.state.watch("configRev", function(_value)
+    refreshForConfigChange()
+end)
+
+noctalia.state.watch("appearanceConfig", function(_value)
+    refreshForConfigChange()
 end)
 
 -- the bar widget is about to open the popup on openMenu: render it now, so
 -- the shell sizes the content-fitted popup from this tree on its first frame
 -- instead of the previous menu's, then tell the widget it may open
 noctalia.state.watch("prepareMenu", function(token)
+    iconCache = {}
     nav = nil
     depthLabels = {}
     selIndex = 0

@@ -105,12 +105,31 @@ local function indicatorMode()
     return "icon"
 end
 
+local function appearanceOpts()
+    local showWindow = noctalia.getConfig("show_fallback_window") == true
+    local showSession = noctalia.getConfig("show_fallback_session") == true
+    return { showWindow = showWindow, showSession = showSession }
+end
+
+local function publishAppearanceConfig()
+    local opts = appearanceOpts()
+    local cur = noctalia.state.get("appearanceConfig")
+    if type(cur) ~= "table" or cur.showFallbackWindow ~= opts.showWindow or
+            cur.showFallbackSession ~= opts.showSession then
+        noctalia.state.set("appearanceConfig", {
+            showFallbackWindow = opts.showWindow,
+            showFallbackSession = opts.showSession,
+        })
+    end
+end
+
 local function visibleMenus()
     -- the decorative Finder menus stay even with "Available menus only" on
     local tree = finderShown and Finder.menus
             or MenuTree.forApp(data, noctalia.state.get("features"),
                                noctalia.state.get("window"),
-                               noctalia.getConfig("available_menus_only") == true)
+                               noctalia.getConfig("available_menus_only") == true,
+                               appearanceOpts())
     if tree == nil then return {} end
     if finderShown then
         local labels = {}
@@ -184,14 +203,18 @@ local function indicatorSize()
 end
 
 -- Shell icon resolution respects desktop IDs and the active icon theme.
--- One-entry cache bounds memory and avoids a lookup on every hover render.
-local cachedIconKey, cachedIconPath
-local function indicatorIcon()
+-- One-entry cache bounds memory and avoids a lookup on every hover render;
+-- update() periodically re-checks so system icon theme changes propagate.
+local ICON_REFRESH_MS = 2000
+local cachedIconKey, cachedIconPath, cachedIconAt = nil, nil, 0
+local function indicatorIcon(forceRefresh)
     if finderShown or not data or not data.app or data.app == "" then return nil end
     local key = tostring(data.app) .. ":" .. tostring(indicatorSize())
-    if key ~= cachedIconKey then
+    local now = noctalia.nowMs()
+    if forceRefresh or key ~= cachedIconKey or now - cachedIconAt >= ICON_REFRESH_MS then
         local ok, path = pcall(noctalia.appIconPath, tostring(data.app), indicatorSize())
         cachedIconKey = key
+        cachedIconAt = now
         cachedIconPath = ok and type(path) == "string" and path ~= "" and path or nil
     end
     return cachedIconPath
@@ -278,7 +301,6 @@ end
 local function barBudget()
     if barWidget.isVertical() then return nil end
     local cfg = tonumber(noctalia.getConfig("bar_max_width")) or 0
-    if cfg > 0 then return cfg end
 
     local logical = nil
     local outName = nil
@@ -293,6 +315,12 @@ local function barBudget()
                 break
             end
         end
+    end
+    if cfg > 0 then
+        if logical ~= nil and logical > 0 then
+            return math.min(cfg, math.max(120, math.floor(logical * 0.65)))
+        end
+        return cfg
     end
     if logical == nil or logical <= 0 then return 640 end
     return logical * 0.5
@@ -544,8 +572,11 @@ local function render()
             marks[#marks + 1] = ui.label({ text = name, fontWeight = "bold",
                 color = appActive and litForeground() or accentRole() })
         end
+        local indicatorContainer = barWidget.isVertical()
+                and ui.column({ gap = 2, align = "center" }, marks)
+                or ui.row({ gap = 5, align = "center" }, marks)
         table.insert(children, pill("app-name", function() openOrToggle() end, tooltip,
-                ui.row({ gap = 5, align = "center" }, marks),
+                indicatorContainer,
                 appActive, finderShown and FINDER_MENU or APP_MENU))
     end
 
@@ -644,12 +675,8 @@ end)
 
 -- a plugin setting changed (the service bumps this): re-render with it
 noctalia.state.watch("configRev", function(_value)
-    cachedIconKey, cachedIconPath = nil, nil
-    if noctalia.state.get("panelOpen") == true and openMenu and openMenu:sub(1, 2) ~= "__" then
-        local found = false
-        for _, label in ipairs(visibleMenus()) do if label == openMenu then found = true end end
-        if not found then noctalia.togglePanel(PANEL_ID) end
-    end
+    cachedIconKey, cachedIconPath, cachedIconAt = nil, nil, 0
+    publishAppearanceConfig()
     render()
 end)
 
@@ -674,6 +701,15 @@ end)
 -- the popup would stay closed, so try exactly once more after a grace period
 function update()
     if desktop ~= finderShown and updateFinder() then render() end
+    -- Re-check resolved app icon periodically so icon theme changes propagate.
+    if showAppName() and not finderShown and data ~= nil and (data.app or "") ~= "" then
+        local mode = indicatorMode()
+        if (mode == "icon" or mode == "both") and
+                noctalia.nowMs() - cachedIconAt >= ICON_REFRESH_MS then
+            local previous = cachedIconPath
+            if indicatorIcon(true) ~= previous then render() end
+        end
+    end
     -- backstop for a lost panelPrepared: open anyway rather than never
     if pendingOpen ~= nil and noctalia.nowMs() - pendingOpen.since > PREPARE_TIMEOUT_MS then
         openPrepared()
@@ -703,5 +739,6 @@ data = noctalia.state.get("menu")
 openMenu = noctalia.state.get("openMenu")
 desktop = noctalia.state.get("desktop") == true
 updateFinder(desktop)
+publishAppearanceConfig()
 noctalia.state.set("finder", finderShown)
 render()

@@ -117,13 +117,16 @@ function M.withWindow(tree, state)
     return out
 end
 
-function M.forApp(menu, feats, win, availableOnly)
+function M.forApp(menu, feats, win, availableOnly, opts)
     if menu == nil or menu.tree == nil then return nil end
     feats, win = feats or {}, win or {}
     local tree = menu.tree
     -- Presentation-only: the daemon retains the original tree for HUD and activation.
-    local showWindow = noctalia.getConfig("show_fallback_window") == true
-    local showSession = noctalia.getConfig("show_fallback_session") == true
+    opts = type(opts) == "table" and opts or {}
+    local showWindow = opts.showWindow
+    if showWindow == nil then showWindow = noctalia.getConfig("show_fallback_window") == true end
+    local showSession = opts.showSession
+    if showSession == nil then showSession = noctalia.getConfig("show_fallback_session") == true end
     if menu.source == "fallback" then
         local filtered = {}
         for _, node in ipairs(tree) do

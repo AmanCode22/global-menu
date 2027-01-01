@@ -230,6 +230,87 @@ cfg.show_fallback_session=true
 set("configRev",105)
 assert(not byKey(widgetTree,"window-close"))
 
+-- Live fallback appearance sync across widget/panel without toggling from widget.
+assert(store.appearanceConfig.showFallbackWindow==true and store.appearanceConfig.showFallbackSession==true)
+set("menu",snapshot(93,"gtk",source))
+set("openMenu","Window")
+panelEnv.onOpen({})
+assert(hasText(panelTree,"Window Controls") and hasText(panelTree,"Zoom"))
+cfg.show_fallback_window=false
+set("configRev",106)
+assert(store.appearanceConfig.showFallbackWindow==false)
+assert(store.panelOpen==true and not hasText(panelTree,"Window Controls") and hasText(panelTree,"Zoom"))
+cfg.show_fallback_window=true
+set("configRev",107)
+assert(store.panelOpen==true and hasText(panelTree,"Window Controls") and hasText(panelTree,"Zoom"))
+-- Fallback-only Window menu closes cleanly via panel.close() when hidden.
+set("menu",fallbackSnapshot)
+set("openMenu","Window")
+panelEnv.onOpen({})
+assert(store.panelOpen==true)
+cfg.show_fallback_window=false
+set("configRev",108)
+assert(store.panelOpen==false)
+cfg.show_fallback_window=true
+cfg.show_fallback_session=true
+set("configRev",109)
+
+-- Explicit bar_max_width clamps to a safe share of narrow output widths.
+local origOutputs, origBarMax = noctalia.outputs, cfg.bar_max_width
+noctalia.outputs=function() return {{name="eDP-1",width=748,height=776}} end
+cfg.bar_max_width=600
+cfg.max_menus=0
+cfg.app_indicator="both"
+cfg.show_window_buttons=true
+set("menu",snapshot(94,"gtk",{
+    {label="File",children={leaf("New","n")}},
+    {label="Edit",children={leaf("Copy","c")}},
+    {label="Search",children={leaf("Find","f")}},
+    {label="View",children={leaf("Zoom","z")}},
+    {label="Go",children={leaf("Line","l")}},
+    {label="Help",children={leaf("About","a")}},
+}))
+set("configRev",110)
+assert(byKey(widgetTree,"menu-more"),"oversized bar_max_width must clamp and overflow on narrow output")
+noctalia.outputs=origOutputs
+cfg.bar_max_width=origBarMax
+cfg.max_menus=1
+cfg.app_indicator="name"
+cfg.show_window_buttons=false
+set("menu",snapshot(9,"gtk",{{label="File",children={leaf("Open","open")}}}))
+set("configRev",111)
+
+-- Vertical bar stacks app indicator icon and label in a column.
+local origVert=widgetEnv.barWidget.isVertical
+widgetEnv.barWidget.isVertical=function() return true end
+cfg.app_indicator="both"
+set("configRev",112)
+local appPill=assert(byKey(widgetTree,"app-name"))
+assert(appPill.children[1].kind=="column","vertical both-mode must stack icon and label")
+widgetEnv.barWidget.isVertical=origVert
+cfg.app_indicator="name"
+set("configRev",113)
+
+-- Periodic icon refresh picks up system icon theme changes without configRev.
+local iconReads=0
+local origIcon=noctalia.appIconPath
+local origNow=noctalia.nowMs
+noctalia.appIconPath=function()
+    iconReads=iconReads+1
+    return iconReads==1 and "/theme-a/demo.png" or "/theme-b/demo.png"
+end
+noctalia.nowMs=function() return clock end
+cfg.app_indicator="icon"
+set("configRev",114)
+assert(widgetTree.children[2].children[1].children[1].props.path=="/theme-a/demo.png")
+clock=clock+2500
+widgetEnv.update()
+assert(widgetTree.children[2].children[1].children[1].props.path=="/theme-b/demo.png","icon theme change must refresh bar icon")
+noctalia.appIconPath=origIcon
+noctalia.nowMs=origNow
+cfg.app_indicator="name"
+set("configRev",115)
+
 -- A system action is inert until a distinct confirmation row is clicked.
 assert(byKey(widgetTree,"logo")).props.onClick()
 click(panelTree,"Restart...")

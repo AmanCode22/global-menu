@@ -237,6 +237,19 @@ local function onLine(line)
     end
 end
 
+local function publishAppearanceConfig()
+    local nextWindow = noctalia.getConfig("show_fallback_window") == true
+    local nextSession = noctalia.getConfig("show_fallback_session") == true
+    local cur = noctalia.state.get("appearanceConfig")
+    if type(cur) ~= "table" or cur.showFallbackWindow ~= nextWindow or
+            cur.showFallbackSession ~= nextSession then
+        noctalia.state.set("appearanceConfig", {
+            showFallbackWindow = nextWindow,
+            showFallbackSession = nextSession,
+        })
+    end
+end
+
 -- ----------------------------------------------------------------- daemon
 
 local function spawnDaemon()
@@ -297,6 +310,7 @@ noctalia.state.set("port", nil)
 noctalia.state.set("token", nil)
 noctalia.state.set("features", {})
 retireMenu()
+publishAppearanceConfig()
 spawnDaemon()
 
 noctalia.setUpdateInterval(6000)
@@ -340,6 +354,7 @@ function update()
 end
 
 function onConfigChanged()
+    publishAppearanceConfig()
     -- the bar widget has no config hook of its own; this re-renders it
     noctalia.state.set("configRev", noctalia.nowMs())
     if port == nil then return end
