@@ -497,7 +497,7 @@ assert palette_keys('restart') == []
 assert palette_keys('disabled') == []
 assert palette_keys('zzzz') == []
 assert not palette.response(dict(req, query='a' * 2049))['ok']
-assert len(index.response(dict(req, query=''))['rows']) == 80
+assert len(large_index.response(dict(req, query=''))['rows']) == 80
 
 assert index.response(dict(req, query='deferred'))['rows'][0]['title'].endswith('(Verify on use)')
 daemon.out.hud_index = index
