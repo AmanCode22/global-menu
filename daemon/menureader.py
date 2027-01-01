@@ -400,8 +400,8 @@ class GtkMenuReader(BaseReader):
         return group
 
     def _apply_action(self, item):
-        prefix, dot, name = item.action.partition('.')
-        group = self._action_group(prefix + dot)
+        prefix, _dot, name = item.action.partition('.')
+        group = self._action_group(prefix)
         if group is None:
             return
         enabled, state = group.get(name, (False, []))

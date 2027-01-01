@@ -26,6 +26,7 @@ dbus_stub.Dictionary = None
 dbus_stub.Struct = None
 dbus_stub.UInt32 = None
 dbus_stub.String = None
+dbus_stub.Boolean = bool
 dbus_stub.ObjectPath = None
 dbus_stub.Interface = None
 sys.modules['dbus'] = dbus_stub
@@ -148,6 +149,9 @@ gmd._add_accel_labels(payload)
 assert kids[0]['accelLabel'] == 'Control+Shift+s', kids[0]
 assert 'accelLabel' not in kids[1]
 assert gmd.accel_label('<Primary>Page_Up') == 'Primary+Page Up'
+assert gmd.accel_label('<Control>+') == 'Control++'
+assert gmd.accel_label('<Control><Shift>+') == 'Control+Shift++'
+assert gmd.accel_label('<Control>') == 'Control'
 print('label cleanup + accelLabel OK')
 
 # --- wayland self-pipe drain must never block ------------------------------
@@ -857,6 +861,9 @@ assert palette_keys('CAFE\u0301') == ['cafe']
 assert palette_keys('double space') == ['double-space']
 assert palette_keys('shift + CONTROL + s') == ['save-as']
 assert palette_keys('Control + +') == ['zoom-in']
+plus_idx = HudIndex('demo', 'gtk', 7, 42, [{'label': 'View', 'children': [
+    {'label': 'Zoom In', 'key': 'zoom-in', 'accelLabel': gmd.accel_label('<Control>+')}]}])
+assert plus_idx.response(dict(req, query='Ctrl++'))['rows'][0]['id'].endswith(':zoom-in')
 assert palette_keys('ctrl+ctrl+s') == []
 assert palette_keys('File › Save') == ['save-as', 'save']
 assert palette_keys('Missing › Save', 'browse') == []
@@ -1110,5 +1117,27 @@ try:
 finally:
     resolver.dbus = original_dbus
 print('GTK probe OK: hyphenated app id, invalid object path')
+
+# GtkMenuReader._apply_action must look up groups by bare prefix ('app'),
+# not 'app.', so disabled items stay excluded and checkmarks appear.
+from menureader import GtkMenuReader
+from menu_item import DbusGtkMenuItem
+gtk_reader = GtkMenuReader.__new__(GtkMenuReader)
+gtk_reader.app_path = '/org/example/App'
+gtk_reader.win_path = None
+gtk_reader.menubar_path = None
+gtk_reader.action_groups = {
+    'app': {
+        'disabled': (False, []),
+        'checked': (True, [True]),
+    },
+}
+disabled_item = DbusGtkMenuItem({'label': 'Disabled', 'action': 'app.disabled'}, ['File'])
+checked_item = DbusGtkMenuItem({'label': 'Sidebar', 'action': 'app.checked'}, ['View'])
+gtk_reader._apply_action(disabled_item)
+gtk_reader._apply_action(checked_item)
+assert disabled_item.enabled is False, disabled_item.enabled
+assert checked_item.enabled is True and checked_item.toggle_type == 'checkmark' and checked_item.toggle_state is True
+print('GTK action state lookup OK: disabled excluded, checkmark preserved')
 
 print('ALL DAEMON TESTS PASSED')
