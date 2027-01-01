@@ -109,7 +109,9 @@ word matches, menu-path matches and bounded fuzzy matches. Try `sve` for
 Save, `nt` or `nwtb` for New Tab, `file save` to disambiguate a path, or
 `Ctrl+S` to find an exported keyboard shortcut. Initials and abbreviated
 words are matched against command labels, not menu paths. Exact initials rank
-above other fuzzy matches; shorter labels break fuzzy ties. Equivalent Unicode
+above incidental internal substrings (but below literal labels and prefixes);
+shorter labels break initial and fuzzy ties. A complete menu-path word followed
+by a command prefix outranks incidental substrings in another command. Equivalent Unicode
 spellings and whitespace match, and explicit shortcut searches accept modifier
 reordering, `Control` as `Ctrl`, and the literal plus key (`Ctrl++`). Disabled
 commands remain excluded. The HUD is available through the launcher even without the

@@ -88,7 +88,7 @@ def build_index(nodes):
                 visit(node.children, child_path, child_text)
             elif node.label:
                 candidates = tuple(''.join(c if c.isalnum() else ' ' for c in label).split())
-                items.append((node, path, label, label + ' ' + path_text,
+                items.append((node, path, label, label + ' ' + path_text + ' ',
                               shortcut(node.accel), candidates, ''.join(candidates),
                               ''.join(word[0] for word in candidates)))
         spans[id(branch)] = (start, len(items))
@@ -118,12 +118,21 @@ def fuzzy_word(word, candidates, compact, initials):
     return 0
 
 
-def search_rank(query, words, chord, label, hay, accel, candidates, compact, initials):
+def search_rank(query, words, chord, path_word, command, label, hay, accel,
+                candidates, compact, initials):
     if chord and chord == accel:
-        return 7
+        return 9
     if label == query:
-        return 6
+        return 8
     if label.startswith(query):
+        return 7
+    # A complete path word followed by a command prefix beats accidental
+    # label substrings (e.g. "file save" matching "Save Profile").
+    if path_word and label.startswith(command) and hay.find(path_word, len(label)) >= 0:
+        return 6
+    # Prefer exact command initials to arbitrary internal substrings, but
+    # retain priority for literal labels and label prefixes.
+    if 2 <= len(query) <= 64 and query == initials:
         return 5
     if query in label:
         return 4
@@ -204,19 +213,20 @@ class HudIndex:
             else:
                 words = tuple(dict.fromkeys(q.split()))
                 chord = shortcut(q)
-                # Exact/path matches retain menu order. Fuzzy ties favor shorter
-                # command labels, with stable ordering at equal length. All
-                # ranking buckets hold at most LIMIT entries.
-                groups = [[] for _ in range(8)]
-                best = 7 if chord else 6
+                first, _, command = q.partition(' ')
+                path_word = ' ' + first + ' ' if command and not chord else ''
+                # Literal matches retain menu order. Initials and fuzzy ties
+                # favor shorter labels, with stable ordering at equal length.
+                groups = [[] for _ in range(10)]
+                best = 9 if chord else 8
                 for order in range(start, end):
                     node, parent, label, hay, accel, candidates, compact, initials = self.items[order]
-                    rank = search_rank(q, words, chord, label, hay, accel,
-                                       candidates, compact, initials)
+                    rank = search_rank(q, words, chord, path_word, command, label,
+                                       hay, accel, candidates, compact, initials)
                     if rank is None:
                         continue
                     group = groups[rank]
-                    if rank <= 1:
+                    if rank <= 1 or rank == 5:
                         score = (len(label), order)
                         if len(group) < LIMIT or score < group[-1][:2]:
                             insort(group, (*score, node, parent))

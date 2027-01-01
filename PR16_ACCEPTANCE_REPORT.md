@@ -94,6 +94,15 @@ Measured in separate Python subprocesses using deterministic synthetic menu tree
   - `file save` matched `Edit › Save Profile 161` ahead of `File › Save` because `file` is a substring of `Profile` (both query words appear in the label, ranking above path+label per the documented ranking order).
   - `nt` matched `Open Document 0` ahead of `New Tab` because `nt` is a substring of `Document` (substring match ranks above initials per the documented ranking order).
 
+## Follow-up ranking refinement
+
+The benchmark above describes the earlier `2d69147` index. A subsequent
+targeted change prioritizes complete menu-path words followed by a command
+prefix, and exact initials over incidental internal substrings. Regression
+assertions cover both synthetic collisions noted above. The live benchmark
+has not been repeated after this change; the reported timings remain the
+original measurements.
+
 ## Verification Commands
 
 - `noctalia plugins lint .` → `0 errors, 0 warnings`

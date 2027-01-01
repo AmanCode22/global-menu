@@ -870,6 +870,21 @@ assert palette_keys('Missing › Save', 'browse') == []
 assert palette_keys('File › Save', 'browse') == ['save', 'save-as']
 assert palette_keys('Edit › Save', 'browse') == ['selection']
 assert len(palette.spans) == 3
+# Realistic larger-menu collisions: prefer whole path words and exact
+# initials over accidental substrings, even if the latter come first.
+collisions = HudIndex('demo', 'gtk', 7, 42, [
+    {'label': 'Edit', 'children': [
+        {'label': 'Save Profile 161', 'key': 'profile'},
+        {'label': 'Open Document 0', 'key': 'document'},
+    ]},
+    {'label': 'File', 'children': [
+        {'label': 'New Tab', 'key': 'tab'},
+        {'label': 'Save', 'key': 'save'},
+    ]},
+])
+assert collisions.response(dict(req, query='file save'))['rows'][0]['id'].endswith(':save')
+assert collisions.response(dict(req, query='nt'))['rows'][0]['id'].endswith(':tab')
+assert collisions.response(dict(req, query='open doc'))['rows'][0]['id'].endswith(':document')
 # Repeated submenus reuse the immutable leaf index, including the result cap.
 before = palette.items
 for _ in range(10):
