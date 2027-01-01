@@ -830,6 +830,10 @@ palette = HudIndex('demo', 'fallback', 7, 42, [
     {'label': 'Edit', 'children': [
         {'label': 'Save Selection', 'key': 'selection'},
         {'label': 'Café', 'key': 'cafe'},
+        {'label': 'Zoom In', 'key': 'zoom-in', 'accelLabel': 'Ctrl++'},
+        {'label': 'Double  Space', 'key': 'double-space'},
+        {'label': 'Network Tools', 'key': 'network-tools'},
+        {'label': 'New Template', 'key': 'new-template'},
     ]},
 ])
 
@@ -841,16 +845,36 @@ assert palette_keys('save')[:3] == ['save', 'save-as', 'selection']
 assert palette_keys('  SAVE   AS ') == ['save-as']
 assert palette_keys('file save') == ['save-as', 'save']
 assert palette_keys('sv') == []
-assert palette_keys('sve')[:2] == ['save-as', 'save']
-assert palette_keys('nt') == ['new-tab']
+assert palette_keys('sve')[:2] == ['save', 'save-as']
+assert palette_keys('nt') == ['new-tab', 'new-template', 'network-tools']
 assert palette_keys('nwtb') == ['new-tab']
 assert palette_keys('dt') == ['devtools']
 assert palette_keys('file dt') == ['devtools']
 assert palette_keys('Ctrl + Shift + S') == ['save-as']
 assert palette_keys('ctrl+s') == ['save']
 assert palette_keys('CAFÉ') == ['cafe']
+assert palette_keys('CAFE\u0301') == ['cafe']
+assert palette_keys('double space') == ['double-space']
+assert palette_keys('shift + CONTROL + s') == ['save-as']
+assert palette_keys('Control + +') == ['zoom-in']
+assert palette_keys('ctrl+ctrl+s') == []
+assert palette_keys('File › Save') == ['save-as', 'save']
+assert palette_keys('Missing › Save', 'browse') == []
+assert palette_keys('File › Save', 'browse') == ['save', 'save-as']
+assert palette_keys('Edit › Save', 'browse') == ['selection']
+assert len(palette.spans) == 3
+# Repeated submenus reuse the immutable leaf index, including the result cap.
+before = palette.items
+for _ in range(10):
+    assert palette_keys('File › nt', 'browse') == ['new-tab']
+assert palette.items is before
+duplicate = HudIndex('demo', 'gtk', 7, 42, [
+    {'label': 'File', 'children': [{'label': 'Open', 'key': 'open-a'}]},
+    {'label': 'File', 'children': [{'label': 'Open', 'key': 'open-b'}]},
+])
+assert duplicate.response(dict(req, mode='browse', query='File › open'))['rows'] == []
 assert palette_keys('File › nt', 'browse') == ['new-tab']
-assert palette_keys('Edit › nt', 'browse') == []
+assert palette_keys('Edit › nt', 'browse') == ['new-template', 'network-tools']
 assert palette_keys('restart') == []
 assert palette_keys('disabled') == []
 assert palette_keys('zzzz') == []

@@ -108,8 +108,11 @@ toggles that are on. Exact labels and label prefixes rank above ordinary
 word matches, menu-path matches and bounded fuzzy matches. Try `sve` for
 Save, `nt` or `nwtb` for New Tab, `file save` to disambiguate a path, or
 `Ctrl+S` to find an exported keyboard shortcut. Initials and abbreviated
-words are matched against command labels, not menu paths; disabled commands
-remain excluded. The HUD is available through the launcher even without the
+words are matched against command labels, not menu paths. Exact initials rank
+above other fuzzy matches; shorter labels break fuzzy ties. Equivalent Unicode
+spellings and whitespace match, and explicit shortcut searches accept modifier
+reordering, `Control` as `Ctrl`, and the literal plus key (`Ctrl++`). Disabled
+commands remain excluded. The HUD is available through the launcher even without the
 bar widget, provided the plugin service is running. Activating a result runs the item in the application, exactly like
 clicking it in the popup.
 
