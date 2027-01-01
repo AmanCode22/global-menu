@@ -10,6 +10,7 @@
 -- entry chunks resolve require from the plugin root, not this folder
 local AppMenu = require("./entries/appmenu.luau")
 local Finder = require("./entries/finder.luau")
+local Desktop = require("./entries/desktop.luau")
 local MenuTree = require("./entries/menutree.luau")
 
 local PANEL_ID = "amancode22/global-menu:menu"
@@ -125,11 +126,12 @@ end
 
 local function visibleMenus()
     -- the decorative Finder menus stay even with "Available menus only" on
-    local tree = finderShown and Finder.menus
+    local tree = finderShown and Finder.getMenus()
             or MenuTree.forApp(data, noctalia.state.get("features"),
                                noctalia.state.get("window"),
                                noctalia.getConfig("available_menus_only") == true,
                                appearanceOpts())
+    tree = Desktop.compose(tree, data, finderShown)
     if tree == nil then return {} end
     if finderShown then
         local labels = {}
@@ -151,7 +153,7 @@ local function visibleMenus()
 end
 
 local function appName()
-    if finderShown then return "Finder" end
+    if finderShown then return Desktop.name() end
     if data == nil then return nil end
     if data.appName ~= nil and data.appName ~= "" then return data.appName end
     if data.app ~= nil and data.app ~= "" then return data.app end

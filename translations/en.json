@@ -106,6 +106,26 @@
         "before": "Before menus",
         "after": "After menus"
       }
+    },
+    "desktop_name": {
+      "label": "Desktop display name",
+      "description": "Name displayed on an empty workspace."
+    },
+    "show_finder_go": {
+      "label": "Finder Go menu",
+      "description": "Show Home, Documents, Downloads, Desktop and Trash."
+    },
+    "desktop_customization": {
+      "label": "Desktop customization (JSON)",
+      "description": "Optional validated JSON for custom menus, commands, visibility and Finder overrides. See README."
+    },
+    "show_menu_icons": {
+      "label": "Menu item icons",
+      "description": "Show menu item icons; checkmarks remain visible."
+    },
+    "system_file_manager": {
+      "label": "System menu File Manager",
+      "description": "Show a launcher for the default file manager."
     }
   }
 }
