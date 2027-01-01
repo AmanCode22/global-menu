@@ -64,7 +64,7 @@ widget to your bar. With no focused window it shows a Finder-style menu.
   closes every window of the app. A menu the app names after itself (or a GTK
   app menu) is not repeated in the bar; its items appear in this menu under
   *About*.
-- Plugin-generated **Window** and **Session** menus are hidden by default. Native menus remain visible. Enable either generated menu independently in plugin settings, or enable compact Minimize, Maximize / Restore and Close Window buttons. Controls are shown only for a supported focused window.
+- Plugin-generated **Window** and **Session** menus are hidden by default. Native menus remain visible. Enable either generated menu independently in plugin settings, or enable compact Maximize / Restore and Close Window buttons. Controls are shown only for a supported focused window.
 - On a workspace with no visible window, the name reads **Finder**. Its menu
   holds *New Finder Window*, *Preferences...* and *Open Trash*; decorative
   *File*, *Edit*, *View*, *Window* and *Help* menus follow it.
@@ -151,7 +151,7 @@ plugin row); the two widget settings are edited where the widget is added.
 | `show_fallback_window` | `bool` | `false` | Show plugin-generated Window menus and controls, without hiding native menus. |
 | `show_fallback_session` | `bool` | `false` | Show the generated Session menu. |
 | `show_window_buttons` | `bool` | `false` | Show compact window controls. |
-| `window_button_minimize`, `window_button_maximize`, `window_button_close` | `bool` | `true` | Individual button visibility when controls are enabled. |
+| `window_button_maximize`, `window_button_close` | `bool` | `true` | Individual button visibility when controls are enabled. |
 | `window_buttons_position` | `select` | `after` | Place controls before or after the menu labels. |
 | `hover_navigation` | `bool` | `true` | Switch top-level menus and select rows by hovering; submenus still require click or `Right`. |
 | `shortcut_menus` | `bool` | `true` | Curated menus for apps that export none; clicks activate GTK actions or send keystrokes (`wtype`). |

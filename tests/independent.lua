@@ -215,7 +215,11 @@ set("configRev",103)
 assert(not byKey(widgetTree,"app-name"))
 cfg.app_indicator="name"
 cfg.show_window_buttons=true
+-- Old saved minimize settings must not restore the removed bar button.
+cfg.window_button_minimize=true
 set("configRev",104)
+assert(not byKey(widgetTree,"window-minimize"),"Minimize must not appear as a direct bar control")
+assert(byKey(widgetTree,"window-maximize"),"Maximize / Restore remains available")
 local oldClose=assert(byKey(widgetTree,"window-close")).props.onClick
 set("menu",snapshot(92,"gtk",{{label="File",children={leaf("Open","open")}}}))
 oldClose()

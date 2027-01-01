@@ -91,10 +91,6 @@
       "label": "Show window control buttons",
       "description": "Show compact controls for the focused window when supported."
     },
-    "window_button_minimize": {
-      "label": "Minimize button",
-      "description": "Include Minimize in the window controls."
-    },
     "window_button_maximize": {
       "label": "Maximize / Restore button",
       "description": "Include Maximize / Restore in the window controls."

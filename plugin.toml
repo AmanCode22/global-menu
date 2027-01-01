@@ -71,14 +71,6 @@ default  = false
 
 
 [[setting]]
-key      = "window_button_minimize"
-type     = "bool"
-label_key = "settings.window_button_minimize.label"
-description_key = "settings.window_button_minimize.description"
-default  = true
-
-
-[[setting]]
 key      = "window_button_maximize"
 type     = "bool"
 label_key = "settings.window_button_maximize.label"

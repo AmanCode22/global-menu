@@ -228,9 +228,6 @@ local function windowButtons()
     local win = noctalia.state.get("window")
     if feats.toplevels ~= true or type(win) ~= "table" or win.minimized == true then return {} end
     local buttons = {}
-    if noctalia.getConfig("window_button_minimize") ~= false then
-        buttons[#buttons + 1] = { action = "minimize", glyph = "minus", label = "Minimize" }
-    end
     if noctalia.getConfig("window_button_maximize") ~= false then
         buttons[#buttons + 1] = { action = "maximize", glyph = win.maximized and "copy" or "square",
             label = win.maximized and "Restore" or "Maximize" }
