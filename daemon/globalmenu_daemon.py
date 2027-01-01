@@ -1025,6 +1025,8 @@ class GlobalMenuDaemon(object):
             windows = tuple(self.wayland.toplevels.copy().values())
             desktop = not any(not w.minimized or w.activated for w in windows)
             reliability = 'stale' if sample else ('unknown' if self._sample_provider() else 'unsupported')
+        if desktop and reliability == 'known':
+            state = None
         occupancy = (desktop, reliability)
         if state != self._last_window_state or occupancy != getattr(self, '_last_desktop_state', None):
             self._last_window_state = dict(state) if state else None
