@@ -1,6 +1,6 @@
 --!nonstrict
 -- Finder actions are local, never application activation keys.
-local Desktop = require("./entries/desktop.luau")
+local Desktop = require("./desktop.luau")
 local M = {}
 local function disabled(label) return { label = label, enabled = false } end
 local function menu(label, children)

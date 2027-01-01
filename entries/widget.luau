@@ -186,7 +186,7 @@ local function logoIcon()
     local name = noctalia.getConfig("logo_icon")
     if name == nil then return "brand-apple-filled" end
     name = tostring(name)
-    return name ~= "" and name or nil
+    return name ~= "" and name or "menu-2"
 end
 
 -- the logo_image widget setting: a picture that replaces the glyph

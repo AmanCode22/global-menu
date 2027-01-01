@@ -368,6 +368,7 @@ local function buildLogoMenu()
         { separator = true },
         { label = "System Settings...", glyph = "settings",
           run = { "noctalia", "msg", "settings-open" } },
+        { label = "Application Menu / Recovery", glyph = "apps", view = "__app__", enabled = appName() ~= nil and noctalia.state.get("finder") ~= true },
         { separator = true },
         SessionMenu.confirm({ label = "Sleep", glyph = "moon", run = session("suspend") }),
         SessionMenu.confirm({ label = "Restart...", glyph = "reload", run = session("reboot") }),

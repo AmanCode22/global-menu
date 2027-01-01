@@ -1155,4 +1155,30 @@ assert disabled_item.enabled is False, disabled_item.enabled
 assert checked_item.enabled is True and checked_item.toggle_type == 'checkmark' and checked_item.toggle_state is True
 print('GTK action state lookup OK: disabled excluded, checkmark preserved')
 
+from desktop_actions import dispatch as desktop_dispatch
+from tempfile import TemporaryDirectory
+from pathlib import Path
+opened = []
+class FakeAppInfo:
+    @staticmethod
+    def launch_default_for_uri(uri, context):
+        opened.append(uri)
+        return True
+    @staticmethod
+    def get_default_for_type(kind, supported):
+        assert kind == 'inode/directory'
+        return types.SimpleNamespace(launch=lambda files, context: True)
+fake_gio = types.SimpleNamespace(AppInfo=FakeAppInfo)
+with TemporaryDirectory() as folder:
+    fake_glib = types.SimpleNamespace(get_home_dir=lambda: folder)
+    assert desktop_dispatch('special', 'home', fake_gio, fake_glib)
+    assert opened[-1] == Path(folder).as_uri()
+    assert not desktop_dispatch('directory', 'relative', fake_gio, fake_glib)
+    assert desktop_dispatch('trash', '', fake_gio, fake_glib)
+    assert opened[-1] == 'trash:///'
+    assert desktop_dispatch('file-manager', '', fake_gio, fake_glib)
+    assert not desktop_dispatch('url', 'file:///tmp/test', fake_gio, fake_glib)
+    assert desktop_dispatch('url', 'https://example.org', fake_gio, fake_glib)
+    assert not desktop_dispatch('unknown', 'echo x', fake_gio, fake_glib)
+print('Desktop action isolation and typed dispatch OK')
 print('ALL DAEMON TESTS PASSED')

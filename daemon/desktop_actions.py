@@ -36,7 +36,12 @@ def dispatch(action, value, gio, glib):
         import re
         if not re.fullmatch(r"[A-Za-z0-9_.-]+\.desktop", value):
             return False
-        app = gio.DesktopAppInfo.new(value)
+        try:
+            from gi.repository import GioUnix
+            cls = GioUnix.DesktopAppInfo
+        except (ImportError, AttributeError):
+            cls = gio.DesktopAppInfo
+        app = cls.new(value)
         return bool(app and app.launch([], None))
     return False
 

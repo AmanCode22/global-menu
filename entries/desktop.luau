@@ -1,6 +1,7 @@
 --!nonstrict
 -- Desktop commands are registered by identity, never inferred from app labels.
 local M = {}
+local AppMenu = require("./appmenu.luau")
 local owned = setmetatable({}, { __mode = "k" })
 local function text(v, n)
     return type(v) == "string" and #v > 0 and #v <= n and not v:find("[%c]")
@@ -26,13 +27,15 @@ local function argv(v)
 end
 function M.row(label, glyph, kind, value)
     local row = { label = label, glyph = glyph, enabled = true }
-    owned[row] = { kind = kind, value = value }
+    owned[row] = { kind = kind, value = value,
+        raw = noctalia and noctalia.getConfig("desktop_customization") }
     return row
 end
 function M.isLocal(row) return owned[row] ~= nil end
 function M.command(row)
     local spec = owned[row]
     if not spec then return nil end
+    if spec.raw ~= noctalia.getConfig("desktop_customization") then return nil end
     if spec.kind == "argv" then return argv(spec.value) end
     local out = { "python3", noctalia.pluginDir() .. "/daemon/desktop_actions.py", spec.kind }
     if spec.value then out[#out + 1] = spec.value end
@@ -138,20 +141,18 @@ function M.compose(tree, data, finder)
     if #config.menus == 0 and next(config.hidden) == nil then return tree end
     local native, custom, names = {}, {}, {}
     for _, node in ipairs(tree or {}) do
-        local label = tostring(node.label or "")
-        if label == "" and node.appMenu == true then
-            label = tostring(data and (data.appName ~= "" and data.appName or data.app) or "Application")
-        end
+        local label = AppMenu.displayLabel(node, data)
         names[label] = true
         -- Never hide the native app menu: it is also the recovery entry.
-        if node.appMenu == true or not config.hidden[label] then native[#native + 1] = node end
+        if AppMenu.isAppMenu(node, data) or not config.hidden[label] then native[#native + 1] = node end
     end
     for _, menu in ipairs(config.menus) do
         local visible = menu.apps == nil
         if not finder and data and data.app then
             for _, app in ipairs(menu.apps or {}) do if app == data.app then visible = true end end
         end
-        if visible and not names[menu.label] and not config.hidden[menu.label] then
+        if visible and not names[menu.label] and not config.hidden[menu.label] and
+                not AppMenu.isAppMenu(menu, data) then
             custom[#custom + 1] = menu
         end
     end

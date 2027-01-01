@@ -512,5 +512,63 @@ noctalia.readFile = origReadFile
 noctalia.json.decode = origDecode
 
 noctalia.state.get = origGet
+local desktop = require("./entries/desktop.luau")
+local finder = require("./entries/finder.luau")
+local raw = "desktop-config-test"
+local previousDecode = noctalia.json.decode
+local previousPluginDir = noctalia.pluginDir
+noctalia.pluginDir = function() return "/plugin" end
+cfg.desktop_customization = raw
+local definition = {
+    menus = {
+        { name = "Developer", items = {
+            { label = "Terminal", action = { type = "argv", value = {"terminal", "--title", "a; b"} } },
+            { separator = true },
+            { label = "Projects", items = {{ label = "Home", action = { type = "directory", value = "/home/tester" } }} },
+        }},
+        { name = "Editor only", apps = {"demo"}, items = {
+            { label = "Website", action = { type = "url", value = "https://example.org" } },
+        }},
+        { name = "File", items = {{ label = "Collision", action = { type = "argv", value = {"false"} } }} },
+    },
+    system = {{ label = "Monitor", action = { type = "application", value = "org.example.Monitor.desktop" } }},
+    hidden = {"Edit"}, placement = "before",
+    finderPreferences = {"file-manager", "--preferences"},
+}
+noctalia.json.decode = function(v) if v == raw then return definition end error("invalid JSON") end
+assert(desktop.validate({menus={{name="__logo__",items={}}}}) == nil)
+assert(desktop.validate({menus={{name="X",items={{label="Bad",action={type="argv",value="sh -c x"}}}}}}) == nil)
+assert(desktop.validate({menus={{name="X",items={{label="Bad",action={type="url",value="file:///tmp/x"}}}}}}) == nil)
+assert(desktop.validate({menus={{name="X",items={{label="Bad",action={type="directory",value="relative"}}}}}}) == nil)
+local tree = desktop.compose({{label="File"}, {label="Edit"}}, {app="demo"}, false)
+assert(#tree == 3 and tree[1].label == "Developer" and tree[2].label == "Editor only" and tree[3].label == "File")
+assert(#desktop.compose({{label="File"}}, {app="other"}, false) == 2)
+local action = tree[1].children[1]
+assert(desktop.isLocal(action) and desktop.command(action)[3] == "a; b")
+assert(not desktop.isLocal({label="Terminal",run={"terminal"}}))
+assert(desktop.command({label="Terminal",run={"terminal"}}) == nil)
+cfg.show_finder_go = true
+local f = finder.getMenus()
+assert(f[4].label == "Go" and desktop.command(f[4].children[2])[4] == "documents")
+assert(desktop.command(f[1].children[1])[3] == "file-manager")
+assert(desktop.command(f[1].children[5])[2] == "--preferences")
+cfg.app_indicator="name"
+cfg.max_menus=1
+set("finder",false)
+set("menu",snapshot(400,"gtk",{{label="File",children={leaf("Save","save")}}}))
+set("configRev",400)
+assert(byKey(widgetTree,"menu-1-Developer"))
+assert(table.concat(store.overflow,","):find("Editor only",1,true))
+local beforeRan, beforePost = #ran, #posted
+set("openMenu","Developer")
+panelEnv.onOpen({})
+click(panelTree,"Terminal")
+assert(#ran == beforeRan + 1 and ran[#ran][3] == "a; b" and #posted == beforePost)
+cfg.desktop_customization = "bad"
+assert(desktop.command(action) == nil)
+assert(#desktop.config().menus == 0)
+noctalia.json.decode = previousDecode
+noctalia.pluginDir = previousPluginDir
+print("desktop configuration, Finder scope, custom execution and overflow OK")
 assert(#errors==0,table.concat(errors,"; "))
 print("widget overflow, panel actions, session confirmation, stale rows and HUD guards OK")
