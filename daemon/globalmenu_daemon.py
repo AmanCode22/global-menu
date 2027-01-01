@@ -1169,8 +1169,9 @@ def strip_mnemonics(label):
 def accel_label(raw):
     """'<Ctrl><Shift>c' -> 'Ctrl+Shift+c': the accelerator as the panel
     and the HUD display it."""
-    out = re.sub(r'<([^<>]*)>', lambda m: m.group(1) + '+', str(raw or ''))
-    if out.endswith('+'):
+    raw_str = str(raw or '')
+    out = re.sub(r'<([^<>]*)>', lambda m: m.group(1) + '+', raw_str)
+    if raw_str.endswith('>') and out.endswith('+'):
         out = out[:-1]
     return out.replace('_', ' ')
 

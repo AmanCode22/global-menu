@@ -26,6 +26,7 @@ dbus_stub.Dictionary = None
 dbus_stub.Struct = None
 dbus_stub.UInt32 = None
 dbus_stub.String = None
+dbus_stub.Boolean = bool
 dbus_stub.ObjectPath = None
 dbus_stub.Interface = None
 sys.modules['dbus'] = dbus_stub
@@ -148,6 +149,9 @@ gmd._add_accel_labels(payload)
 assert kids[0]['accelLabel'] == 'Control+Shift+s', kids[0]
 assert 'accelLabel' not in kids[1]
 assert gmd.accel_label('<Primary>Page_Up') == 'Primary+Page Up'
+assert gmd.accel_label('<Control>+') == 'Control++'
+assert gmd.accel_label('<Control><Shift>+') == 'Control+Shift++'
+assert gmd.accel_label('<Control>') == 'Control'
 print('label cleanup + accelLabel OK')
 
 # --- wayland self-pipe drain must never block ------------------------------
@@ -817,6 +821,88 @@ assert index.response(dict(req, mode='browse', query=''))['rows'][0]['id'] == '\
 assert index.response(dict(req, mode='browse', query='File › save'))['rows'][0]['id'].endswith(':save')
 assert not index.response(dict(req, menuId=41))['ok']
 assert not index.response(dict(req, windowId=8))['ok']
+# Command-palette ranking: exact, prefix, path, abbreviations and chords.
+palette = HudIndex('demo', 'fallback', 7, 42, [
+    {'label': 'File', 'children': [
+        {'label': 'Save As', 'key': 'save-as', 'accelLabel': 'Ctrl+Shift+S'},
+        {'label': 'Save', 'key': 'save', 'accelLabel': 'Ctrl+S'},
+        {'label': 'New Tab', 'key': 'new-tab', 'accelLabel': 'Ctrl+T'},
+        {'label': 'Developer Tools', 'key': 'devtools'},
+        {'label': 'Restart', 'key': 'Session  »  Restart'},
+        {'label': 'Disabled Command', 'key': 'disabled', 'enabled': False},
+    ]},
+    {'label': 'Edit', 'children': [
+        {'label': 'Save Selection', 'key': 'selection'},
+        {'label': 'Café', 'key': 'cafe'},
+        {'label': 'Zoom In', 'key': 'zoom-in', 'accelLabel': 'Ctrl++'},
+        {'label': 'Double  Space', 'key': 'double-space'},
+        {'label': 'Network Tools', 'key': 'network-tools'},
+        {'label': 'New Template', 'key': 'new-template'},
+    ]},
+])
+
+def palette_keys(query, mode='search'):
+    return [row['id'].split(':', 4)[-1] for row in
+            palette.response(dict(req, query=query, mode=mode))['rows']]
+
+assert palette_keys('save')[:3] == ['save', 'save-as', 'selection']
+assert palette_keys('  SAVE   AS ') == ['save-as']
+assert palette_keys('file save') == ['save-as', 'save']
+assert palette_keys('sv') == []
+assert palette_keys('sve')[:2] == ['save', 'save-as']
+assert palette_keys('nt') == ['new-tab', 'new-template', 'network-tools']
+assert palette_keys('nwtb') == ['new-tab']
+assert palette_keys('dt') == ['devtools']
+assert palette_keys('file dt') == ['devtools']
+assert palette_keys('Ctrl + Shift + S') == ['save-as']
+assert palette_keys('ctrl+s') == ['save']
+assert palette_keys('CAFÉ') == ['cafe']
+assert palette_keys('CAFE\u0301') == ['cafe']
+assert palette_keys('double space') == ['double-space']
+assert palette_keys('shift + CONTROL + s') == ['save-as']
+assert palette_keys('Control + +') == ['zoom-in']
+plus_idx = HudIndex('demo', 'gtk', 7, 42, [{'label': 'View', 'children': [
+    {'label': 'Zoom In', 'key': 'zoom-in', 'accelLabel': gmd.accel_label('<Control>+')}]}])
+assert plus_idx.response(dict(req, query='Ctrl++'))['rows'][0]['id'].endswith(':zoom-in')
+assert palette_keys('ctrl+ctrl+s') == []
+assert palette_keys('File › Save') == ['save-as', 'save']
+assert palette_keys('Missing › Save', 'browse') == []
+assert palette_keys('File › Save', 'browse') == ['save', 'save-as']
+assert palette_keys('Edit › Save', 'browse') == ['selection']
+assert len(palette.spans) == 3
+# Realistic larger-menu collisions: prefer whole path words and exact
+# initials over accidental substrings, even if the latter come first.
+collisions = HudIndex('demo', 'gtk', 7, 42, [
+    {'label': 'Edit', 'children': [
+        {'label': 'Save Profile 161', 'key': 'profile'},
+        {'label': 'Open Document 0', 'key': 'document'},
+    ]},
+    {'label': 'File', 'children': [
+        {'label': 'New Tab', 'key': 'tab'},
+        {'label': 'Save', 'key': 'save'},
+    ]},
+])
+assert collisions.response(dict(req, query='file save'))['rows'][0]['id'].endswith(':save')
+assert collisions.response(dict(req, query='nt'))['rows'][0]['id'].endswith(':tab')
+assert collisions.response(dict(req, query='open doc'))['rows'][0]['id'].endswith(':document')
+# Repeated submenus reuse the immutable leaf index, including the result cap.
+before = palette.items
+for _ in range(10):
+    assert palette_keys('File › nt', 'browse') == ['new-tab']
+assert palette.items is before
+duplicate = HudIndex('demo', 'gtk', 7, 42, [
+    {'label': 'File', 'children': [{'label': 'Open', 'key': 'open-a'}]},
+    {'label': 'File', 'children': [{'label': 'Open', 'key': 'open-b'}]},
+])
+assert duplicate.response(dict(req, mode='browse', query='File › open'))['rows'] == []
+assert palette_keys('File › nt', 'browse') == ['new-tab']
+assert palette_keys('Edit › nt', 'browse') == ['new-template', 'network-tools']
+assert palette_keys('restart') == []
+assert palette_keys('disabled') == []
+assert palette_keys('zzzz') == []
+assert not palette.response(dict(req, query='a' * 2049))['ok']
+assert len(index.response(dict(req, query=''))['rows']) == 80
+
 print('daemon HUD search index OK')
 
 # --- failed synthesized keystrokes surface their actual error ---------------
@@ -1046,5 +1132,27 @@ try:
 finally:
     resolver.dbus = original_dbus
 print('GTK probe OK: hyphenated app id, invalid object path')
+
+# GtkMenuReader._apply_action must look up groups by bare prefix ('app'),
+# not 'app.', so disabled items stay excluded and checkmarks appear.
+from menureader import GtkMenuReader
+from menu_item import DbusGtkMenuItem
+gtk_reader = GtkMenuReader.__new__(GtkMenuReader)
+gtk_reader.app_path = '/org/example/App'
+gtk_reader.win_path = None
+gtk_reader.menubar_path = None
+gtk_reader.action_groups = {
+    'app': {
+        'disabled': (False, []),
+        'checked': (True, [True]),
+    },
+}
+disabled_item = DbusGtkMenuItem({'label': 'Disabled', 'action': 'app.disabled'}, ['File'])
+checked_item = DbusGtkMenuItem({'label': 'Sidebar', 'action': 'app.checked'}, ['View'])
+gtk_reader._apply_action(disabled_item)
+gtk_reader._apply_action(checked_item)
+assert disabled_item.enabled is False, disabled_item.enabled
+assert checked_item.enabled is True and checked_item.toggle_type == 'checkmark' and checked_item.toggle_state is True
+print('GTK action state lookup OK: disabled excluded, checkmark preserved')
 
 print('ALL DAEMON TESTS PASSED')
