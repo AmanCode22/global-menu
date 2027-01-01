@@ -34,6 +34,9 @@ MAX_BACKUP_BYTES = MAX_DESKTOP_BYTES * 3
 
 # Exact flag permitted for Chromium/Electron desktop-entry overrides.
 CHROMIUM_A11Y_FLAG = '--force-renderer-accessibility'
+# Narrow D-Bus talk permission required by Chromium/Electron Flatpaks to query
+# org.a11y.Status alongside the filtered /run/flatpak/at-spi-bus proxy.
+FLATPAK_A11Y_TALK = '--talk-name=org.a11y.Bus'
 
 # Explicitly forbidden flags/permissions: never introduced by setup.
 FORBIDDEN_FLAGS = frozenset({
@@ -865,6 +868,9 @@ def _flatpak_run_app_index(tokens, env=None):
         token = tokens[index]
         if not token.startswith('-'):
             return index if _safe_flatpak_id(token) else None
+        if token == FLATPAK_A11Y_TALK:
+            index += 1
+            continue
         option = token.split('=', 1)[0]
         if '=' in token:
             if option not in takes_value:
@@ -929,6 +935,7 @@ def _inject_flatpak_accessibility(line, app_id, *, enable_bus, renderer, env):
         raise ValueError('malformed_exec')
     changes = []
     prefix = tokens[2:index]
+    prefix_inserts = []
     if enable_bus:
         for pos in range(2, index):
             if tokens[pos] == '--no-a11y-bus':
@@ -937,8 +944,12 @@ def _inject_flatpak_accessibility(line, app_id, *, enable_bus, renderer, env):
                     raise ValueError('malformed_exec')
                 changes.append((start, end, '--a11y-bus'))
         if '--a11y-bus' not in prefix and '--no-a11y-bus' not in prefix:
-            start = spans[index][0]
-            changes.append((start, start, '--a11y-bus '))
+            prefix_inserts.append('--a11y-bus')
+    if renderer and FLATPAK_A11Y_TALK not in prefix:
+        prefix_inserts.append(FLATPAK_A11Y_TALK)
+    if prefix_inserts:
+        start = spans[index][0]
+        changes.append((start, start, ' '.join(prefix_inserts) + ' '))
     tail = tokens[index + 1:]
     if '--' in tail:
         tail = tail[:tail.index('--')]

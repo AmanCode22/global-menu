@@ -59,8 +59,8 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             rewritten, changed = cs.rewrite_flatpak_desktop_entry(
                 raw, app_id, enable_bus=True, renderer=True)
             self.assertTrue(changed)
-            self.assertIn(b'--file-forwarding --a11y-bus org.example.App '
-                          b'--force-renderer-accessibility @@u %U @@', rewritten)
+            self.assertIn(b'--file-forwarding --a11y-bus --talk-name=org.a11y.Bus '
+                          b'org.example.App --force-renderer-accessibility @@u %U @@', rewritten)
             self.assertIn(b'--command=helper --a11y-bus org.example.App %U', rewritten)
             again, changed = cs.rewrite_flatpak_desktop_entry(
                 rewritten, app_id, enable_bus=True, renderer=True)
@@ -114,7 +114,8 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
                 applied = cs.apply_setup(data_dir, target, env=env, proc=proc)
                 self.assertTrue(applied['ok'], applied)
                 override = user_data / 'applications' / source.name
-                self.assertIn(b'--a11y-bus org.example.App --force-renderer-accessibility',
+                self.assertIn(b'--a11y-bus --talk-name=org.a11y.Bus org.example.App '
+                              b'--force-renderer-accessibility',
                               override.read_bytes())
                 self.assertFalse((user_data / 'flatpak').exists())
                 self.assertEqual(source.read_bytes(), raw)
@@ -698,6 +699,15 @@ class Phase8B1CompatSetupTests(unittest.TestCase):
             mock_obj.Set.assert_called_once()
             self.assertEqual(mock_obj.Set.call_args.args[:2], ('org.a11y.Status', 'IsEnabled'))
             self.assertEqual(mock_obj.Set.call_args.kwargs.get('signature'), 'ssv')
+
+    def test_flatpak_rejects_arbitrary_talk_name(self):
+        with patch.object(cs.shutil, 'which', return_value='/usr/bin/flatpak'):
+            self.assertIsNone(cs._flatpak_run_app_index([
+                '/usr/bin/flatpak', 'run', '--talk-name=*', 'org.example.App']))
+            self.assertIsNone(cs._flatpak_run_app_index([
+                '/usr/bin/flatpak', 'run', '--talk-name=org.freedesktop.Flatpak', 'org.example.App']))
+            self.assertEqual(cs._flatpak_run_app_index([
+                '/usr/bin/flatpak', 'run', '--talk-name=org.a11y.Bus', 'org.example.App']), 3)
 
     def test_detect_toolkit_space_joined_argv0_and_double_dash(self):
         with tempfile.TemporaryDirectory() as tmp:
