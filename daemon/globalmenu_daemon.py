@@ -1444,6 +1444,11 @@ class GlobalMenuDaemon(object):
             self.resolve()
             return True
         elif cmd == 'window':
+            # Direct bar controls are additionally bound to the published revision.
+            direct_revision = request.get('menuId') if 'menuId' in request else None
+            if 'menuId' in request and (type(direct_revision) is not int or
+                                       direct_revision != self.out.tree_seq):
+                return False
             if self.wayland is None or not self.wayland.has_toplevels():
                 return False
             action = request.get('action', '')
@@ -1462,6 +1467,8 @@ class GlobalMenuDaemon(object):
                 if token != self.generation or window is not self.window:
                     return False
                 try:
+                    if direct_revision is not None:
+                        require(direct_revision == self.out.tree_seq, 'stale_menu')
                     self._guard(token, target)
                     self._authorize_reconciled(OperationKind.WINDOW_MANAGEMENT, action)
                     if action in ('minimize', 'maximize'):

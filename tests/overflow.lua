@@ -1,6 +1,10 @@
 -- Load the real widget, panel and HUD in isolated environments.
 local state, watchers, config, bar, popup, request = {port=123,token="test"}, {}, {}, nil,nil,nil
 config.logo_icon = ""
+-- Retain the original appearance mode for historical overflow assertions.
+config.app_indicator = "name"
+config.show_fallback_window = true
+config.show_fallback_session = true
 state.features = {toplevels=true, fullscreen=true}
 state.window = {}
 local vertical, width, height = false, 1000, 252

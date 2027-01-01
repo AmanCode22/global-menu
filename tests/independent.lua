@@ -77,7 +77,8 @@ assert(not sm.isFallbackPower("Session  »  Restart", "gtk"))
 print("menu composition, fallback deduplication and confirmation models OK")
 
 local store, watchers = {}, {}
-local cfg = {max_menus=1,bar_max_width=1000,show_app_name=true,highlight_style="solid"}
+local cfg = {max_menus=1,bar_max_width=1000,show_app_name=true,highlight_style="solid",
+    app_indicator="name",show_fallback_window=true,show_fallback_session=true}
 local posted, ran, errors = {}, {}, {}
 local clock = 20000
 local widgetTree, panelTree, panelEnv
@@ -156,7 +157,7 @@ store.menu = snapshot(8,"gtk",{
     {label="Help",children={leaf("About","about")}},
     {label="",appMenu=true,children={leaf("Preferences","prefs")}},
 })
-store.features={toplevels=true,fullscreen=true}
+store.features={toplevels=true,fullscreen=true,windowControlsSupported=true}
 store.window={}
 store.openMenu="__app__"
 store.port=12345
@@ -224,6 +225,43 @@ assert(#posted==2,"stale row may not dispatch")
 set("openMenu","Missing")
 assert(not hasText(panelTree,"Open"),"missing selection must not fall back to File")
 panelEnv.onClose()
+
+-- Test the new appearance defaults and direct bar controls, restoring the
+-- original fixture settings and posted-command count afterward.
+local priorMenu, priorFeatures = store.menu, store.features
+cfg.show_fallback_window=false
+cfg.show_fallback_session=false
+cfg.app_indicator="icon"
+cfg.show_window_buttons=true
+cfg.window_button_minimize=true
+set("features",{toplevels=true,windowControlsSupported=true,fullscreen=true})
+local generated=snapshot(90,"fallback",{
+    {label="Window",key="Window",children={leaf("Minimize","Window  »  Minimize")}},
+    {label="Session",key="Session",children={leaf("Lock Screen","Session  »  Lock Screen")}},
+})
+set("menu",generated)
+set("configRev",101)
+assert(not byKey(widgetTree,"menu-1-Window"))
+assert(not byKey(widgetTree,"window-minimize"))
+assert(byKey(widgetTree,"app-name") and byKey(widgetTree,"window-maximize"))
+local directClose=assert(byKey(widgetTree,"window-close")).props.onClick
+set("menu",snapshot(91,"gtk",source))
+local countBefore=#posted
+directClose()
+assert(#posted==countBefore,"stale direct control rejected")
+assert(byKey(widgetTree,"window-close")).props.onClick()
+assert(#posted==countBefore+1 and posted[#posted].action=="close"
+    and posted[#posted].menuId==91 and posted[#posted].windowId==23)
+table.remove(posted)
+set("features",{toplevels=true,windowControlsSupported=false})
+assert(not byKey(widgetTree,"window-close"))
+cfg.show_window_buttons=false
+cfg.show_fallback_window=true
+cfg.show_fallback_session=true
+cfg.app_indicator="name"
+set("menu",priorMenu)
+set("features",priorFeatures)
+set("configRev",102)
 
 -- A system action is inert until a distinct confirmation row is clicked.
 assert(byKey(widgetTree,"logo")).props.onClick()

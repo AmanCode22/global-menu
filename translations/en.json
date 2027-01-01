@@ -42,8 +42,8 @@
       "label": "Shortcut menus"
     },
     "show_app_name": {
-      "description": "Show the focused application's name in front of its menus.",
-      "label": "Show application name"
+      "label": "Show application indicator",
+      "description": "Master visibility switch for the focused application indicator."
     },
     "available_menus_only": {
       "label": "Available menus only",
@@ -64,6 +64,52 @@
     "menu_spacing": {
       "label": "Menu spacing",
       "description": "Space in px between the app name and each menu label."
+    },
+    "app_indicator": {
+      "label": "Application indicator",
+      "description": "Choose how the focused application appears in the bar.",
+      "option": {
+        "icon": "Icon only",
+        "name": "Name only",
+        "both": "Icon and name",
+        "hidden": "Hidden"
+      }
+    },
+    "app_indicator_tooltip": {
+      "label": "Application tooltip",
+      "description": "Show the application or window title when hovering over the indicator."
+    },
+    "app_icon_size": {
+      "label": "Application icon size",
+      "description": "Application icon size in logical pixels."
+    },
+    "show_fallback_window": {
+      "label": "Show generated Window menu",
+      "description": "Show plugin-generated window controls; native application Window menus are always preserved."
+    },
+    "show_fallback_session": {
+      "label": "Show fallback Session menu",
+      "description": "Show the generated Session menu when the application has no native menu."
+    },
+    "show_window_buttons": {
+      "label": "Show window control buttons",
+      "description": "Show compact controls for the focused window when supported."
+    },
+    "window_button_maximize": {
+      "label": "Maximize / Restore button",
+      "description": "Include Maximize / Restore in the window controls."
+    },
+    "window_button_close": {
+      "label": "Close button",
+      "description": "Include Close Window in the window controls."
+    },
+    "window_buttons_position": {
+      "label": "Window controls position",
+      "description": "Place window controls before or after menu labels.",
+      "option": {
+        "before": "Before menus",
+        "after": "After menus"
+      }
     }
   }
 }

@@ -389,6 +389,11 @@ status = raw_request('GET', '/health',
                      [('Host', '127.0.0.1:%d' % port),
                       ('X-GlobalMenu-Token', daemon.token)])
 assert ' 200 ' in status, status
+# Direct bar requests reject stale or invalid revisions before using a compositor.
+direct = object.__new__(gmd.GlobalMenuDaemon)
+direct.out = types.SimpleNamespace(tree_seq=42)
+assert direct.handle_command({'cmd': 'window', 'action': 'close', 'menuId': 41}) is False
+assert direct.handle_command({'cmd': 'window', 'action': 'maximize', 'menuId': True}) is False
 from hudsearch import HudIndex
 index = HudIndex('demo', 'atspi', 7, 42, [
     {'label': 'File', 'children': [

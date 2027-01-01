@@ -64,7 +64,8 @@ widget to your bar. The widget appears only when a window is focused.
   *Maximize*, *Fullscreen* (with live checkmarks), a *Resize* group
   (*Restore Size*, *Maximize*, *Fullscreen*) and *Quit \<app\>* — which
   activates the application's own Quit item when it exports one, and
-  otherwise closes every window of the app.
+  otherwise offers a single-window Close Window action.
+- Plugin-generated **Window** and **Session** menus are hidden by default; native application menus remain visible. Enable either generated menu or compact Maximize/Restore and Close Window buttons in settings. The controls use compositor capability and focused-window authorization checks.
 - Inside the popup: `Up`/`Down` move the selection and keep it visible,
   `Right` enters a submenu, `Left` or `Backspace` goes back, and `Return`
   activates. The About view's back row and the same keys return to the app menu.
@@ -155,7 +156,15 @@ plugin row); the two widget settings are edited where the widget is added.
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `show_app_name` | `bool` | `true` | Show the focused app's name in front of its menus. |
+| `show_app_name` | `bool` | `true` | Master visibility switch for the application indicator. |
+| `app_indicator` | `select` | `icon` | Icon, name, both or hidden. |
+| `app_indicator_tooltip` | `bool` | `true` | Show the application/window title on hover. |
+| `app_icon_size` | `int` | `16` | Application icon size in logical px (12–32). |
+| `show_fallback_window` | `bool` | `false` | Show plugin-generated Window menus and controls, without hiding native menus. |
+| `show_fallback_session` | `bool` | `false` | Show the generated Session menu. |
+| `show_window_buttons` | `bool` | `false` | Show compact window controls. |
+| `window_button_maximize`, `window_button_close` | `bool` | `true` | Individual button visibility when controls are enabled. |
+| `window_buttons_position` | `select` | `after` | Place controls before or after the menu labels. |
 | `hover_navigation` | `bool` | `true` | Switch top-level menus and select rows by hovering; submenus still require click or `Right`. |
 | `shortcut_menus` | `bool` | `true` | Curated menus for apps that export none; clicks activate GTK actions or send keystrokes (`wtype`). |
 | `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
