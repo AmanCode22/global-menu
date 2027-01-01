@@ -383,7 +383,9 @@ local function buildLogoMenu()
         recentRoot = { label = "Recent Items", glyph = "history", children = {{ label = "Open to load recent documents", enabled = false }} }
         table.insert(items, 4, recentRoot)
     end
-    local extra = Desktop.config().system
+    local desktopConfig = Desktop.config()
+    local extra = desktopConfig.system
+    for i = #desktopConfig.tools, 1, -1 do table.insert(items, 4, desktopConfig.tools[i]) end
     if noctalia.getConfig("system_file_manager") == true then
         table.insert(items, 4, Desktop.row("File Manager", "folder", "file-manager"))
     end
@@ -582,6 +584,7 @@ local function activate(item, index)
         if postCommand(item.action, item.label) then panel.close() end
         return
     end
+    if mode == MODE_FINDER or mode == MODE_LOGO or mode == MODE_OVERFLOW or noctalia.state.get("finder") == true then return end
     if postCommand({ cmd = "activate", key = item.key or item.label or "" },
                    item.label) then panel.close() end
 end

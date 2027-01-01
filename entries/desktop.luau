@@ -36,10 +36,15 @@ function M.command(row)
     local spec = owned[row]
     if not spec then return nil end
     if spec.raw ~= noctalia.getConfig("desktop_customization") then return nil end
+    if spec.kind == "recent-document" and noctalia.getConfig("show_recent_items") ~= true then return nil end
     if spec.kind == "argv" then return argv(spec.value) end
     local out = { "python3", noctalia.pluginDir() .. "/daemon/desktop_actions.py", spec.kind }
     if spec.value then out[#out + 1] = spec.value end
     return out
+end
+local function hasItems(rows)
+    for _, row in ipairs(rows) do if row.separator ~= true and row.enabled ~= false then return true end end
+    return false
 end
 local function parseRows(list, depth, budget)
     if depth > 4 or not array(list, 48) then return nil end
@@ -58,7 +63,7 @@ local function parseRows(list, depth, budget)
                 if item.action ~= nil then return nil end
                 local children = parseRows(item.items, depth + 1, budget)
                 if children == nil then return nil end
-                row = { label = item.label, glyph = glyph, children = children, enabled = #children > 0 }
+                row = { label = item.label, glyph = glyph, children = children, enabled = hasItems(children) }
             else
                 local a = item.action
                 if type(a) ~= "table" then return nil end
@@ -96,12 +101,34 @@ function M.validate(value)
             if not array(apps, 32) then return nil end
             for _, app in ipairs(apps) do if not text(app, 255) then return nil end end
         end
-        if menu.enabled ~= false and #rows > 0 then
-            menus[#menus + 1] = { label = menu.name, children = rows, apps = apps, enabled = true }
+        if menu.icon ~= nil and (not text(menu.icon, 80) or not menu.icon:match("^[%w_-]+$")) then return nil end
+        if menu.enabled ~= false and hasItems(rows) then
+            menus[#menus + 1] = { label = menu.name, children = rows, apps = apps, glyph = menu.icon, enabled = true }
         end
     end
     local system = parseRows(value.system or {}, 1, budget)
     if system == nil then return nil end
+    local tools = {}
+    local definitions = {
+        {"launcher", "Application Launcher", "apps"},
+        {"terminal", "Terminal", "terminal"},
+        {"monitor", "System Monitor", "activity"},
+        {"softwareCenter", "Software Center", "shopping-bag"},
+    }
+    if value.systemTools ~= nil then
+        if type(value.systemTools) ~= "table" then return nil end
+        local known = {}
+        for _, def in ipairs(definitions) do
+            known[def[1]] = true
+            local action = value.systemTools[def[1]]
+            if action ~= nil then
+                local rows = parseRows({{label = def[2], icon = def[3], action = action}}, 1, budget)
+                if not rows or not rows[1] then return nil end
+                tools[#tools + 1] = rows[1]
+            end
+        end
+        for key in pairs(value.systemTools) do if not known[key] then return nil end end
+    end
     for _, name in ipairs(value.hidden or {}) do
         if not text(name, 120) then return nil end
         hidden[name] = true
@@ -117,11 +144,11 @@ function M.validate(value)
         preferences = argv(value.finderPreferences)
         if not preferences then return nil end
     end
-    return { menus = menus, system = system, hidden = hidden, placement = placement,
+    return { menus = menus, system = system, tools = tools, hidden = hidden, placement = placement,
         newWindow = newWindow, preferences = preferences }
 end
 local lastRaw, lastConfig
-local empty = { menus = {}, system = {}, hidden = {}, placement = "after" }
+local empty = { menus = {}, system = {}, tools = {}, hidden = {}, placement = "after" }
 function M.config()
     local raw = noctalia.getConfig("desktop_customization")
     if raw == lastRaw then return lastConfig or empty end
@@ -131,6 +158,12 @@ function M.config()
         if ok then lastConfig = M.validate(decoded) end
     end
     return lastConfig or empty
+end
+function M.menuGlyph(node)
+    for _, menu in ipairs(M.config().menus) do
+        if node == menu then return menu.glyph end
+    end
+    return nil
 end
 function M.name()
     local name = noctalia.getConfig("desktop_name")

@@ -124,18 +124,23 @@ local function publishAppearanceConfig()
     end
 end
 
+local customGlyphs = {}
 local function visibleMenus()
+    customGlyphs = {}
     -- the decorative Finder menus stay even with "Available menus only" on
     local tree = finderShown and Finder.getMenus()
             or MenuTree.forApp(data, noctalia.state.get("features"),
                                noctalia.state.get("window"),
                                noctalia.getConfig("available_menus_only") == true,
                                appearanceOpts())
-    tree = Desktop.compose(tree, data, finderShown)
+    tree = Desktop.compose(tree, finderShown and {} or data, finderShown)
     if tree == nil then return {} end
     if finderShown then
         local labels = {}
-        for _, node in ipairs(tree) do labels[#labels + 1] = node.label end
+        for _, node in ipairs(tree) do
+            labels[#labels + 1] = node.label
+            customGlyphs[node.label] = Desktop.menuGlyph(node)
+        end
         return labels
     end
     local labels = {}
@@ -146,7 +151,10 @@ local function visibleMenus()
         if type(node) == "table" and node.separator ~= true and
                 not (mergeAppMenu and AppMenu.isAppMenu(node, data)) then
             local label = AppMenu.displayLabel(node, data)
-            if label ~= "" then table.insert(labels, label) end
+            if label ~= "" then
+                table.insert(labels, label)
+                customGlyphs[label] = Desktop.menuGlyph(node)
+            end
         end
     end
     return labels
@@ -346,11 +354,15 @@ local function layoutLabels()
     used = used + #windowButtons() * (2 * PILL_PAD_H + 14 + pillGap())
     local visible, overflow = {}, {}
     local total = used
-    for _, label in ipairs(menus) do total = total + pillWidth(label, false) + pillGap() end
+    local function labelWidth(label)
+        local iconWidth = customGlyphs[label] and noctalia.getConfig("show_menu_icons") ~= false and 18 or 0
+        return pillWidth(label, false) + pillGap() + iconWidth
+    end
+    for _, label in ipairs(menus) do total = total + labelWidth(label) end
     local needsOverflow = total > budget or (cap > 0 and #menus > cap)
     if needsOverflow then used = used + 2 * PILL_PAD_H + 14 + pillGap() end
     for index, label in ipairs(menus) do
-        local width = pillWidth(label, false) + pillGap()
+        local width = labelWidth(label)
         if (cap > 0 and #visible >= cap) or used + width > budget then
             for tail = index, #menus do overflow[#overflow + 1] = menus[tail] end
             break
@@ -594,10 +606,14 @@ local function render()
     for index, label in ipairs(visible) do
         local active = panelOpen and openMenu == label
         local key = "menu-" .. tostring(index) .. "-" .. label
-        table.insert(children, pill(key, function() onMenuClick(label) end, label,
-                ui.label({ text = label,
-                           color = active and litForeground() or "on_surface" }),
-                active, label))
+        local color = active and litForeground() or "on_surface"
+        local mark = ui.label({ text = label, color = color })
+        if customGlyphs[label] and noctalia.getConfig("show_menu_icons") ~= false then
+            local layout = barWidget.isVertical() and ui.column or ui.row
+            mark = layout({ gap = 4, align = "center" }, {
+                ui.glyph({ name = customGlyphs[label], size = 14, color = color }), mark })
+        end
+        table.insert(children, pill(key, function() onMenuClick(label) end, label, mark, active, label))
     end
 
     if #overflow > 0 then
