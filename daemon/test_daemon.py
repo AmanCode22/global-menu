@@ -1181,4 +1181,23 @@ with TemporaryDirectory() as folder:
     assert desktop_dispatch('url', 'https://example.org', fake_gio, fake_glib)
     assert not desktop_dispatch('unknown', 'echo x', fake_gio, fake_glib)
 print('Desktop action isolation and typed dispatch OK')
+from recent_documents import parse as parse_recent, safe_document, MAX_BYTES
+from xml.sax.saxutils import quoteattr
+with TemporaryDirectory() as folder:
+    doc = Path(folder) / 'test document.txt'
+    doc.write_text('test')
+    launcher = Path(folder) / 'not-a-document.desktop'
+    launcher.write_text('[Desktop Entry]')
+    xml = ('<xbel><bookmark href=' + quoteattr(doc.as_uri()) + ' modified="2025-01-01T00:00:00Z"/>'
+           '<bookmark href=' + quoteattr(launcher.as_uri()) + '/>'
+           '<bookmark href="https://example.org"/>'
+           '<bookmark href=' + quoteattr(doc.as_uri()) + '/></xbel>').encode()
+    assert parse_recent(xml, 10) == [{'label': doc.name, 'uri': doc.as_uri()}]
+    assert not safe_document(launcher.as_uri())
+    doc.chmod(0o755)
+    assert not parse_recent(xml, 10)
+    assert not parse_recent(b'<!DOCTYPE xbel [<!ENTITY a "x">]><xbel/>', 10)
+    assert not parse_recent(b'x' * (MAX_BYTES + 1), 10)
+    assert not parse_recent(b'<broken', 10)
+print('Recent documents: bounds, duplicate suppression and executable rejection OK')
 print('ALL DAEMON TESTS PASSED')

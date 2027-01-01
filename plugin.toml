@@ -183,6 +183,22 @@ label_key = "settings.system_file_manager.label"
 description_key = "settings.system_file_manager.description"
 default = false
 
+[[setting]]
+key = "show_recent_items"
+type = "bool"
+label_key = "settings.show_recent_items.label"
+description_key = "settings.show_recent_items.description"
+default = false
+
+[[setting]]
+key = "recent_items_limit"
+type = "int"
+label_key = "settings.recent_items_limit.label"
+description_key = "settings.recent_items_limit.description"
+default = 10
+min = 1
+max = 30
+
 [[widget]]
 id    = "menubar"
 entry = "entries/widget.luau"

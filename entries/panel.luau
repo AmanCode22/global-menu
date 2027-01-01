@@ -43,6 +43,7 @@ local depthLabels = {}    -- breadcrumb labels for the nav stack
 local selIndex = 0        -- keyboard selection; 0 = none, so menus open unhighlighted like macOS
 local hoverIndex = nil    -- pointer-hovered item within the visible items
 local specialRoot = nil   -- synthetic item list for app/overflow/Finder/logo
+local recentRoot = nil
 local lastWheelSequence = tonumber(noctalia.state.get("menuScrollSequence")) or 0
 
 -- defined near the bottom; activate() and view callbacks below call it
@@ -377,6 +378,11 @@ local function buildLogoMenu()
         { label = "Lock Screen", glyph = "lock", run = session("lock") },
         SessionMenu.confirm({ label = logOut, glyph = "user", run = session("logout") }),
     }
+    recentRoot = nil
+    if noctalia.getConfig("show_recent_items") == true then
+        recentRoot = { label = "Recent Items", glyph = "history", children = {{ label = "Open to load recent documents", enabled = false }} }
+        table.insert(items, 4, recentRoot)
+    end
     local extra = Desktop.config().system
     if noctalia.getConfig("system_file_manager") == true then
         table.insert(items, 4, Desktop.row("File Manager", "folder", "file-manager"))
@@ -475,6 +481,44 @@ end
 
 -- ------------------------------------------------------------- activation
 
+local function loadRecent(item)
+    local path = table.concat(nav or {}, ".")
+    local configRev = noctalia.state.get("configRev")
+    local limit = math.max(1, math.min(30, math.floor(tonumber(noctalia.getConfig("recent_items_limit")) or 10)))
+    item.children = {{ label = "Loading recent documents...", enabled = false }}
+    local function current()
+        return recentRoot == item and mode == MODE_LOGO and noctalia.state.get("panelOpen") == true
+            and noctalia.getConfig("show_recent_items") == true
+            and noctalia.state.get("configRev") == configRev
+            and table.concat(nav or {}, ".") == path
+    end
+    local started = noctalia.runAsync({ "python3", noctalia.pluginDir() .. "/daemon/recent_documents.py", tostring(limit) }, function(result)
+        if not current() then return end
+        local rows = {}
+        if result and result.exitCode == 0 and type(result.stdout) == "string" and #result.stdout <= 200000 then
+            local ok, decoded = pcall(noctalia.json.decode, result.stdout)
+            if ok and type(decoded) == "table" then
+                for i = 1, math.min(limit, #decoded) do
+                    local record = decoded[i]
+                    if type(record) == "table" and type(record.label) == "string" and #record.label <= 400
+                            and not record.label:find("[%c]") and type(record.uri) == "string"
+                            and #record.uri <= 4096 and record.uri:match("^file:///") then
+                        rows[#rows + 1] = Desktop.row(record.label, "file", "recent-document", record.uri)
+                    end
+                end
+            end
+        end
+        if #rows == 0 then rows[1] = { label = "No available recent documents", enabled = false } end
+        item.children = rows
+        selIndex = 0
+        hoverIndex = nil
+        render()
+    end)
+    if not started and current() then
+        item.children = {{ label = "Recent documents unavailable", enabled = false }}
+    end
+end
+
 local function activate(item, index)
     if item == nil or item.separator == true or item.enabled == false then return end
     selIndex = index
@@ -485,6 +529,7 @@ local function activate(item, index)
         table.insert(depthLabels, item.label or "")
         selIndex = 0
         hoverIndex = nil
+        if item == recentRoot then loadRecent(item) end
         render()
         return
     end
@@ -514,7 +559,12 @@ local function activate(item, index)
     end
     if Desktop.isLocal(item) then
         local ok, command = pcall(Desktop.command, item)
-        if ok and command and noctalia.runAsync(command) then panel.close()
+        local started = ok and command and noctalia.runAsync(command, function(result)
+            if result and result.exitCode ~= 0 then
+                noctalia.notifyError("Global Menu", "Desktop action could not be completed.")
+            end
+        end)
+        if started then panel.close()
         else noctalia.notifyError("Global Menu", "Desktop action could not be started.") end
         return
     end
@@ -1259,6 +1309,8 @@ function onClose()
     depthLabels = {}
     hoverIndex = nil
     data = nil
+    recentRoot = nil
+    specialRoot = nil
     popElapsed = nil
     panel.setNeedsFrameTick(false)
 end

@@ -31,12 +31,13 @@ function M.appMenu()
     for _, row in ipairs(go()) do out[#out + 1] = row end
     return out
 end
-local cached, cachedGo, cachedConfig
+local cached, cachedGo, cachedConfig, cachedRaw
 function M.getMenus()
     local showGo = noctalia.getConfig("show_finder_go") == true
     local config = Desktop.config()
-    if cached and cachedGo == showGo and cachedConfig == config then return cached end
-    cachedGo, cachedConfig = showGo, config
+    local raw = noctalia.getConfig("desktop_customization")
+    if cached and cachedGo == showGo and cachedConfig == config and cachedRaw == raw then return cached end
+    cachedGo, cachedConfig, cachedRaw = showGo, config, raw
     cached = {
         menu("File", { newWindow("New Window"), disabled("New Folder"), disabled("New Tab"),
             { separator = true }, preferences() }),

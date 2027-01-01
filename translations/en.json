@@ -126,6 +126,14 @@
     "system_file_manager": {
       "label": "System menu File Manager",
       "description": "Show a launcher for the default file manager."
+    },
+    "show_recent_items": {
+      "label": "Recent documents",
+      "description": "Opt in to reading the local freedesktop recent-document list when opening Recent Items. No usage tracking."
+    },
+    "recent_items_limit": {
+      "label": "Recent document limit",
+      "description": "Maximum recent documents displayed (1–30)."
     }
   }
 }

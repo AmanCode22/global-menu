@@ -26,6 +26,10 @@ def dispatch(action, value, gio, glib):
                     gio.AppInfo.launch_default_for_uri(path.as_uri(), None))
     if action == "trash":
         return bool(gio.AppInfo.launch_default_for_uri("trash:///", None))
+    if action == "recent-document":
+        from recent_documents import safe_document
+        path = safe_document(value)
+        return bool(path and gio.AppInfo.launch_default_for_uri(path.as_uri(), None))
     if action == "url":
         from urllib.parse import urlsplit
         parsed = urlsplit(value)
