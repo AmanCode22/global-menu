@@ -405,6 +405,19 @@ local function onLine(line)
     end
 end
 
+local function publishAppearanceConfig()
+    local nextWindow = noctalia.getConfig("show_fallback_window") == true
+    local nextSession = noctalia.getConfig("show_fallback_session") == true
+    local cur = noctalia.state.get("appearanceConfig")
+    if type(cur) ~= "table" or cur.showFallbackWindow ~= nextWindow or
+            cur.showFallbackSession ~= nextSession then
+        noctalia.state.set("appearanceConfig", {
+            showFallbackWindow = nextWindow,
+            showFallbackSession = nextSession,
+        })
+    end
+end
+
 -- ----------------------------------------------------------------- daemon
 
 local function spawnDaemon()
@@ -458,6 +471,7 @@ end
 
 -- ---------------------------------------------------------------- lifecycle
 
+publishAppearanceConfig()
 spawnDaemon()
 
 noctalia.setUpdateInterval(6000)
@@ -509,6 +523,8 @@ function update()
 end
 
 function onConfigChanged()
+    publishAppearanceConfig()
+    noctalia.state.set("configRev", noctalia.nowMs())
     if noctalia.getConfig("accessible_menus") ~= true and activeDiscovery ~= nil then
         local gen = activeDiscovery.generation
         clearDiscovery("setting_disabled")
