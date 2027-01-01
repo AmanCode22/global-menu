@@ -113,7 +113,9 @@ class Independent(unittest.TestCase):
         r = gmd.DbusMenuReader(None, ':1.4', '/menu')
         r.interface = Mock()
         r.interface.GetLayout.side_effect = m.dbus.exceptions.DBusException('failed')
-        r.results = (1, (7, {'label': 'Tools', 'children-display': 'submenu'}, []))
+        # Use a real root with a lazy child; root refresh is intentionally skipped.
+        r.results = (1, (0, {}, [(7, {'label': 'Tools', 'children-display': 'submenu'}, [])]))
+        r._count_ids(r.results[1])
         r.lazy_until = time.monotonic() + 1
         with patch.object(m.dbus, 'Int32', Mock(), create=True), patch.object(m.dbus, 'UInt32', Mock()):
             r.collect_entries()

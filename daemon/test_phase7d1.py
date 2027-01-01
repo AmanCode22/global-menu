@@ -174,7 +174,9 @@ class Safety(unittest.TestCase):
         r = m.DbusMenuReader(None, ':1.4', '/menu')
         iface = r.interface = Mock()
         iface.Event.side_effect = lambda i, kind, *a, **k: r.stop() if kind == 'opened' else None
-        r.results = (1, (7, {'label': 'Tools', 'children-display': 'submenu'}, []))
+        # Use a real root with a lazy child; root refresh is intentionally skipped.
+        r.results = (1, (0, {}, [(7, {'label': 'Tools', 'children-display': 'submenu'}, [])]))
+        r._count_ids(r.results[1])
         r.lazy_until = time.monotonic() + 1
         with patch.object(m.dbus, 'Int32', Mock(), create=True), patch.object(m.dbus, 'UInt32', Mock()):
             r.collect_entries()
