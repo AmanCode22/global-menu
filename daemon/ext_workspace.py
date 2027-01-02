@@ -98,7 +98,7 @@ MAX_COORD_DIMS = 16
 MAX_RETIRED_MANAGERS = 32
 
 
-def parse_wl_args(signature, payload):
+def parse_wl_args(signature, payload, *, errors='strict'):
     """Strict bounds-checked Wayland wire argument decoder."""
     values = []
     offset = 0
@@ -126,7 +126,7 @@ def parse_wl_args(signature, payload):
             raw = payload[offset:offset + length]
             if raw[-1] != 0 or 0 in raw[:-1]:
                 raise ValueError('invalid wayland string terminator')
-            values.append(raw[:-1].decode('utf-8'))
+            values.append(raw[:-1].decode('utf-8', errors))
             offset += length
             offset += (-offset) % 4
         elif kind == 'a':
@@ -533,7 +533,7 @@ class ExtWorkspaceTracker:
                 raise ValueError('workspace id changed during lifetime')
             ws.workspace_id = ws_id
         elif opcode == WS_NAME:
-            (name,) = parse_wl_args('s', payload)
+            (name,) = parse_wl_args('s', payload, errors='replace')
             ws.name = name
         elif opcode == WS_COORDINATES:
             (raw,) = parse_wl_args('a', payload)
@@ -558,7 +558,7 @@ class ExtWorkspaceTracker:
 
     def _dispatch_output(self, out, opcode, payload):
         if opcode == OUT_GEOMETRY:
-            parse_wl_args('iiiiissi', payload)
+            parse_wl_args('iiiiissi', payload, errors='replace')
         elif opcode == OUT_MODE:
             parse_wl_args('uiii', payload)
         elif opcode == OUT_SCALE:
@@ -568,7 +568,7 @@ class ExtWorkspaceTracker:
             (name,) = parse_wl_args('s', payload)
             out.pending_name = name
         elif opcode == OUT_DESCRIPTION:
-            (desc,) = parse_wl_args('s', payload)
+            (desc,) = parse_wl_args('s', payload, errors='replace')
             out.pending_description = desc
         elif opcode == OUT_DONE:
             changed = False
