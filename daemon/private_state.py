@@ -18,12 +18,21 @@ def checked(info, directory=False):
 
 @contextmanager
 def folder(path, create=True):
-    path = Path(path).absolute()
-    if '..' in path.parts or len(path.parts) < 2:
+    raw = Path(path).absolute()
+    if '..' in raw.parts or len(raw.parts) < 2:
+        raise PermissionError('unsafe state directory')
+    # Resolve symlinks on ancestor directories (e.g. symlinked /home, $HOME,
+    # or XDG_DATA_HOME) while keeping O_NOFOLLOW + owner/mode checks on the
+    # final private directory itself.
+    resolved_parent = raw.parent.resolve()
+    if '..' in resolved_parent.parts:
+        raise PermissionError('unsafe state directory')
+    parts = list(resolved_parent.parts[1:]) + [raw.name]
+    if not parts:
         raise PermissionError('unsafe state directory')
     fd = os.open('/', DIR)
     try:
-        for part in path.parts[1:]:
+        for part in parts:
             if create:
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)

@@ -11,6 +11,7 @@ from compatibility import Refused, require
 
 MAX_FRAME = 2 * 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
+TERM_TIMEOUT = 1.5
 
 
 class WorkerError(Exception):
@@ -24,7 +25,7 @@ def unpack(node):
     return node
 
 
-def run(request, current, guard=None, on_progress=None):
+def run(request, current, guard=None, on_progress=None, cleanup_guard=None):
     payload = json.dumps(request, default=list).encode() + b'\n'
     cold = request.get('access', {}).get('learn') is True
     deadline = time.monotonic() + (24 if cold else 16 if guard else 6)
@@ -86,4 +87,87 @@ def run(request, current, guard=None, on_progress=None):
                 require(len(buffer) <= MAX_FRAME, 'Menu too large')
         finally:
             if child.poll() is None:
+                _graceful_terminate(child, cleanup_guard if cleanup_guard is not None else guard)
+
+
+def _graceful_terminate(child, cleanup_guard=None):
+    """Send SIGTERM so bus_worker can run session.cleanup(), then escalate to SIGKILL.
+
+    During the bounded grace window, service any cleanup guard handshakes from
+    the worker so Escape is sent only if the exact same window is still focused.
+    """
+    try:
+        child.terminate()
+    except OSError:
+        return
+    term_deadline = time.monotonic() + TERM_TIMEOUT
+    buf = bytearray()
+    stdin_closed = False
+
+    def close_stdin():
+        nonlocal stdin_closed
+        if not stdin_closed and child.stdin is not None:
+            stdin_closed = True
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
+
+    try:
+        if child.stdout is not None:
+            out_fd = child.stdout.fileno()
+            while child.poll() is None and time.monotonic() < term_deadline:
+                wait = min(0.05, max(0.0, term_deadline - time.monotonic()))
+                try:
+                    ready = select.select([child.stdout], [], [], wait)[0]
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(out_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while b'\n' in buf:
+                    raw_line, rest = buf.split(b'\n', 1)
+                    buf = bytearray(rest)
+                    if raw_line == b'guard':
+                        if cleanup_guard is not None and not stdin_closed:
+                            try:
+                                cleanup_guard()
+                            except Exception:
+                                close_stdin()
+                            else:
+                                try:
+                                    child.stdin.write(b'ok\n')
+                                    child.stdin.flush()
+                                except OSError:
+                                    close_stdin()
+                        else:
+                            close_stdin()
+        else:
+            try:
+                child.wait(timeout=TERM_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        close_stdin()
+        if child.poll() is None:
+            remaining = max(0.0, term_deadline - time.monotonic())
+            if remaining > 0:
+                try:
+                    child.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    pass
+        if child.poll() is None:
+            try:
                 child.kill()
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass

@@ -22,6 +22,8 @@ import shutil
 import subprocess
 import threading
 
+from compatibility import Refused
+
 MODIFIER_MAP = {
     'ctrl': 'ctrl',
     'control': 'ctrl',
@@ -120,6 +122,8 @@ class Keyer(object):
                                        (action, parameters, {})),
                           None, Gio.DBusCallFlags.NONE, 2000, None)
             return True
+        except Refused:
+            raise
         except Exception as exc:
             message = 'Application action failed'
             self._log(message)
