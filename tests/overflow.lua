@@ -382,4 +382,73 @@ assert(sLayerShown)
 svc.onExit(nil, "shutdown")
 assert(not sLayerShown and sState.discovery==nil)
 
+
+-- Fresh service init must unconditionally hide any stale Discovery Shield from a prior instance,
+-- and retry on update() if that initial hide fails.
+do
+    local initHides = 0
+    local initFail = true
+    local initLogs = {}
+    local initHttpCalls = 0
+    local initHttpFail = true
+    local initStreams = {}
+    local initState = {}
+    local initApi = {
+        pluginDataDir = function() return "/tmp/gm-init" end,
+        pluginDir = function() return "/tmp/plugin" end,
+        log = function(m) initLogs[#initLogs+1] = m end,
+        notifyError = function() end,
+        nowMs = function() return 1000 end,
+        setUpdateInterval = function() end,
+        getConfig = function(k) return k == "accessible_menus" end,
+        outputs = function() return {{name="winit", width=1280, height=720}} end,
+        json = {
+            encode = function(t) return t end,
+            decode = function(v) return v end,
+        },
+        state = {
+            get = function(k) return initState[k] end,
+            set = function(k, v) initState[k] = v end,
+            watch = function() end,
+        },
+        layer = {
+            configure = function() return true end,
+            show = function() return true end,
+            hide = function(name)
+                if name == "shield" then
+                    initHides = initHides + 1
+                    if initFail then return false end
+                end
+                return true
+            end,
+        },
+        runStream = function(_cmd, cb)
+            initStreams[#initStreams+1] = cb
+            return #initStreams
+        end,
+        runAsync = function() end,
+        http = function(_req, cb)
+            initHttpCalls = initHttpCalls + 1
+            if cb then cb({ ok = not initHttpFail, status = initHttpFail and 503 or 200 }) end
+            return true
+        end,
+    }
+    local initEnv = setmetatable({ noctalia = initApi }, { __index = _G })
+    assert(loadfile("entries/service.luau", "t", initEnv))()
+    assert(initHides >= 1, "fresh service init must unconditionally attempt to hide stale shield")
+    local beforeRetry = initHides
+    initFail = false
+    initEnv.update()
+    assert(initHides == beforeRetry + 1, "failed initial shield hide must retry on update()")
+    initEnv.update()
+    assert(initHides == beforeRetry + 1, "cleared shield must not keep retrying on update()")
+    -- Verify cancelDiscovery retries once on HTTP failure and logs when exhausted.
+    initStreams[1]({ type = "hello", port = 5555, token = "tok" })
+    initHttpCalls = 0
+    initStreams[1]({ type = "discovery", state = "active", generation = 1, workspaceId = 1, output = "missing" })
+    assert(initHttpCalls == 2, "cancelDiscovery should retry once on HTTP failure")
+    assert(initLogs[#initLogs] and initLogs[#initLogs]:find("cancelDiscovery failed", 1, true),
+        "exhausted cancelDiscovery retry must log failure")
+end
+
 print("Discovery Shield lifecycle and rendering passed")
