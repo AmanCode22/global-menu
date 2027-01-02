@@ -63,3 +63,15 @@ Both tests ran in isolated temp `HOME` / `XDG_*` / D-Bus / AT-SPI / GPU-backed n
 - Real-pointer interactive bar button check (`Maximize`/`Restore`/`Close` and `»` overflow popup traversal) on a primary desktop session (nested `winit` virtual-pointer click testing did not dispatch cleanly at `scale=1.25` in Phase 8C).
 - Live runtime tests for uninstalled apps/compositors (`JetBrains IDEs`, `GIMP`, `Hyprland`, `Sway`) and excluded apps (`Notion` authenticated workspace, `Legcord`).
 - Upstream AccessKit tracking for `WordCraft` font-family popup exposure and `DeckCraft` `Insert` tab `DoAction(0)`.
+
+## Phase 9.2 — Final Interactive Live Check
+
+Isolated nested GPU Niri 26.12 + Noctalia v5.8.0 (`67ecb59`, temp `HOME` / `XDG_*` / D-Bus / AT-SPI, `output "winit" { scale 1.0 }`, `logical=935x970`, `physical=935x970`, `scale=1.0`). Input helper: upgraded `zwlr_virtual_pointer_manager_v1` client with monotonic timestamps, two-step enter+motion, `wl_display_roundtrip`, and 120–200 ms hover/press holds.
+
+| Check | Status | Evidence |
+| --- | --- | --- |
+| Nested `scale=1.0` bar rendering (`show_window_buttons = true`, `max_menus = 1`) | **PASS (visual)** | `92-01-before.png` (`935×970`, clean nested output with no host bar leak) rendered apple logo (`cx=128`), full `Text Editor` icon + label (`cx=207`), `»` overflow (`cx=283`), `□` Maximize (`cx=319`), and `×` Close (`cx=355`) at `cy=17` alongside `gnome-text-editor --standalone` (`size0=[461, 928]`). |
+| Bar `Maximize` → `Restore` → `Close` interactive clicks | **BLOCKED (nested `winit` environment)** | Subsequent runs hit repeated `niri msg -j windows` 10 s timeouts (3/3 attempts) and an 8 s `grim` timeout after spawning `gnome-text-editor`, halting before virtual-pointer clicks could execute. Not a plugin defect; no speculative code change made. |
+| Hidden-indicator `»` overflow (`app_indicator = "hidden"`, `max_menus = 1`) interactive click | **BLOCKED (nested `winit` environment)** | Blocked by the same post-spawn nested `winit` IPC/capture stall before reaching the `hidden` reload and `»` click. Visual reservation was already verified in Phase 8C (`8c-p1-indicator-hidden.png`), and overflow/app-menu logic passes in `tests/independent.lua` and `tests/overflow.lua`. |
+
+**Verdict:** Both interactive pointer checks remain **BLOCKED** by nested `winit` compositor IPC/capture stalls after app spawn (not a plugin defect). Real-pointer confirmation of `Maximize`/`Restore`/`Close` and `»` overflow traversal should be performed on the primary desktop session. No production code changed; PR #13 stays in draft at `plugin_api = 42`.
