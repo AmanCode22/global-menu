@@ -18,7 +18,7 @@ def _interfaces(bus, name, path, deadline):
     obj = bus.get_object(name, path, introspect=False)
     xml = obj.Introspect(dbus_interface='org.freedesktop.DBus.Introspectable',
                          timeout=min(.35, max(.05, deadline - time.monotonic())))
-    require(len(xml) < 262144)
+    require(isinstance(xml, str) and len(xml) < 262144, 'Malformed introspection')
     root = ElementTree.fromstring(xml)
     return obj, {i.get('name') for i in root.findall('interface')}, root
 
@@ -111,7 +111,7 @@ def discover_exporters(bus, deadline=None):
                 candidate['pid'] = pid
                 candidate['start_time'] = started
                 candidates.append(candidate)
-        except (dbus.exceptions.DBusException, ValueError, ElementTree.ParseError, OSError):
+        except (dbus.exceptions.DBusException, ValueError, TypeError, ElementTree.ParseError, OSError):
             continue
         except Refused:
             if time.monotonic() >= deadline:

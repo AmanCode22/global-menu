@@ -193,10 +193,21 @@ def main():
     return dict(menus=access(**request['access']))
 
 
+_terminated = False
+
+
+def _on_sigterm(_signum, _frame):
+    global _terminated
+    if not _terminated:
+        _terminated = True
+        raise Refused('Cancelled')
+
+
 if __name__ == '__main__':
     # The supervisor is the only reader. Exit quietly if it dies during
     # progress, a guard handshake or the final reply.
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         result = main()
     except Refused as exc:

@@ -3,11 +3,12 @@
 shortcuts.py - shortcut menus for applications that export nothing.
 
 Each mapping file describes one application's menu bar. A leaf item
-carries either a GTK action to activate on the application's action
-bus (optionally with an integer target and a fallback accelerator), a
-plain GTK accelerator string that is typed into the focused window on
-click, or both (the action wins, the accelerator is the fallback -
-see keyer.py). Items with neither are disabled placeholders. The 293
+carries a GTK action to activate on the application's action bus
+(optionally with an integer target), a validated AccessKit control
+selector ('accesskit'), or a plain GTK accelerator string typed into
+the focused window on click (see keyer.py; once a GTK action call is
+attempted it is never repeated with a keystroke). Items with none of
+these are disabled placeholders. The 293
 built-in mappings ship bundled in shortcuts/apps.zip; loose *.json
 files dropped in shortcuts/apps (or the user directory
 ~/.config/noctalia/global-menu/shortcuts/apps) override the bundled
@@ -104,10 +105,11 @@ class ShortcutStore(object):
     def build_tree(mapping):
         """Returns (tree, actions) in the bridge tree format.
 
-        actions maps the full path key to a dict with the item's
-        'accel' (fallback accelerator to type), 'action' (GTK action
-        name) and 'target' (integer or None). Items with neither an
-        action nor a shortcut are disabled placeholders.
+        actions maps the full path key to either {'accesskit': selector}
+        for validated AccessKit controls or a dict with 'accel' (GTK
+        accelerator to type when no action is set), 'action' (GTK action
+        name), and 'target' (integer or None). Items with none of these
+        are disabled placeholders.
         """
         tree = []
         actions = {}
@@ -130,6 +132,29 @@ class ShortcutStore(object):
                 tree.append(node)
             actions.update(menu_actions)
         return tree, actions
+
+
+def _valid_accesskit_selector(selector):
+    """Return True iff selector matches accessible.Session.control() requirements."""
+    if not isinstance(selector, dict):
+        return False
+    role = selector.get('role')
+    name = selector.get('name')
+    action = selector.get('action', 'click')
+    if (type(role) is not int or role not in (43, 62)
+            or not isinstance(name, str) or not name.strip()
+            or len(name) > 120 or any(ord(c) < 32 or ord(c) == 127 for c in name)
+            or not isinstance(action, str)
+            or action not in ('click', 'press', 'activate')):
+        return False
+    if 'parent' in selector and selector['parent'] is not None:
+        parent = selector['parent']
+        if (not isinstance(parent, dict)
+                or type(parent.get('role')) is not int
+                or not isinstance(parent.get('name'), str)
+                or not parent['name'].strip()):
+            return False
+    return True
 
 
 def _claim_key(key, used, actions):
@@ -181,7 +206,8 @@ def _items_to_children(items, path, actions=None, used=None):
             continue
         accel = str(item.get('shortcut', '') or '').strip()
         action = str(item.get('action', '') or '').strip()
-        selector = item.get('accesskit')
+        raw_selector = item.get('accesskit')
+        selector = raw_selector if _valid_accesskit_selector(raw_selector) else None
         target = item.get('target')
         if 'target' in item and (isinstance(target, bool)
                                  or not isinstance(target, int)):
@@ -198,7 +224,7 @@ def _items_to_children(items, path, actions=None, used=None):
         }
         if accel:
             node['accel'] = accel
-        if selector and isinstance(selector, dict):
+        if selector is not None:
             actions[key] = {'accesskit': selector}
         elif action or accel:
             actions[key] = {'accel': accel,
