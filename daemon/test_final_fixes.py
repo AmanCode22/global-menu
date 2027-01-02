@@ -710,5 +710,61 @@ class CompatJournalRecovery(unittest.TestCase):
         self._apply_with_user_edit(0o664)
 
 
+class ManualExporterCommandResult(unittest.TestCase):
+    def _manual_daemon(self):
+        events = []
+        d = _daemon(events)
+        d._manual_exporter = {
+            'kind': 'dbusmenu', 'sender': ':1.9', 'menu_path': '/MenuBar',
+            'pid': 1234, 'start_time': '999',
+        }
+        d.source_name = 'dbusmenu'
+        d.reader = Mock(actions={'File  »  Ping': 2})
+        tree = [{'label': 'File', 'key': 'File', 'enabled': True, 'children': [
+            {'label': 'Ping', 'key': 'File  »  Ping', 'enabled': True}]}]
+        revision = _publish(d, tree, 'dbusmenu')
+        d.revisions[revision] = (d.generation, 'dbusmenu', d._bindings())
+        return d, events, revision
+
+    def test_manual_exporter_failure_emits_single_command_result(self):
+        d, events, revision = self._manual_daemon()
+        with patch.object(d, '_dispatch_manual_exporter', side_effect=Refused('native_rejected')):
+            d._run_command({
+                'cmd': 'activate', 'requestId': 'man-refused',
+                'id': revision, 'menuId': revision, 'key': 'File  »  Ping',
+            })
+        results = [e for e in events if e.get('type') == 'command-result']
+        self.assertEqual(results, [{
+            'type': 'command-result', 'id': 'man-refused',
+            'label': 'Menu action', 'ok': False, 'error': 'native_rejected',
+        }])
+
+    def test_manual_exporter_revision_error_emits_single_command_result(self):
+        d, events, revision = self._manual_daemon()
+        with patch.object(d, '_revision_error', side_effect=[None, 'unknown_key']):
+            d._run_command({
+                'cmd': 'activate', 'requestId': 'man-rev',
+                'id': revision, 'menuId': revision, 'key': 'File  »  Ping',
+            })
+        results = [e for e in events if e.get('type') == 'command-result']
+        self.assertEqual(results, [{
+            'type': 'command-result', 'id': 'man-rev',
+            'label': 'Menu action', 'ok': False, 'error': 'unknown_key',
+        }])
+
+    def test_manual_exporter_success_emits_single_command_result(self):
+        d, events, revision = self._manual_daemon()
+        with patch.object(d, '_dispatch_manual_exporter', return_value=None):
+            d._run_command({
+                'cmd': 'activate', 'requestId': 'man-ok',
+                'id': revision, 'menuId': revision, 'key': 'File  »  Ping',
+            })
+        results = [e for e in events if e.get('type') == 'command-result']
+        self.assertEqual(results, [{
+            'type': 'command-result', 'id': 'man-ok',
+            'label': 'Menu action', 'ok': True,
+        }])
+
+
 if __name__ == '__main__':
     unittest.main()

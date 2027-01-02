@@ -1240,6 +1240,7 @@ class GlobalMenuDaemon(object):
             self._publish_capabilities()
 
     def _run_command(self, request):
+        self._reported_request = None
         if not getattr(self, '_ready', True):
             ok = False
         else:
@@ -1249,10 +1250,13 @@ class GlobalMenuDaemon(object):
             except Exception as exc:      # never die from a bad command
                 self.log('command error')
         request_id = request.get('requestId')
+        reported = self._reported_request
+        self._reported_request = None
         # Successful scheduling is not a completed activation. The delayed
         # dispatcher or accessibility worker reports the actual outcome.
+        # Synchronous manual-exporter failures also emit their own error.
         deferred = ok and request.get('cmd') == 'activate' and self._manual_exporter is None
-        if request_id is not None and not deferred:
+        if request_id is not None and not deferred and reported != str(request_id):
             self.out.line({
                 'type': 'command-result',
                 'id': str(request_id),
@@ -2683,12 +2687,16 @@ class GlobalMenuDaemon(object):
             reason = self._revision_error(revision, key)
             if reason:
                 report_failure(reason)
+                if request_id is not None:
+                    self._reported_request = str(request_id)
                 return False
             try:
                 self._dispatch_manual_exporter(key)
                 return True
             except Refused as exc:
                 report_failure(str(exc))
+                if request_id is not None:
+                    self._reported_request = str(request_id)
                 return False
 
         def report_success():
