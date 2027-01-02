@@ -15,13 +15,15 @@ class Node:
     key: str
     accel: str
     checked: bool
+    deferred: bool
     children: tuple
 
 
 def freeze(tree, source):
     nodes = []
     for node in tree:
-        if not isinstance(node, dict) or node.get('separator') is True or node.get('enabled') is False:
+        if (not isinstance(node, dict) or node.get('separator') is True or
+                (node.get('enabled') is False and node.get('deferred') is not True)):
             continue
         if source == 'fallback' and node.get('key') in POWER:
             continue
@@ -39,7 +41,7 @@ def freeze(tree, source):
         nodes.append(Node(label, str(node.get('key') or node.get('label') or ''),
                           str(node.get('accelLabel') or ''),
                           node.get('toggleState') is True and bool(node.get('toggleType')),
-                          children))
+                          node.get('deferred') is True, children))
     return tuple(nodes)
 
 
@@ -49,8 +51,21 @@ def search_text(text):
 
 
 _MODIFIERS = {
-    'ctrl': 'ctrl', 'control': 'ctrl', 'alt': 'alt', 'shift': 'shift',
+    'ctrl': 'ctrl', 'control': 'ctrl', 'primary': 'ctrl', 'alt': 'alt', 'shift': 'shift',
     'super': 'super', 'meta': 'meta', 'hyper': 'hyper',
+}
+
+# Keys that toolkits name differently (keysym aliases, abbreviations, the
+# PgUp/PgDn display forms). Only the final key of a chord is folded; every
+# other word keeps its literal text.
+_KEY_ALIASES = {
+    'pgup': 'pgup', 'pageup': 'pgup', 'page_up': 'pgup', 'prior': 'pgup',
+    'pgdn': 'pgdn', 'pgdown': 'pgdn', 'pagedown': 'pgdn', 'page_down': 'pgdn', 'next': 'pgdn',
+    'esc': 'escape', 'escape': 'escape',
+    'enter': 'enter', 'return': 'enter', 'kp_enter': 'enter',
+    'del': 'delete', 'delete': 'delete',
+    'ins': 'insert', 'insert': 'insert',
+    'bksp': 'backspace', 'backspace': 'backspace',
 }
 
 
@@ -71,7 +86,7 @@ def shortcut(text):
         rest = key
     if not mods or not rest or ('+' in rest and rest != '+') or rest in _MODIFIERS:
         return ''
-    return '+'.join(sorted(mods) + [rest])
+    return '+'.join(sorted(mods) + [_KEY_ALIASES.get(rest, rest)])
 
 
 def build_index(nodes):
@@ -187,7 +202,9 @@ class HudIndex:
             title = SEP.join(parent + (node.label,)) if show_path else node.label
             if node.checked:
                 title = '✓ ' + title
-            if node.accel:
+            if node.deferred:
+                title += '   (Verify on use)'
+            elif node.accel:
                 title += '   (' + node.accel + ')'
             return {'id': '\x01action:%d:%d:%d:%s' % (epoch, self.window_id, self.revision, node.key),
                     'title': title, 'icon': self.app, 'glyph': 'menu-2'}

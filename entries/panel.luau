@@ -168,8 +168,23 @@ local function postCommand(body, label)
     body = copied
     commandSeq = commandSeq + 1
     body.requestId = tostring(noctalia.nowMs()) .. "-" .. tostring(commandSeq)
-    body.label = label or "Menu action"
-    if body.cmd == "activate" or (body.cmd == "window" and body.action ~= "unminimize_all") then
+    body.label = "Menu action"
+    body.id = data and data.id
+    if body.cmd == "activate" then
+        local liveFeatures = noctalia.state.get("features")
+        local manualNative = type(liveFeatures) == "table" and
+            liveFeatures.manualSelection == true and data ~= nil and
+            (data.source == "dbusmenu" or data.source == "gtk")
+        if data == nil or (data.windowId == nil and not manualNative) or
+                (noctalia.state.get("finder") == true and not manualNative) then
+            return false
+        end
+        local live = noctalia.state.get("menu")
+        if live == nil or live.windowId ~= data.windowId or live.id ~= data.id or
+                live.epoch ~= data.epoch then return false end
+        if data.windowId ~= nil then body.windowId = data.windowId end
+        body.menuId = data.id
+    elseif body.cmd == "window" and body.action ~= "unminimize_all" then
         if data == nil or data.windowId == nil or noctalia.state.get("finder") == true then
             return false
         end
@@ -177,7 +192,14 @@ local function postCommand(body, label)
         if live == nil or live.windowId ~= data.windowId or live.id ~= data.id or
                 live.epoch ~= data.epoch then return false end
         body.windowId = data.windowId
-        if body.cmd == "activate" then body.menuId = data.id end
+    elseif body.cmd == "readMenu" or body.cmd == "retryMenu" or body.cmd == "clearMenu" or
+            body.cmd == "discoverExporters" or body.cmd == "selectExporter" or
+            body.cmd == "clearExporter" or body.cmd == "assessCompatibility" or
+            body.cmd == "activateRuntimeA11y" or body.cmd == "applyCompatibility" or
+            body.cmd == "restoreCompatibility" then
+        local live = noctalia.state.get("menu")
+        if not data or not live or live.id ~= data.id or live.epoch ~= data.epoch or
+                live.windowId ~= data.windowId then return false end
     end
     local accepted = noctalia.http({
         url = "http://127.0.0.1:" .. tostring(port) .. "/cmd",
@@ -189,15 +211,15 @@ local function postCommand(body, label)
         body = noctalia.json.encode(body),
     }, function(response)
         if response == nil or response.ok ~= true then
-            noctalia.log("command request failed: " .. tostring(body.label))
+            noctalia.log("command request failed")
             noctalia.notifyError("Global Menu",
-                tostring(body.label) .. " could not be sent to the menu service.")
+                "The command could not be sent to the menu service.")
         end
     end)
     if not accepted then
-        noctalia.log("command request was not queued: " .. tostring(body.label))
+        noctalia.log("command request was not queued")
         noctalia.notifyError("Global Menu",
-            tostring(body.label) .. " could not be sent to the menu service.")
+            "The command could not be sent to the menu service.")
     end
     return accepted
 end
@@ -252,7 +274,7 @@ local function hasRealChildren(node)
 end
 
 local function selectable(item)
-    return item ~= nil and item.separator ~= true and item.enabled ~= false
+    return item ~= nil and item.separator ~= true and (item.enabled ~= false or item.deferred == true)
 end
 
 local function findSelectable(items, startIndex, step)
@@ -271,7 +293,9 @@ end
 -- look for the application's own Quit/Exit item (top-level menus only);
 -- activating it quits the app even when it hides to a tray on close
 local function findQuitKey()
-    if data == nil or data.tree == nil then return nil end
+    -- A shortcut labelled Quit is not proof of a native application action.
+    if data == nil or data.tree == nil or
+            (data.source ~= "gtk" and data.source ~= "dbusmenu") then return nil end
     for _, top in ipairs(data.tree) do
         if type(top) == "table" and top.children ~= nil then
             for _, child in ipairs(top.children) do
@@ -292,6 +316,104 @@ end
 
 -- --------------------------------------------- synthetic app menu surface
 
+local function appendCompatibilitySetup(items, feats)
+    if feats.compatibilitySetupSupported ~= true or data == nil or (data.app or "") == "" then
+        return
+    end
+    local compat = noctalia.state.get("compatibility")
+    if type(compat) == "table" and compat.epoch == data.epoch and
+            compat.menuId == data.id and compat.appId == data.app then
+        local st = tostring(compat.status or "unknown")
+        local reason = tostring(compat.reason or "")
+        if reason ~= "" then
+            items[#items + 1] = { label = reason, enabled = false }
+        end
+        if compat.runtimeActivatable == true then
+            items[#items + 1] = {
+                label = "Applies to every application; may persist in desktop settings",
+                enabled = false,
+            }
+            items[#items + 1] = {
+                label = "Enable accessibility for all applications",
+                action = { cmd = "activateRuntimeA11y", confirmed = true },
+            }
+        end
+        if compat.setupSupported == true and compat.setupApplied ~= true and
+                compat.functionalityVerified ~= true then
+            items[#items + 1] = {
+                label = compat.setupMethod == "desktop_entry" and
+                    "Configure app launcher (restart required)" or
+                    "Grant app-specific accessibility bus permission",
+                action = { cmd = "applyCompatibility", confirmed = true },
+            }
+        elseif compat.setupApplied == true then
+            if compat.restartRequired == true then
+                items[#items + 1] = { label = "Restart application to apply", enabled = false }
+            end
+            if compat.userModified == true then
+                items[#items + 1] = { label = "Modified by user — restore skipped", enabled = false }
+            else
+                items[#items + 1] = {
+                    label = "Restore original configuration",
+                    action = { cmd = "restoreCompatibility", confirmed = true },
+                }
+            end
+        end
+        if st ~= "ready" then
+            items[#items + 1] = {
+                label = "Retry compatibility check",
+                action = { cmd = "assessCompatibility" },
+            }
+        end
+        items[#items + 1] = { separator = true }
+    elseif data.source ~= "dbusmenu" and data.source ~= "gtk" then
+        items[#items + 1] = {
+            label = "Compatibility setup…",
+            action = { cmd = "assessCompatibility" },
+        }
+        items[#items + 1] = { separator = true }
+    end
+end
+
+local function appendExporterSelection(items, feats)
+    if feats.nativeExporterSelectionBlocked == true then
+        items[#items + 1] = {
+            label = "Explicit menu mapping takes priority",
+            enabled = false,
+        }
+        items[#items + 1] = { separator = true }
+    elseif feats.nativeExporterSelectionAvailable == true then
+        local manual = feats.manualSelection == true
+        items[#items + 1] = {
+            label = manual and "Clear manual native exporter" or "Find native menu exporters",
+            action = manual and { cmd = "clearExporter" } or { cmd = "discoverExporters" },
+        }
+        local found = noctalia.state.get("nativeExporters")
+        if type(found) == "table" and found.epoch == (data and data.epoch) and
+                type(found.candidates) == "table" then
+            if #found.candidates == 0 then
+                items[#items + 1] = {
+                    label = found.done and "No native exporters found" or "Scanning native exporters…",
+                    enabled = false,
+                }
+            else
+                items[#items + 1] = { label = "Select an exporter explicitly", enabled = false }
+                for _, candidate in ipairs(found.candidates) do
+                    if type(candidate) == "table" and type(candidate.id) == "string" and
+                            type(candidate.sender) == "string" and type(candidate.menu_path) == "string" then
+                        local protocol = candidate.kind == "gtk" and "GTK" or "D-BusMenu"
+                        items[#items + 1] = {
+                            label = protocol .. " · " .. candidate.sender .. " · " .. candidate.menu_path,
+                            action = { cmd = "selectExporter", scan = found.scan, exporter = candidate.id },
+                        }
+                    end
+                end
+            end
+        end
+        items[#items + 1] = { separator = true }
+    end
+end
+
 local function buildAppMenu()
     local name = appName() or "Application"
     local feats = features()
@@ -302,6 +424,32 @@ local function buildAppMenu()
                           fontWeight = "bold" }
     items[#items + 1] = { separator = true }
 
+    if data and noctalia.getConfig("accessible_menus") == true then
+        local status = data.status or ""
+        if status ~= "" then
+            items[#items + 1] = { label = status, enabled = false }
+        end
+        if data.source == "atspi" then
+            items[#items + 1] = { label = "Load live menu state", action = { cmd = "readMenu" } }
+        end
+        if status == "Setting up" then
+            local active = noctalia.state.get("discovery")
+            local cancelAction = (type(active) == "table" and active.generation ~= nil)
+                    and { cmd = "cancelDiscovery", generation = active.generation, epoch = active.epoch }
+                    or { cmd = "clearMenu" }
+            items[#items + 1] = { label = "Cancel discovery", action = cancelAction }
+        else
+            items[#items + 1] = { label = "Retry / refresh accessible menu", action = { cmd = "retryMenu" } }
+            items[#items + 1] = { label = "Clear accessible menu", action = { cmd = "clearMenu" } }
+        end
+        items[#items + 1] = { separator = true }
+    elseif data and (data.status or "") ~= "" then
+        items[#items + 1] = { label = data.status, enabled = false }
+        items[#items + 1] = { separator = true }
+    end
+
+    appendCompatibilitySetup(items, feats)
+    appendExporterSelection(items, feats)
     -- merge the app's own menu (hidden from the bar) right under About;
     -- its real tree nodes activate through the daemon like any menu item.
     -- Its Quit is left out: the Quit row below already activates it
@@ -332,20 +480,26 @@ local function buildAppMenu()
         items[#items + 1] = { label = "Quit " .. name,
                               action = { cmd = "activate", key = quitKey } }
     else
-        items[#items + 1] = { label = "Quit " .. name,
-                              action = { cmd = "window", action = "quit" },
+        items[#items + 1] = { label = "Close Window",
+                              action = { cmd = "window", action = "close" },
                               enabled = tl }
     end
     return items
 end
 
 local function buildOverflowMenu()
-    local list = noctalia.state.get("overflow")
+    local snapshot = noctalia.state.get("overflow")
+    local list = type(snapshot) == "table" and snapshot.labels or nil
     local items = {}
-    if type(list) == "table" then
+    if type(list) == "table" and snapshot.id == (data and data.id) and
+            snapshot.epoch == (data and data.epoch) then
         for _, label in ipairs(list) do
             if type(label) == "string" and label ~= "" then
-                items[#items + 1] = { label = label, openMenuLabel = label }
+                if label == "__app__" then
+                    items[#items + 1] = { label = appName() or "Application", openMenuLabel = "__app__" }
+                else
+                    items[#items + 1] = { label = label, openMenuLabel = label }
+                end
             end
         end
     end
@@ -387,7 +541,7 @@ local function trashDir()
 end
 
 local function buildFinderMenu()
-    return {
+    local items = {
         -- the home folder in the user's default file manager (inode/directory)
         { label = "New Finder Window", glyph = "folder",
           run = { "xdg-open", noctalia.getenv("HOME") or "." } },
@@ -399,6 +553,17 @@ local function buildFinderMenu()
         -- with every file manager (few register the trash: scheme)
         { label = "Open Trash", glyph = "trash", run = { "xdg-open", trashDir() } },
     }
+    -- Manual native exporter selection must remain reachable even without a
+    -- verified focused application (Level C / Level D environments).
+    local feats = features()
+    if feats.nativeExporterSelectionAvailable == true or feats.nativeExporterSelectionBlocked == true then
+        items[#items + 1] = { separator = true }
+        appendExporterSelection(items, feats)
+        if items[#items] ~= nil and items[#items].separator == true then
+            table.remove(items)
+        end
+    end
+    return items
 end
 
 -- the top-level menus the bar shows: the decorative Finder menus on an
@@ -452,6 +617,31 @@ local function surfaceRoot()
     return menuTree()
 end
 
+-- A re-published tree for the same window (a state update, a refresh) may
+-- have changed shape. Keep the open submenu only while the labels along the
+-- recorded path still match; anything else falls back to the top level.
+local function navPathValid()
+    local root = surfaceRoot()
+    if nav == nil or #nav == 0 or root == nil then return true end
+    -- depthLabels records the levels below the bar-selected menu; the first
+    -- level follows the openMenu selection itself.
+    if #depthLabels ~= #nav - 1 then return false end
+    local selection = noctalia.state.get("openMenu")
+    local node = { children = root, label = "" }
+    for level, index in ipairs(nav) do
+        local chosen = childItems(node)[index]
+        if chosen == nil then return false end
+        if level == 1 then
+            if selection ~= nil and selection:sub(1, 2) ~= "__" and
+                    AppMenu.displayLabel(chosen, data) ~= selection then return false end
+        elseif (chosen.label or "") ~= depthLabels[level - 1] then
+            return false
+        end
+        node = chosen
+    end
+    return true
+end
+
 local function currentItems()
     local root = surfaceRoot()
     if root == nil then return nil end
@@ -486,7 +676,7 @@ end
 -- ------------------------------------------------------------- activation
 
 local function activate(item, index)
-    if item == nil or item.separator == true or item.enabled == false then return end
+    if not selectable(item) then return end
     selIndex = index
     if hasRealChildren(item) then
         -- Enter the submenu. Reset hover state because row indices are local
@@ -527,13 +717,18 @@ local function activate(item, index)
         if noctalia.runAsync(item.run) then
             panel.close()
         else
-            noctalia.notifyError("Global Menu", tostring(item.label) .. " could not be started.")
+            noctalia.notifyError("Global Menu", "The command could not be started.")
         end
         return
     end
     if item.action ~= nil then
         -- synthetic command: window control or app-menu action
-        if postCommand(item.action, item.label) then panel.close() end
+        if item.action.cmd == "cancelDiscovery" then
+            noctalia.state.set("discoveryCancel", item.action)
+            panel.close()
+        elseif postCommand(item.action, item.label) then
+            panel.close()
+        end
         return
     end
     if postCommand({ cmd = "activate", key = item.key or item.label or "" },
@@ -549,7 +744,7 @@ local function renderRow(item, index, items)
                               orientation = "horizontal" })
     end
 
-    local enabled = item.enabled ~= false
+    local enabled = item.enabled ~= false or item.deferred == true
     local selected = index == selIndex
     local hovered = index == hoverIndex
     local navigable = hasRealChildren(item)
@@ -579,7 +774,7 @@ local function renderRow(item, index, items)
     local lead = nil
     if item.toggleType ~= nil and item.toggleType ~= "" and
             item.toggleState == true then
-        lead = ui.glyph({ name = "check", size = 14,
+        lead = ui.glyph({ name = item.toggleType == "radio" and "circle-dot" or "check", size = 14,
                           color = enabled and (onSolid and litForeground() or accentRole())
                                   or "on_surface/0.4" })
     else
@@ -603,11 +798,12 @@ local function renderRow(item, index, items)
     }))
 
     -- Keep accelerator hints alongside the new menu icons.
-    if navigable or (item.accelLabel ~= nil and item.accelLabel ~= "") then
+    local accel = item.deferred and "Verify on use" or item.accelLabel
+    if navigable or (accel ~= nil and accel ~= "") then
         table.insert(row, ui.box({ flexGrow = 1 }))
     end
-    if item.accelLabel ~= nil and item.accelLabel ~= "" then
-        table.insert(row, ui.label({ text = item.accelLabel, color = hintColor,
+    if accel ~= nil and accel ~= "" then
+        table.insert(row, ui.label({ text = accel, color = hintColor,
                                     fontSize = 11, maxLines = 1 }))
     end
 
@@ -642,7 +838,7 @@ local function renderRow(item, index, items)
             local current = currentItems()
             local row = current and current[index]
             if row == nil or row.label ~= item.label or row.key ~= item.key or
-                    row.enabled == false then return end
+                    not selectable(row) then return end
             activate(row, index)
         end,
         onHover = function(state)
@@ -725,6 +921,7 @@ end
 local function sourceText()
     local source = data ~= nil and data.source or nil
     if source == "dbusmenu" then return "Application menu (D-Bus)" end
+    if source == "atspi" then return "Accessibility cache" end
     if source == "gtk" then return "GTK menu bar" end
     if source == "shortcut" then return "Shortcut mapping" end
     if source == "fallback" then return "Built-in fallback" end
@@ -1172,12 +1369,17 @@ function syncFromState()
     local selection = noctalia.state.get("openMenu")
     local finder = noctalia.state.get("finder") == true
     local nextMode = modeForLabel(selection)
-    local changed = (previous and previous.id) ~= (data and data.id) or
+    -- A new revision for the same window and stream only refreshes the rows;
+    -- the open submenu and the selection survive it.
+    local sameWindow = (previous ~= nil and data ~= nil and
+        previous.epoch == data.epoch and previous.windowId ~= nil and
+        previous.windowId == data.windowId)
+    local changed = (not sameWindow and (previous and previous.id) ~= (data and data.id)) or
         (previous and previous.windowId) ~= (data and data.windowId) or
         (previous and previous.epoch) ~= (data and data.epoch) or
         selection ~= lastSelection or finder ~= lastFinder
     lastSelection, lastFinder = selection, finder
-    if nextMode ~= mode or changed then
+    if nextMode ~= mode or changed or not navPathValid() then
         mode = nextMode
         nav = {}
         depthLabels = {}
@@ -1282,6 +1484,25 @@ noctalia.state.watch("menu", function(_value)
     render()
 end)
 
+noctalia.state.watch("compatibility", function(_value)
+    if data == nil then return end
+    if mode == MODE_APP then
+        specialRoot = buildAppMenu()
+        render()
+    end
+end)
+
+noctalia.state.watch("nativeExporters", function(_value)
+    if data == nil then return end
+    if mode == MODE_APP then
+        specialRoot = buildAppMenu()
+        render()
+    elseif mode == MODE_FINDER then
+        specialRoot = buildFinderMenu()
+        render()
+    end
+end)
+
 noctalia.state.watch("openMenu", function(_value)
     if data == nil then return end
     local inSubmenu = nav ~= nil and #nav >= 2
@@ -1303,6 +1524,15 @@ noctalia.state.watch("window", function(_value)
         if mode == MODE_MENU and availableOnly() then
             nav = nil; selIndex = 0; hoverIndex = nil; depthLabels = {}
         end
+        syncFromState()
+        render()
+    end
+end)
+
+noctalia.state.watch("overflow", function(value)
+    if data and mode == MODE_OVERFLOW and value and value.id == data.id and
+            value.epoch == data.epoch then
+        nav = {}; depthLabels = {}; selIndex = 0; hoverIndex = nil
         syncFromState()
         render()
     end

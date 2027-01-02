@@ -112,6 +112,13 @@ description_key = "settings.shortcut_menus.description"
 default  = true
 
 [[setting]]
+key      = "accessible_menus"
+type     = "bool"
+label_key = "settings.accessible_menus.label"
+description_key = "settings.accessible_menus.description"
+default  = false
+
+[[setting]]
 key      = "fallback_menus"
 type     = "bool"
 label_key = "settings.fallback_menus.label"
@@ -228,6 +235,17 @@ entry  = "entries/menu-hud.luau"
 prefix = "menuhud"
 glyph  = "list-tree"
 include_in_global_search = false
+
+[[layer]]
+id             = "shield"
+entry          = "entries/shield.luau"
+layer          = "overlay"
+anchors        = ["top", "bottom", "left", "right"]
+exclusive_zone = 0
+keyboard       = "none"
+output         = "focused"
+click_through  = false
+visible        = false
 
 [[service]]
 id    = "service"

@@ -74,22 +74,22 @@ Isolated GPU-backed nested Wayland session with dedicated `XDG_RUNTIME_DIR`, `XD
 
 | # | Description | Preview |
 | --- | --- | --- |
-| 01 | Default (`icon` mode, generated Window/Session hidden) — `org.gnome.Ptyxis` | ![Default icon mode](docs/pr15-acceptance/01-default-icon-fallback-hidden.png) |
-| 02 | `app_indicator = "name"` with overflow `»` | ![Name mode](docs/pr15-acceptance/02-mode-name.png) |
-| 03 | `app_indicator = "both"` (`18px` icon) with overflow `»` | ![Both mode](docs/pr15-acceptance/03-mode-both.png) |
-| 04 | `app_indicator = "hidden"` | ![Hidden mode](docs/pr15-acceptance/04-mode-hidden.png) |
-| 05 | Window buttons positioned `after` menus | ![Window buttons after](docs/pr15-acceptance/05-window-buttons-after.png) |
-| 06 | Window buttons positioned `before` menus | ![Window buttons before](docs/pr15-acceptance/06-window-buttons-before.png) |
-| 07 | Native app icon & default width — `org.gnome.TextEditor` | ![Text Editor](docs/pr15-acceptance/07-native-text-editor.png) |
-| 08 | Flatpak app icon — `com.github.tchx84.Flatseal` | ![Flatseal](docs/pr15-acceptance/08-flatpak-flatseal.png) |
-| 09 | AppImage app icon — `audioshare-companion` | ![AudioShare Companion](docs/pr15-acceptance/09-appimage-audioshare.png) |
-| 10 | Observed Maximize effect + `Restore` glyph/tooltip — `Flatseal` | ![Flatseal maximized](docs/pr15-acceptance/10-flatseal-maximized.png) |
-| 11 | Missing-icon fallback glyph — `pr15.noicon` | ![Missing icon fallback](docs/pr15-acceptance/11-missing-icon-fallback.png) |
-| 12 | Native `Window` menu preserved (`show_fallback_window = false`) | ![Native Window default](docs/pr15-acceptance/12-native-window-default.png) |
-| 13 | `Window Controls >` added live after `config-reload` (`show_fallback_window = true`) | ![Native Window controls](docs/pr15-acceptance/13-native-window-controls-reloaded.png) |
-| 14 | Vertical bar with stacked icon+label (`both` mode) and window buttons | ![Vertical bar fixed](docs/pr15-acceptance/14-vertical-bar-stacked.png) |
-| 15 | Explicit `bar_max_width = 600` clamped on `748px` output (no overlap) | ![Clamped bar width](docs/pr15-acceptance/15-bar-max-width-clamped.png) |
-| 16 | Finder mode on empty workspace 2 with Finder menu open | ![Finder menu](docs/pr15-acceptance/16-finder-menu.png) |
-| 17 | `/hud` flattened menu search | ![HUD search](docs/pr15-acceptance/17-hud-search.png) |
-| 18 | `/menuhud` tree browser | ![Menu HUD browse](docs/pr15-acceptance/18-menuhud-browse.png) |
-| 19 | Fractional scaling (`1.25×` output × `1.25×` bar scale) | ![Fractional scale 1.25](docs/pr15-acceptance/19-fractional-scale-1.25.png) |
+| 01 | Default (`icon` mode, generated Window/Session hidden) — `org.gnome.Ptyxis` | ![Default icon mode](../pr15-acceptance/01-default-icon-fallback-hidden.png) |
+| 02 | `app_indicator = "name"` with overflow `»` | ![Name mode](../pr15-acceptance/02-mode-name.png) |
+| 03 | `app_indicator = "both"` (`18px` icon) with overflow `»` | ![Both mode](../pr15-acceptance/03-mode-both.png) |
+| 04 | `app_indicator = "hidden"` | ![Hidden mode](../pr15-acceptance/04-mode-hidden.png) |
+| 05 | Window buttons positioned `after` menus | ![Window buttons after](../pr15-acceptance/05-window-buttons-after.png) |
+| 06 | Window buttons positioned `before` menus | ![Window buttons before](../pr15-acceptance/06-window-buttons-before.png) |
+| 07 | Native app icon & default width — `org.gnome.TextEditor` | ![Text Editor](../pr15-acceptance/07-native-text-editor.png) |
+| 08 | Flatpak app icon — `com.github.tchx84.Flatseal` | ![Flatseal](../pr15-acceptance/08-flatpak-flatseal.png) |
+| 09 | AppImage app icon — `audioshare-companion` | ![AudioShare Companion](../pr15-acceptance/09-appimage-audioshare.png) |
+| 10 | Observed Maximize effect + `Restore` glyph/tooltip — `Flatseal` | ![Flatseal maximized](../pr15-acceptance/10-flatseal-maximized.png) |
+| 11 | Missing-icon fallback glyph — `pr15.noicon` | ![Missing icon fallback](../pr15-acceptance/11-missing-icon-fallback.png) |
+| 12 | Native `Window` menu preserved (`show_fallback_window = false`) | ![Native Window default](../pr15-acceptance/12-native-window-default.png) |
+| 13 | `Window Controls >` added live after `config-reload` (`show_fallback_window = true`) | ![Native Window controls](../pr15-acceptance/13-native-window-controls-reloaded.png) |
+| 14 | Vertical bar with stacked icon+label (`both` mode) and window buttons | ![Vertical bar fixed](../pr15-acceptance/14-vertical-bar-stacked.png) |
+| 15 | Explicit `bar_max_width = 600` clamped on `748px` output (no overlap) | ![Clamped bar width](../pr15-acceptance/15-bar-max-width-clamped.png) |
+| 16 | Finder mode on empty workspace 2 with Finder menu open | ![Finder menu](../pr15-acceptance/16-finder-menu.png) |
+| 17 | `/hud` flattened menu search | ![HUD search](../pr15-acceptance/17-hud-search.png) |
+| 18 | `/menuhud` tree browser | ![Menu HUD browse](../pr15-acceptance/18-menuhud-browse.png) |
+| 19 | Fractional scaling (`1.25×` output × `1.25×` bar scale) | ![Fractional scale 1.25](../pr15-acceptance/19-fractional-scale-1.25.png) |

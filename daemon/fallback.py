@@ -149,7 +149,7 @@ class FallbackMenu(object):
                                  stderr=subprocess.DEVNULL)
                 return True
             except OSError as exc:
-                GLib.idle_add(self._log_error, str(exc))
+                GLib.idle_add(self._log_error)
         try:
             if action == 'lock':
                 for service, path in (
@@ -183,11 +183,10 @@ class FallbackMenu(object):
                 return False
             return True
         except dbus.exceptions.DBusException as exc:
-            # bind now: Python unbinds exc when the except block ends
-            GLib.idle_add(self._log_error, str(exc))
+            GLib.idle_add(self._log_error)
             return False
 
     @staticmethod
-    def _log_error(exc):
-        print('global-menu: session action failed: %s' % exc, flush=True)
+    def _log_error():
+        print('global-menu: session action failed', flush=True)
         return False

@@ -16,7 +16,7 @@ local function prune(nodes)
     for _, node in ipairs(nodes or {}) do
         if separator(node) then
             if #out > 0 and not separator(out[#out]) then out[#out + 1] = node end
-        elseif type(node) == "table" and node.enabled ~= false then
+        elseif type(node) == "table" and (node.enabled ~= false or node.deferred == true) then
             if type(node.children) == "table" and #node.children > 0 then
                 local children = prune(node.children)
                 if #children > 0 then

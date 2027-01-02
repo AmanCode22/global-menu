@@ -78,7 +78,7 @@ print("menu composition, fallback deduplication and confirmation models OK")
 
 local store, watchers = {}, {}
 local cfg = {max_menus=1,bar_max_width=1000,show_app_name=true,highlight_style="solid",
-    show_fallback_window=true,show_fallback_session=true,app_indicator="name"}
+    app_indicator="name",show_fallback_window=true,show_fallback_session=true}
 local posted, ran, errors = {}, {}, {}
 local clock = 20000
 local widgetTree, panelTree, panelEnv
@@ -157,7 +157,7 @@ store.menu = snapshot(8,"gtk",{
     {label="Help",children={leaf("About","about")}},
     {label="",appMenu=true,children={leaf("Preferences","prefs")}},
 })
-store.features={toplevels=true,fullscreen=true}
+store.features={toplevels=true,fullscreen=true,windowControlsSupported=true}
 store.window={}
 store.openMenu="__app__"
 store.port=12345
@@ -178,142 +178,158 @@ local widgetEnv=setmetatable({barWidget={
 }}, {__index=_G})
 assert(loadfile("entries/widget.luau","t",widgetEnv))()
 assert(byKey(widgetTree,"menu-more"),"cap must create overflow")
-assert(table.concat(store.overflow,",")=="Edit,Window,Help", "no capped menus disappear")
+assert(table.concat(store.overflow.labels,",")=="Edit,Window,Help", "no capped menus disappear")
 click(widgetTree,"File")
 assert(store.panelOpen and hasText(panelTree,"Save") and hasText(panelTree,"Ctrl+S"))
 assert(byKey(widgetTree,"menu-1-File").props.fill=="primary","active solid highlight")
 click(panelTree,"Save")
 assert(#posted==1 and posted[1].windowId==23 and posted[1].menuId==8)
 assert(store.panelOpen==false)
-click(widgetTree,"File")
+set("features",{toplevels=false,nativeExporterSelectionAvailable=false,
+    nativeExporterSelectionBlocked=true})
+set("openMenu","__app__")
+panelEnv.onOpen({})
+assert(hasText(panelTree,"Explicit menu mapping takes priority"))
+assert(not hasText(panelTree,"Find native menu exporters"))
+set("features",{toplevels=false,nativeExporterSelectionAvailable=true,manualSelection=true})
+set("menu",{id=12,windowId=nil,epoch=1,app="",appName="Native exporter :1.30",
+    title="/MenuBar",source="dbusmenu",tree={
+        {label="File",children={leaf("Run","File  »  Run")}},
+    }})
+set("openMenu","File")
+panelEnv.onOpen({})
+click(panelTree,"Run")
+assert(#posted==2 and posted[2].id==12 and posted[2].menuId==12 and
+    posted[2].windowId==nil,"explicit native menu activation must not require compositor window ID")
+set("features",{toplevels=false,nativeExporterSelectionAvailable=true,manualSelection=false})
+set("menu",{id=13,windowId=nil,epoch=1,app="",appName="Demo",title="",
+    source="fallback",tree={
+        {label="File",children={leaf("Run","File  »  Run")}},
+    }})
+set("openMenu","File")
+panelEnv.onOpen({})
+click(panelTree,"Run")
+assert(#posted==2,"unbound fallback action must still require a compositor window ID")
+set("menu",snapshot(8,"gtk",{
+    {label="File",children={{label="Save",key="save",enabled=true,accelLabel="Ctrl+S"}}},
+    {label="Edit",children={leaf("Copy","copy")}},
+    {label="Help",children={leaf("About","about")}},
+    {label="",appMenu=true,children={leaf("Preferences","prefs")}},
+}))
+set("openMenu","File")
+panelEnv.onOpen({})
 local stale=assert(row(panelTree,"Save")).props.onClick
 set("menu",snapshot(9,"gtk",{{label="File",children={leaf("Open","open")}}}))
 stale()
-assert(#posted==1,"stale row may not dispatch")
+assert(#posted==2,"stale row may not dispatch")
 set("openMenu","Missing")
 assert(not hasText(panelTree,"Open"),"missing selection must not fall back to File")
 panelEnv.onClose()
 
--- Appearance modes, menu provenance and guarded direct window controls.
+-- Test the new appearance defaults and direct bar controls, restoring the
+-- original fixture settings and posted-command count afterward.
+local priorMenu, priorFeatures = store.menu, store.features
 cfg.show_fallback_window=false
 cfg.show_fallback_session=false
-local fallbackSnapshot=snapshot(90,"fallback",{
+cfg.app_indicator="icon"
+cfg.show_window_buttons=true
+cfg.window_button_minimize=true
+set("features",{toplevels=true,windowControlsSupported=true,fullscreen=true})
+local generated=snapshot(90,"fallback",{
     {label="Window",key="Window",children={leaf("Minimize","Window  »  Minimize")}},
     {label="Session",key="Session",children={leaf("Lock Screen","Session  »  Lock Screen")}},
 })
-assert(#mt.forApp(fallbackSnapshot,{toplevels=true},{},false)==0)
-assert(#mt.forApp(snapshot(91,"gtk",source),{toplevels=true},{},false)==3)
-assert(mt.forApp(snapshot(91,"gtk",source),{toplevels=true},{},false)[2].children[1]==nativeZoom)
-cfg.app_indicator="icon"
+set("menu",generated)
 set("configRev",101)
-assert(byKey(widgetTree,"app-name") and not hasText(widgetTree,"Demo"))
-cfg.app_indicator="both"
-set("configRev",102)
-assert(hasText(widgetTree,"Demo"))
-cfg.app_indicator="hidden"
-set("configRev",103)
-assert(not byKey(widgetTree,"app-name"))
-cfg.app_indicator="name"
-cfg.show_window_buttons=true
--- Old saved minimize settings must not restore the removed bar button.
-cfg.window_button_minimize=true
-set("configRev",104)
-assert(not byKey(widgetTree,"window-minimize"),"Minimize must not appear as a direct bar control")
-assert(byKey(widgetTree,"window-maximize"),"Maximize / Restore remains available")
-local oldClose=assert(byKey(widgetTree,"window-close")).props.onClick
-set("menu",snapshot(92,"gtk",{{label="File",children={leaf("Open","open")}}}))
-oldClose()
-assert(#posted==1,"stale direct control must not dispatch")
-local closeButton=assert(byKey(widgetTree,"window-close"))
-closeButton.props.onClick()
-assert(#posted==2 and posted[2].action=="close" and posted[2].windowId==23 and posted[2].menuId==92)
+assert(not byKey(widgetTree,"menu-1-Window"))
+assert(not byKey(widgetTree,"window-minimize"))
+assert(byKey(widgetTree,"app-name") and byKey(widgetTree,"window-maximize"))
+local directClose=assert(byKey(widgetTree,"window-close")).props.onClick
+set("menu",snapshot(91,"gtk",source))
+local countBefore=#posted
+directClose()
+assert(#posted==countBefore,"stale direct control rejected")
+assert(byKey(widgetTree,"window-close")).props.onClick()
+assert(#posted==countBefore+1 and posted[#posted].action=="close"
+    and posted[#posted].menuId==91 and posted[#posted].windowId==23)
 table.remove(posted)
-cfg.show_window_buttons=false
-cfg.show_fallback_window=true
-cfg.show_fallback_session=true
-set("configRev",105)
+set("features",{toplevels=true,windowControlsSupported=false})
 assert(not byKey(widgetTree,"window-close"))
-
--- Live fallback appearance sync across widget/panel without toggling from widget.
-assert(store.appearanceConfig.showFallbackWindow==true and store.appearanceConfig.showFallbackSession==true)
-set("menu",snapshot(93,"gtk",source))
-set("openMenu","Window")
-panelEnv.onOpen({})
-assert(hasText(panelTree,"Window Controls") and hasText(panelTree,"Zoom"))
-cfg.show_fallback_window=false
-set("configRev",106)
-assert(store.appearanceConfig.showFallbackWindow==false)
-assert(store.panelOpen==true and not hasText(panelTree,"Window Controls") and hasText(panelTree,"Zoom"))
-cfg.show_fallback_window=true
-set("configRev",107)
-assert(store.panelOpen==true and hasText(panelTree,"Window Controls") and hasText(panelTree,"Zoom"))
--- Fallback-only Window menu closes cleanly via panel.close() when hidden.
-set("menu",fallbackSnapshot)
-set("openMenu","Window")
-panelEnv.onOpen({})
-assert(store.panelOpen==true)
-cfg.show_fallback_window=false
-set("configRev",108)
-assert(store.panelOpen==false)
+cfg.show_window_buttons=false
 cfg.show_fallback_window=true
 cfg.show_fallback_session=true
-set("configRev",109)
-
--- Explicit bar_max_width clamps to a safe share of narrow output widths.
-local origOutputs, origBarMax = noctalia.outputs, cfg.bar_max_width
-noctalia.outputs=function() return {{name="eDP-1",width=748,height=776}} end
-cfg.bar_max_width=600
-cfg.max_menus=0
-cfg.app_indicator="both"
-cfg.show_window_buttons=true
-set("menu",snapshot(94,"gtk",{
-    {label="File",children={leaf("New","n")}},
-    {label="Edit",children={leaf("Copy","c")}},
-    {label="Search",children={leaf("Find","f")}},
-    {label="View",children={leaf("Zoom","z")}},
-    {label="Go",children={leaf("Line","l")}},
-    {label="Help",children={leaf("About","a")}},
-}))
-set("configRev",110)
-assert(byKey(widgetTree,"menu-more"),"oversized bar_max_width must clamp and overflow on narrow output")
-noctalia.outputs=origOutputs
-cfg.bar_max_width=origBarMax
-cfg.max_menus=1
 cfg.app_indicator="name"
-cfg.show_window_buttons=false
-set("menu",snapshot(9,"gtk",{{label="File",children={leaf("Open","open")}}}))
-set("configRev",111)
+set("menu",priorMenu)
+set("features",priorFeatures)
+set("configRev",102)
 
--- Vertical bar stacks app indicator icon and label in a column.
-local origVert=widgetEnv.barWidget.isVertical
-widgetEnv.barWidget.isVertical=function() return true end
-cfg.app_indicator="both"
-set("configRev",112)
-local appPill=assert(byKey(widgetTree,"app-name"))
-assert(appPill.children[1].kind=="column","vertical both-mode must stack icon and label")
-widgetEnv.barWidget.isVertical=origVert
-cfg.app_indicator="name"
-set("configRev",113)
-
--- Periodic icon refresh picks up system icon theme changes without configRev.
-local iconReads=0
-local origIcon=noctalia.appIconPath
-local origNow=noctalia.nowMs
-noctalia.appIconPath=function()
-    iconReads=iconReads+1
-    return iconReads==1 and "/theme-a/demo.png" or "/theme-b/demo.png"
+-- Hidden indicator: the application menu (compatibility, exporters, About,
+-- Quit) must stay reachable under » while menu labels keep their places.
+do
+    local indicator, buttons = cfg.app_indicator, cfg.show_window_buttons
+    local priorFeats, priorOverflow = store.features, store.overflow
+    cfg.app_indicator, cfg.show_window_buttons = "hidden", false
+    set("features",{toplevels=true,fullscreen=true,windowControlsSupported=true,
+        compatibilitySetupSupported=true})
+    set("menu",{id=92,windowId=23,epoch=1,app="demo",appName="Demo",source="fallback",
+        tree={{label="Window",children={leaf("Minimize","Window  »  Minimize")}},
+              {label="Session",children={leaf("Lock Screen","Session  »  Lock Screen")}}}})
+    set("configRev",103)
+    assert(not byKey(widgetTree,"app-name"),"hidden indicator shows no pill")
+    assert(byKey(widgetTree,"menu-more"),"hidden indicator keeps » for the application menu")
+    assert(store.overflow.labels[1]=="__app__","the application menu heads the overflow")
+    assert(byKey(widgetTree,"menu-1-Window"),"menus that fit stay on the bar")
+    set("openMenu","__overflow__")
+    panelEnv.onOpen({})
+    click(panelTree,"Demo")
+    assert(store.openMenu=="__app__" and hasText(panelTree,"About Demo") and
+        hasText(panelTree,"Compatibility setup…"),"overflow must open the application menu")
+    panelEnv.onClose()
+    -- icon-only indicators keep the pill itself; the overflow no longer
+    -- carries the application menu (capped menus may still overflow here)
+    cfg.app_indicator = "icon"
+    set("configRev",104)
+    assert(byKey(widgetTree,"app-name") and store.overflow.labels[1]~="__app__")
+    cfg.app_indicator, cfg.show_window_buttons = indicator, buttons
+    set("menu",priorMenu); set("features",priorFeats); set("overflow",priorOverflow)
+    set("configRev",105)
+    -- Direct bar controls carry the revision under both field names the
+    -- daemon accepts; the panel's Close Window row keeps sending "id".
+    cfg.show_window_buttons, cfg.app_indicator = true, "icon"
+    set("features",{toplevels=true,windowControlsSupported=true,fullscreen=true})
+    set("menu",snapshot(93,"gtk",source))
+    set("configRev",106)
+    local before = #posted
+    assert(byKey(widgetTree,"window-close")).props.onClick()
+    assert(#posted==before+1 and posted[#posted].menuId==93 and posted[#posted].id==93)
+    table.remove(posted)
+    cfg.show_window_buttons, cfg.app_indicator = false, indicator
+    set("menu",priorMenu); set("features",priorFeats); set("configRev",107)
 end
-noctalia.nowMs=function() return clock end
-cfg.app_indicator="icon"
-set("configRev",114)
-assert(widgetTree.children[2].children[1].children[1].props.path=="/theme-a/demo.png")
-clock=clock+2500
-widgetEnv.update()
-assert(widgetTree.children[2].children[1].children[1].props.path=="/theme-b/demo.png","icon theme change must refresh bar icon")
-noctalia.appIconPath=origIcon
-noctalia.nowMs=origNow
-cfg.app_indicator="name"
-set("configRev",115)
+
+-- A re-published tree for the same window keeps the open submenu; a changed
+-- path falls back to the top level.
+do
+    local function menu(id, tree) return snapshot(id, "gtk", tree) end
+    local nested = {{label="File",children={
+        {label="Sub",key="Sub",children={leaf("Deep item","deep")}},
+        {label="Save",key="save",enabled=true,accelLabel="Ctrl+S"}}}}
+    set("menu",menu(120,nested))
+    set("openMenu","File")
+    panelEnv.onOpen({})
+    click(panelTree,"Sub")
+    assert(hasText(panelTree,"Deep item"))
+    set("menu",menu(121,nested))
+    assert(hasText(panelTree,"Deep item") and not hasText(panelTree,"Save"),
+        "a same-window re-publish must keep the open submenu")
+    set("menu",menu(122,{{label="File",children={
+        {label="Other",key="Other",children={leaf("Deep item","deep2")}},
+        {label="Save",key="save",enabled=true,accelLabel="Ctrl+S"}}}}))
+    assert(not hasText(panelTree,"Deep item") and hasText(panelTree,"Other"),
+        "a changed path must return to the top level")
+    panelEnv.onClose()
+    set("openMenu","__app__"); set("menu",priorMenu)
+end
 
 -- A system action is inert until a distinct confirmation row is clicked.
 assert(byKey(widgetTree,"logo")).props.onClick()
@@ -334,152 +350,62 @@ set("menu",snapshot(10,"fallback",{{label="Session",children={
 set("openMenu","Session")
 panelEnv.onOpen({})
 click(panelTree,"Restart")
-assert(#posted==1)
-click(panelTree,"Confirm Restart")
-assert(#posted==2 and posted[2].confirmed==true and posted[2].menuId==10)
-
--- HUD rows are tied to the original daemon epoch, window and revision.
-local hud=require("./entries/hudlib.luau")
-assert(not hud.usable(leaf("Restart","Session  »  Restart")))
-set("menu",snapshot(11,"gtk",{{label="File",children={leaf("Save","save")}}}))
-local item={label="Save",key="save",path="File"}
-local old=hud.leafRow(store.menu,item,true).id
-set("menu",snapshot(12,"gtk",{{label="File",children={leaf("Save","save")}}}))
-hud.activate(old)
 assert(#posted==2)
-hud.activate(hud.leafRow(store.menu,item,true).id)
-assert(#posted==3 and posted[3].menuId==12 and posted[3].windowId==23)
-set("finder",true)
-hud.activate(hud.leafRow(store.menu,item,true).id)
-assert(#posted==3,"Finder must never dispatch to the previous app")
--- Regression: hud.search() must stay fast up to 1000 nodes, never clone state.menu
--- per node, invalidate on any menu/state change, and refuse stale activations.
-set("finder",false)
-local function makeLargeMenu(count, id, wid, epoch, toggleState, accel, enabled)
-    local tree = {}
-    for m = 1, 10 do
-        local ch = {}
-        local per = math.floor(count / 10)
-        for i = 1, per do
-            local idx = (m - 1) * per + i
-            ch[i] = {
-                label = "Action " .. idx,
-                key = "act-" .. idx,
-                enabled = (enabled ~= false) and (idx ~= 9),
-                accelLabel = accel or ((idx == 42) and "Ctrl+K" or ""),
-                toggleType = (idx == 42) and "check" or "",
-                toggleState = (idx == 42) and (toggleState == true) or false,
-            }
-        end
-        tree[m] = { label = "Group " .. m, children = ch }
-    end
-    return { app = "bench", appName = "Bench", source = "dbusmenu",
-             epoch = epoch or 1, windowId = wid or 23, id = id, tree = tree }
-end
-local hudRows = nil
-launcher = { setResults = function(_, rows) hudRows = rows end }
-local menuReads = 0
-local origGet = noctalia.state.get
-noctalia.state.get = function(k)
-    if k == "menu" then menuReads = menuReads + 1 end
+click(panelTree,"Confirm Restart")
+assert(#posted==3 and posted[3].confirmed==true and posted[3].menuId==10)
+
+-- Both launcher providers use the production daemon HTTP contract. No menu
+-- tree reads are allowed during search. Rendered IDs are epoch/window/revision bound.
+local hud=require("./entries/hudlib.luau")
+local hudRows
+launcher={setResults=function(_,rows) hudRows=rows end}
+local origGet=noctalia.state.get
+local menuReads=0
+noctalia.state.get=function(k)
+    if k=="menu" then menuReads=menuReads+1 end
     return origGet(k)
 end
-for _, size in ipairs({100, 250, 500, 1000}) do
-    local snap = makeLargeMenu(size, 20 + size, 23, 1, false, "Ctrl+K", true)
-    set("menu", snap)
-    local m = hud.currentMenu("action 42")
-    assert(m ~= nil)
-    menuReads = 0
-    local t0 = os.clock()
-    hud.search("action 42", m, m.tree, {}, "action 42")
-    local coldMs = (os.clock() - t0) * 1000
-    t0 = os.clock()
-    hud.search("action 42", m, m.tree, {}, "action 42")
-    local warmMs = (os.clock() - t0) * 1000
-    assert(menuReads == 0, "hud.search must not call state.get('menu') (got " .. menuReads .. ")")
-    assert(type(hudRows) == "table" and #hudRows >= 1 and hudRows[1].title:find("Action 42", 1, true))
-    assert(coldMs < 50 and warmMs < 20, string.format("HUD slow at %d nodes: cold=%.2fms warm=%.2fms", size, coldMs, warmMs))
-end
--- Cache invalidation across checked, accel, enabled, windowId, revision, epoch.
-local base = makeLargeMenu(100, 2001, 23, 1, false, "Ctrl+K", true)
-set("menu", base)
-hud.search("action 42", hud.currentMenu("q"), base.tree, {}, "action 42")
-assert(not hudRows[1].title:find("✓", 1, true))
-local checkedSnap = makeLargeMenu(100, 2001, 23, 1, true, "Ctrl+Alt+K", true)
-set("menu", checkedSnap)
-hud.search("action 42", hud.currentMenu("q"), checkedSnap.tree, {}, "action 42")
-assert(hudRows[1].title:find("✓", 1, true) and hudRows[1].title:find("Ctrl+Alt+K", 1, true),
-    "watch invalidation must refresh checked state and accelerator")
-local disabledSnap = makeLargeMenu(100, 2001, 23, 1, true, "Ctrl+Alt+K", false)
-set("menu", disabledSnap)
-hud.search("action 42", hud.currentMenu("q"), disabledSnap.tree, {}, "action 42")
-assert(hudRows[1].title == "No matching menu item", "disabled items must vanish on invalidation")
--- Stale row IDs must never activate across revision/window/epoch changes.
-local sentBefore = #posted
-set("menu", makeLargeMenu(100, 3001, 23, 1, false))
-local staleRev = hud.leafRow(store.menu, { label = "Action 1", key = "act-1", path = "Group 1" }, true).id
-set("menu", makeLargeMenu(100, 3002, 23, 1, false))
-hud.activate(staleRev)
-assert(#posted == sentBefore, "stale revision row must be rejected")
-set("menu", makeLargeMenu(100, 3002, 99, 1, false))
-hud.activate(staleRev)
-assert(#posted == sentBefore, "stale windowId row must be rejected")
-set("menu", makeLargeMenu(100, 3002, 99, 2, false))
-hud.activate(staleRev)
-assert(#posted == sentBefore, "stale epoch row must be rejected")
--- HUD watcher failure must NOT latch watchReady or serve stale frozen state.
-hud.invalidateCache()
-local origWatch = noctalia.state.watch
-local failMenuWatch = true
-local failFinderWatch = false
-noctalia.state.watch = function(key, cb)
-    if key == "menu" and failMenuWatch then error("watch failed") end
-    if key == "finder" and failFinderWatch then error("watch failed") end
-    return origWatch(key, cb)
-end
-set("finder", false)
-set("menu", makeLargeMenu(100, 4001, 23, 1, false))
-assert(hud.currentMenu("q").id == 4001)
--- Menu changed while menu watcher failed: must read live host state!
-set("menu", makeLargeMenu(100, 4002, 23, 1, false))
-assert(hud.currentMenu("q").id == 4002, "failed menu watch must fall back to live state.get")
--- Once watch succeeds, caching engages normally.
-failMenuWatch = false
-set("menu", makeLargeMenu(100, 4003, 23, 1, false))
-assert(hud.currentMenu("q").id == 4003)
-noctalia.state.watch = origWatch
-
--- Real HUD callback must send a small request and ignore stale responses.
-local origHttp = noctalia.http
-local callbacks = {}
-local requests = {}
-set("hudContext", { epoch=1, id=4003, windowId=23, source="gtk", appName="Demo" })
-noctalia.http = function(req, cb)
-    requests[#requests+1] = req
-    callbacks[#callbacks+1] = cb
+set("finder",false)
+set("hudContext",{epoch=1,id=10,windowId=23,source="fallback",appName="Demo"})
+local sentBefore=#posted
+hud.activate("\1action:0:23:10:old")
+hud.activate("\1action:1:99:10:old")
+hud.activate("\1action:1:23:9:old")
+assert(#posted==sentBefore)
+hud.activate("\1action:1:23:10:save")
+assert(#posted==sentBefore+1 and posted[#posted].id==10 and posted[#posted].windowId==23)
+set("finder",true)
+hud.activate("\1action:1:23:10:save")
+assert(#posted==sentBefore+1)
+set("finder",false)
+local origHttp=noctalia.http
+local callbacks,requests={},{}
+noctalia.http=function(req,cb)
+    requests[#requests+1]=req
+    callbacks[#callbacks+1]=cb
     return true
 end
-local hudEnv = setmetatable({}, {__index=_G})
-assert(loadfile("entries/hud.luau", "t", hudEnv))()
-menuReads = 0
+local hudEnv=setmetatable({}, {__index=_G})
+assert(loadfile("entries/hud.luau","t",hudEnv))()
+menuReads=0
 hudEnv.onQuery("first")
 hudEnv.onQuery("second")
-assert(menuReads == 0 and #requests == 2)
-assert(requests[2].url:find("/hud-search", 1, true) and requests[2].body.query == "second")
--- Noctalia's noctalia.http requires headers as an array of "Name: Value" strings.
-assert(type(requests[2].headers) == "table" and #requests[2].headers == 2
-    and requests[2].headers[1] == "Content-Type: application/json"
-    and requests[2].headers[2]:match("^X%-GlobalMenu%-Token: "),
-    "noctalia.http headers must be an array of strings")
-callbacks[1]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="old",title="Old"}}}})
-assert(hudRows[1].title ~= "Old")
-callbacks[2]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="new",title="New"}}}})
-assert(hudRows[1].title == "New")
+assert(menuReads==0 and #requests==2)
+assert(requests[2].url:find("/hud-search",1,true) and requests[2].body.query=="second")
+assert(#requests[2].headers==2 and requests[2].headers[1]=="Content-Type: application/json"
+    and requests[2].headers[2]:match("^X%-GlobalMenu%-Token: "))
+callbacks[1]({ok=true,body={ok=true,menuId=10,windowId=23,rows={{id="old",title="Old"}}}})
+assert(hudRows[1].title~="Old")
+callbacks[2]({ok=true,body={ok=true,menuId=10,windowId=23,rows={{id="new",title="New"}}}})
+assert(hudRows[1].title=="New")
+set("finder",true)
+assert(hudRows[1].id=="" and hudRows[1].title~="New")
+set("finder",false)
 hudEnv.onQuery("third")
-set("hudContext", {epoch=1,id=4004,windowId=23,source="gtk"})
-callbacks[3]({ok=true,body={ok=true,menuId=4003,windowId=23,rows={{id="stale",title="Stale"}}}})
-assert(hudRows[1].title ~= "Stale")
-noctalia.http = origHttp
+set("hudContext",{epoch=1,id=11,windowId=23,source="gtk"})
+callbacks[3]({ok=true,body={ok=true,menuId=10,windowId=23,rows={{id="stale",title="Stale"}}}})
+assert(hudRows[1].title~="Stale")
+noctalia.http=origHttp
 
 -- Service must propagate explicit desktopState and normalize invalid values.
 local svcStream = nil

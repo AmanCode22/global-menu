@@ -1,0 +1,96 @@
+name: Offline menu regression
+on:
+  pull_request:
+    paths:
+      - 'daemon/**'
+      - 'entries/**'
+      - 'plugin.toml'
+      - 'translations/**'
+      - 'tests/**'
+      - '.github/workflows/offline-menu.yml'
+  push:
+    branches:
+      - 'main'
+    paths:
+      - 'daemon/**'
+      - 'entries/**'
+      - 'plugin.toml'
+      - 'translations/**'
+      - 'tests/**'
+      - '.github/workflows/offline-menu.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  daemon:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile Python modules
+        run: python -m compileall -q daemon
+      - name: Run offline daemon suites
+        working-directory: daemon
+        run: python -m unittest discover -v -p 'test_*.py'
+      - name: Validate plugin metadata, translations, and shortcut archive
+        run: |
+          python - <<'PY'
+          import json, tomllib, zipfile
+          from pathlib import Path
+          with open("plugin.toml", "rb") as stream:
+              tomllib.load(stream)
+          for path in sorted(Path("translations").glob("*.json")):
+              json.loads(path.read_text(encoding="utf-8"))
+          with zipfile.ZipFile("daemon/shortcuts/apps.zip") as archive:
+              assert archive.testzip() is None
+              for name in archive.namelist():
+                  if name.endswith(".json"):
+                      json.loads(archive.read(name))
+          PY
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Lua 5.4
+        run: |
+          if ! command -v lua5.4 >/dev/null || ! command -v luac5.4 >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y lua5.4
+          fi
+      - name: Check frontend syntax
+        run: |
+          for file in entries/*.luau; do
+            luac5.4 -p "$file"
+          done
+      - name: Run frontend harnesses
+        run: |
+          lua5.4 tests/independent.lua
+          lua5.4 tests/overflow.lua
+
+  live-bus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fedora 44 system Python and native GLib bindings
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src fedora:44 bash -ec '
+            dnf -y install python3 python3-dbus python3-gobject-base dbus-daemon dbus-tools
+            python3 -c "import sys, dbus, gi; print(sys.version); assert sys.version_info[:2] == (3, 14)"
+            bash tests/stress.sh
+          '
