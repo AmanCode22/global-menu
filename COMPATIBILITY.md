@@ -1,78 +1,51 @@
-# PR 13 implementation and evidence matrix
+# PR #13 Implementation and Evidence Matrix
 
-Implemented means the code path exists and has been inspected or exercised
-offline. Partial means a requirement has a known scope or coverage gap.
-Missing means the capability or evidence has not been delivered. No row
-implies live desktop validation. See [manual checks](LIVE_CHECKS.md) and the [Phase 6 live report](PHASE6_FINAL_REPORT.md).
+*Updated through Phase 8C (`ee3c84f`) and Phase 9.1 (`7f98582`).*
 
-| Specification area | Status | Implementation and remaining work |
-|---|---|---|
-| 1. Registered and unregistered D-BusMenu → GTK → mapping → cache → discovery → fallback | Implemented | Daemon resolves lower sources during native probing. Blank mappings stop fallthrough. |
-| 1. User overrides, settings and application mappings | Implemented | Existing archive retained. 293 mappings loaded offline. No silent install, session setting change, sandbox override or forced X11. |
-| 1–2. Orbit 716011c and fc2150e | Partial | PID probing, timeout, negative cache, immediate fallback, duplicate snapshot suppression and stale generation rejection adapted. Real switching and flicker remain untested. |
-| 3. Focus identity and process reuse | Partial | niri window ID, app ID, PID and start time plus wlr activation. No PID proof on wlr alone. Title is not activation proof. |
-| 3. Same-ID native windows | Partial | Independent process windows use focused PID and unique owner. Shared-process GTK app actions and explicit active groups supported. No universal XID-to-niri mapping for ambiguous shared-process D-BusMenu. |
-| 3. Flatpak and XWayland | Partial | Exact PID or verified proxy listener and sandbox socket. Different parents and mount roots tested with synthetic procfs. Satellite is excluded from exact PID proof. Restricted procfs can prevent a match. |
-| 3. Export discovery and tray exclusion | Partial | Bounded introspection of MenuBar, GTK module and registered paths. Resolve well-known owners and exclude exact SNI Menu references found on inspected paths. Nonstandard deeply nested notifier paths and changing tray references require further coverage. |
-| 3. Native protocol | Partial | GetLayout, AboutToShow, group subscriptions, properties, toggles and GTK actions supported. Some reader calls remain synchronous in the companion. No general guarantee on late unregistered exports without a new resolve. |
-| 4. AT-SPI bus and traversal | Implemented | Explicit opt-in, IsEnabled, private bus, numeric roles, two-word states, bounded walk, owner checks and cancellation. Unsupported Cache.GetItems is never called. |
-| 4. Generic and translated commands | Partial | Menu ancestry and matching popup ownership. Generic labels rehydrated from salted fingerprints. Dynamic groups and risky labels filtered. Some localized or ambiguous content omitted. |
-| 4. Cache privacy and storage | Partial | Atomic 0600 records, 0700 directory, schema, size cap, restricted verbatim vocabulary, no persisted live state or addresses. Heuristics cannot classify arbitrary sensitive labels perfectly. |
-| 5. Setup, cancel, clear, source and retry | Implemented | Opt-in plugin setting, widget setup text, app panel actions and About source. Clear retains a lock. Show app name must be enabled for controls. |
-| 5. Failure locks and concurrency | Implemented | Interruption lock precedes learning. Invalid, failed and cancelled records block automatic relearning. Pending work cancelled and stale completions ignored. |
-| 5. Discovery and cleanup | Partial | Alt limited to Notion. Menu roles, expandable and has-popup states support generic lazy learning. Focus guard blocks cleanup on a changed window. Unprovable detached associations are refused. |
-| 6. Structural replay, routes and stale variants | Partial | Validate menu bar, ancestors, role, label, owner, popup and current leaf. One record per app with optional build fingerprint, bounded process/window variants in RAM, and selected-page checks. Unknown builds cannot invalidate automatically. |
-| 6. Enabled, checked and radio states | Partial | Live reads on learn, focus, manual load and after dispatch. Named lazy commands validate on use. Fingerprint-only hidden labels still need a live read. Isolated per-owner listener batches known object changes. Closed popup objects can disappear. |
-| 6. Accelerators and named actions | Partial | Space, tab and GetActions hints parsed. Verified Notion Actual Size accelerator, named direct actions and narrowly scoped unnamed actions. Other accelerator hints are display-only. |
-| 6. Guided navigation | Partial | Bounded Down batches, focus guards and selected/focused, enabled, visible and showing target check before Enter. No blind second dispatch. Keyboard layout, focus races and desktop timing remain unverified. |
-| 6. AccessKit / generic command surfaces | Partial | Explicit selectors plus automatic visible toolbar, nested group, zoom-pair, standard command-panel and verified ribbon-tab discovery. Explicit tab selection reads the next surface; no automatic tab cycling. Uncertain content is refused. WordCraft Home and Insert verified. Font combo accepted focus only. |
-| 7. Notion and WorkBuddy | Partial | Exact WorkBuddy label and shared-branch route fixtures, synthetic nested Chromium popups, verified cleanup between headings and batched navigation covered. Notion logged Print and three View commands. WorkBuddy startup failed before a safe leaf command was available. |
-| 7. WordCraft, DeckCraft, ArtCraft and LocalSend | Partial | Framework-independent visible command discovery and optional selectors, proxy handling. WordCraft panel tab switching, live changes and cache reuse verified in nested Niri. DeckCraft and ArtCraft activation remain unverified. |
-| 7. ExcaliApp and inner menu | Partial | GTK module discovery, per-process launch and recovery documented. Inner hiding left to supported module settings. Native Wayland Tauri unverified. |
-| 7. FeatherPad, Mousepad, GNOME Text Editor, Ptyxis, Zed and mpv | Missing | No new live regression evidence for these apps. Existing backends and mappings retained. |
-| 8. Offline suites and CI | Implemented | Original daemon script plus unittest discovery, Python 3.11–3.14. Fedora 44 integration runs dbus-run-session, GLib, dbus-python and fixture applications. Tests use production resolver, cache, menu reader, dispatch, protocol and focus code. |
-| 8. Shell runtime integration | Partial | Production widget, panel and HUD callbacks exercised in a Lua harness with simulated host APIs. Chrome New Tab and overflow verified in nested Niri. No new Mousepad run. |
-| 8. Desktop benchmarks | Partial | Local idle CPU and RSS plus two crash dismissal measurements. No p95 or sustained-load study. |
-| 8. Documentation and rollback | Implemented | README, LIVE_CHECKS, matrix and draft PR. No merge. |
+**Implemented** means the code path exists and is exercised offline. **Verified live** means observed directly in an isolated GPU-backed nested session. **Partial** means a known scope or upstream/environment gap remains. **Not tested** means the runtime binary or environment was unavailable or excluded. See [manual checks](LIVE_CHECKS.md) and archived reports in [`docs/reports/`](docs/reports/) — notably [Phase 6](docs/reports/PHASE6_FINAL_REPORT.md), [Phase 8A](docs/reports/PHASE8A_REPORT.md), [Phase 8B.3](docs/reports/PHASE8B3_REPORT.md), [Phase 8B.4](docs/reports/PHASE8B4_REPORT.md), [Phase 8B.5](docs/reports/PHASE8B5_REPORT.md), and [Phase 8C](docs/reports/PHASE8C_REPORT.md).
 
-## Original offline fixture coverage
+## Architecture & Capability Matrix (Phases 6–9.1)
 
-The kit's 25 suggested cases are represented by production-facing tests
-instead of an adapter. This mapping describes scope, not 25 additional passes.
+| Area | Status | Evidence & Remaining Limits |
+| --- | --- | --- |
+| Protocol-first Wayland tracking (`zwlr_foreign_toplevel_manager_v1`, `ext_workspace_manager_v1`, `ext_foreign_toplevel_list_v1`) | Implemented & Verified live (niri) | Direct protocol bindings active in `waybridge.py`, `ext_workspace.py`, and `ext_toplevel_list.py`. Optional occupancy/identity adapters: niri (`niri` IPC), Hyprland (`hyprctl`), Sway (`swaymsg`), Umbriel. |
+| Capability Levels A–D & honest degradation | Verified live (niri & IPC-less) | Level A (niri full identity + Discovery Shield), Level B (nested niri with `NIRI_SOCKET` disabled: `windowControlsSupported: true`, `discoverySupported: false`), Level C (manual D-BusMenu/GTK exporter bound to live sender & PID lifetime), Level D (no window tracking / no exporter). Zero fabricated window or process associations. |
+| Manual native exporter discovery & selection (`dbusmenu` & `gtk`) | Verified live (IPC-less & WorkBuddy AI) | `discoverExporters` + `selectExporter` (`scan`, `exporter`) promote Level B/D → C; `clearExporter` immediately downgrades C → B. Real `Event(2, "clicked")` and `org.gtk.Actions.Activate("ping")` verified inside exporting processes in [Phase 8C](docs/reports/PHASE8C_REPORT.md). WorkBuddy AI manual D-BusMenu verified in [Phase 8B.4](docs/reports/PHASE8B4_REPORT.md). Phase 9.1 (`7f98582`) fixed duplicate `command-result` emission on failed manual-exporter `activate`. |
+| Native protocol safety (Orbit #35/#36/#37 ideas) | Implemented & Verified offline | Strict `Event` variant typing, duplicate/root/unresolved ID refusal (`ambiguous`), balanced lazy submenu cleanup (`opened`/`closed`), bounded timeouts, and transient GTK `DescribeAll` retry in `daemon/test_final_fixes.py`. |
+| Focus identity, strict integer revisions & stale rejection | Verified live (IPC-less) & offline | Strict integer revision checks across `id` and `menuId` (both required valid when present), generation/window/process start-time guards, empty-known-workspace stale state clearing ([Phase 8B.4](docs/reports/PHASE8B4_REPORT.md)), and synchronous `_emit_window_state()` before `emit_menu()` to prevent Finder flashes. |
+| Reversible `compat_setup.py` (opt-in) | Verified live (Notion login) & offline | Writes overrides only after explicit approval; uses `0600` SHA-256 recovery journals (retained whenever applied bytes cannot be established); rejects symlink traversal, stale PIDs, `--talk-name=*`, and `--no-sandbox`; emits narrow `--talk-name=org.a11y.Bus` **only** for Chromium/Electron Flatpaks ([Phase 8B.3](docs/reports/PHASE8B3_REPORT.md)). Byte-for-byte restore and user-edit preservation verified. |
+| AT-SPI discovery, Discovery Shield & privacy cache | Verified live (niri) & offline | Opt-in, private `dbus-run-session`/bus helper, numeric roles, bounded walks, `0700`/`0600` atomic cache (256 KiB cap), salted fingerprints for non-standard labels, failure locks, and Discovery Shield required for cold learning on niri. Cold shield placement on Hyprland/Sway is not implemented. |
+| Delayed activation outcomes & unverified tab guard | Verified offline | `_run_command()` defers `command-result` for async worker dispatches and reports actual outcome (`ok: false` with refusal code on `access_busy`, `generation_changed`, `Activation unverified`, or worker submission errors). |
+| Lazy concurrent HUD index (`/hud`, `/menuhud`) | Verified live & benchmarked | Immutable JSON snapshot built lazily on the HTTP thread (`_hud_build_lock`); publications never block on HUD builds and superseded builds return `None` (`/hud-search` responds `{"ok": false}` cleanly). Local i3-6100U A/B ([Phase 8C](docs/reports/PHASE8C_REPORT.md)): **−99.0% to −99.9%** `emit_menu` median cost, **−99.9%** rapid burst CPU, **−1.8 MiB** RSS. |
+| Noctalia v5.8.0 frontend, appearance & overflow | Verified live & Lua suites | Local plugin loads cleanly (`plugin_api = 42`, `0 errors, 0 warnings`). Default `both` indicator, `hidden` indicator preserving `»` overflow access, Finder empty-workspace transitions, narrow capped bars, vertical bars (`thickness = 52` clips long app names — known Noctalia label-width constraint from [PR #15](docs/reports/PR15_ACCEPTANCE_REPORT.md)), and open-submenu retention (`navPathValid()`). |
+| Daemon restart recovery | Verified live & Lua suites | Heartbeat-loss fallback recovered in `17.14 s` respawn / `17.59 s` ready with zero crash loop; fast `GLOBAL_MENU_STREAM_EXIT` reset and `MAX_FAILED_STARTS = 3` cap verified in `tests/independent.lua`. |
 
-| Fixture group | Coverage |
-|---|---|
-| Nine priority and lock cases | Backend tests cover native choice, blank and configured mappings, cache, disabled settings, first attempt, interruption and lock handling. Native probing is independent of accessibility locks. |
-| Three native filtering cases | Protocol.test_native_paths exercises a tray reference beside genuine D-BusMenu and GTK objects and rejects nodes without menu interfaces. |
-| Six activation guards | Window changes, stale routes, disabled and hidden states, mismatched owner and positive dispatch are exercised through the live-code paths. |
-| Three retry cases | No implicit second dispatch on timeout or acceptance. Guided input is allowed after no suitable action was found before dispatch. |
-| Four identity cases | Exact PID, satellite rejection and unverified or verified proxy checks. Socket fixture uses synthetic listener and app mount paths. |
+## Application Compatibility Matrix
 
-## Orbit upstream check (2026-12-26)
+| Application | Source / Packaging | Status | Evidence & Notes |
+| --- | --- | --- | --- |
+| **GNOME Text Editor** (`org.gnome.TextEditor`) | Shortcut / GTK4 Wayland | **Verified live** | Rendered menus inside Noctalia v5.8.0 across default, `hidden`, narrow, and vertical bars; Finder transition clean ([Phase 8C](docs/reports/PHASE8C_REPORT.md)). |
+| **Nautilus** (`org.gnome.Nautilus`) | Shortcut / GTK4 Wayland | **Verified live** | `File › New Tab (Ctrl+T)` → `ok: true`, `pixels_changed: true` ([Phase 8B.3](docs/reports/PHASE8B3_REPORT.md)). |
+| **Loupe** (`org.gnome.Loupe`) | Shortcut / GTK4 Wayland | **Verified live** | 5 menus loaded, `hud_ok: true` ([Phase 8A](docs/reports/PHASE8A_REPORT.md)). |
+| **Firefox** (`org.mozilla.firefox`) | Shortcut / Wayland | **Verified live** | 9 menus, `File › New Window (Ctrl+N)` → `ok: true`, new window mapped ([Phase 8B.3](docs/reports/PHASE8B3_REPORT.md)). |
+| **Google Chrome** (`google-chrome-stable`) | Shortcut / Wayland | **Verified live (partial)** | 9 menus loaded, `File › New Window (Ctrl+n)` → `ok: true` with `--password-store=basic` ([Phase 8A](docs/reports/PHASE8A_REPORT.md), [Phase 8B.3](docs/reports/PHASE8B3_REPORT.md)). |
+| **Zed** (`dev.zed.Zed`) | Shortcut / GPUI Wayland | **Verified live** | 6 menus loaded, `hud_ok: true` ([Phase 8A](docs/reports/PHASE8A_REPORT.md)). |
+| **Notion** (`com.notion.app.desktop.notion`) | Flatpak / Wayland | **Verified live (login)** / **Not tested (workspace)** | Full `compat_setup.py` flow with narrow `--talk-name=org.a11y.Bus` registered `Notion` (`Chromium`, `children: 1`) on AT-SPI and restored cleanly; authenticated workspace intentionally untouched ([Phase 8B.3](docs/reports/PHASE8B3_REPORT.md)). |
+| **WorkBuddy AI** (`workbuddyai`) | Manual D-BusMenu / XWayland | **Verified live (Level C)** | 26 D-BusMenu items discovered across 5 menus; `About WorkBuddy AI` → `ok: true`; `clearExporter` downgraded `C → B` immediately ([Phase 8B.4](docs/reports/PHASE8B4_REPORT.md)). |
+| **WordCraft** (`ai.storyteller.wordcraft --sample`) | AccessKit / Wayland | **Partial (upstream limit)** | `Tabs › Insert`, `View › Zoom In` (`100% → 110%`), and `Font › Font` focus verified ([Phase 8B.4](docs/reports/PHASE8B4_REPORT.md)). Wide `1150px` tree inspection ([Phase 8C](docs/reports/PHASE8C_REPORT.md)) confirmed neither `Font` combobox (`role=11`) nor child `Fonts` button (`role=43`) exposes `EXPANDABLE`, `expand`/`show menu`, or any AT-SPI popup list nodes after `DoAction(0)`. |
+| **DeckCraft** (`deckcraft --sample`) | AccessKit / Wayland | **Partial (upstream defect)** | Discovery, structural cache reuse, and `View › Zoom In` pixel change verified ([Phase 8B.3](docs/reports/PHASE8B3_REPORT.md), [Phase 8B.4](docs/reports/PHASE8B4_REPORT.md)). Direct `DoAction(0)` on `Insert` (`role=37`), bypassing the daemon, returned `true` while leaving `Home` `SELECTED` ([Phase 8C](docs/reports/PHASE8C_REPORT.md)). PR #13 reports `Activation unverified` (`ok: false`). |
+| **ArtCraft Launcher** | AccessKit / Wayland | **Partial** | Generic discovery (`Tools`: `Minimize`, `Maximize`, `Close`, `Settings`) verified ([Phase 8B.3](docs/reports/PHASE8B3_REPORT.md)); execution untested. |
+| **JetBrains IDEs** | D-BusMenu | **Not tested** | Not installed locally; synthetic exporter regressions pass in `daemon/test_final_fixes.py`. |
+| **GIMP** | GTK / D-Bus | **Not tested** | Not installed locally. |
+| **Hyprland / Sway** | Wayland compositors | **Not tested (runtime)** | Neither binary installed locally; offline IPC/capability regression tests retained. |
+| **Legcord / Mousepad** | — | **Not tested** | Legcord excluded by policy; Mousepad not installed locally. |
 
-The upstream default branch's latest commits remain [fc2150e (#35)](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e) and [716011c (#36)](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2), dated December 15. Their applicable discovery/fallback ideas are already adapted above; no new upstream commits were found. GNOME-specific UI code is not copied into Noctalia.
+## Verification & Rollback
 
-## Cross-compositor identity follow-up
+- **Offline & live D-Bus suites:** Python 3.13 & 3.14 (`compileall`, `test_daemon.py`, `unittest discover`), `luac -p entries/*.luau`, `lua tests/independent.lua`, `lua tests/overflow.lua`, `noctalia plugins lint .`, `git diff --check`, and `bash tests/stress.sh`.
+- **Hosted CI:** Python 3.11–3.14, frontend regression suites, and live D-Bus stress tests on PR #13.
+- **Original menu visibility:** Never forced hidden; keep each app's own menu visible until native parity is verified. Re-enabling GTK's module option (`org.appmenu.gtk-module.wayland always-show-inner-menu true`) or removing the per-process override restores inner menus immediately.
 
-- niri, Hyprland and Sway: bounded IPC identity providers; live PID start-time and single-window proof. New providers have offline fixture tests only.
-- Other compositors exposing wlr foreign-toplevel management: native menus and explicit mappings remain available subject to existing identity and keyboard guards; PID-dependent AT-SPI refuses without a provider.
-- Compositors lacking focus/foreign-toplevel capability: no full compatibility claim. KDE/GNOME need additional compositor-side integration.
-- Imported native export deduplication is limited to identical owner/path; competing same-tier exports are refused. State-only D-BusMenu updates republish without GetLayout; removed or key/structure-changing properties rebuild first. Hung or inaccessible owners discard incomplete results to avoid tray misclassification.
+## Orbit Upstream Tracking
 
-## Phase 6 placement and internal menus
-
-Cold AT-SPI learning requires a proven Niri workspace, target window and
-named Noctalia output. The other identity providers do not implement shield
-placement. On those providers native menus and shortcut mappings retain
-their existing guards. No separate shield switch or blur API is used.
-
-Keep the application's original menu until equivalent actions have been
-tested. The plugin changes no global GTK settings and implements no forced
-hiding. Framework support varies.
-
-| Framework | Reversible approach and limits |
-|---|---|
-| GTK 3 using the installed Wayland appmenu module | The installed org.appmenu.gtk-module.wayland schema exposes always-show-inner-menu, whitelist and blacklist. Registrar presence alone cannot prove action parity. For an isolated launch use a dedicated profile with the inner menu kept visible during testing. Only opt into module-controlled hiding after parity checks. Restart without the per-process module override to undo that launch choice. No shared dconf keys were changed. |
-| Qt | An application can use QMenuBar native integration. The platform plugin and app control export and fallback. The test fixture exported to D-BusMenu. There is no verified plugin-side switch for arbitrary running Qt applications. |
-| Electron and Chromium | Only use an app's own supported menu visibility setting if available. Hiding an AT-SPI source can remove the objects needed for activation. Notion's temporary Alt reveal remains guarded. |
-| AccessKit, custom ribbons, GTK 4 and libadwaita | No verified general hiding mechanism. Keep command ribbons, header bars and application menus available. |
+Applicable ideas from Orbit [#35 (`fc2150e`)](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e), [#36 (`716011c`)](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2), and PR #37 (strict `Event` variant typing, duplicate ID handling, lazy submenu cleanup, bounded timeouts) are integrated in the Python/Luau stack without GNOME extension dependencies.

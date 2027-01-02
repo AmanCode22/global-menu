@@ -1,6 +1,6 @@
 # Fedora 44, niri and Noctalia acceptance checks
 
-Start with [the Mousepad, Chrome and overflow retest](DESKTOP_REGRESSIONS.md).
+Start with [the Mousepad, Chrome and overflow retest](docs/reports/DESKTOP_REGRESSIONS.md).
 
 These are pending live tests. Use a separate session, blank documents and
 one test window initially. Record app versions and source, cold/warm/restart

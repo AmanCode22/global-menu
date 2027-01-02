@@ -27,10 +27,27 @@ under a » button instead of being cut off.
 - `wtype` on `PATH` if you want **shortcut menus**: item clicks either
   activate a GTK action on the application's own action bus (GIMP-style
   mappings) or synthesize real keystrokes into the focused window.
-- Window tracking uses the standard `wlr_foreign_toplevel_management_unstable_v1`
-  Wayland protocol, so any compositor that speaks it works identically —
-  Hyprland, niri, sway, river, Wayfire, labwc, KWin, MangoWC and others.
-  On niri the daemon also checks focused-window identity through niri msg.
+- Window tracking is **protocol-first**, binding the standard Wayland
+  protocols where advertised: `zwlr_foreign_toplevel_manager_v1` (window
+  tracking and management), `ext_workspace_manager_v1` (workspace topology
+  and occupancy), and `ext_foreign_toplevel_list_v1` (toplevel enumeration).
+  Optional compositor adapters supplement process-identity proof and
+  workspace occupancy without claiming identical capabilities on every
+  desktop: **niri** (`niri` IPC), **Hyprland** (`hyprctl`), **Sway**
+  (`swaymsg`), and **Umbriel** (window-geometry actions and occupancy).
+  The daemon reports an honest **Capability Level (A–D)** at runtime:
+  - **Level A:** Verified focus identity + process PID + workspace placement
+    (full automatic discovery, Discovery Shield, native matching, mappings,
+    and window controls).
+  - **Level B:** Foreign-toplevel tracking and window management without
+    verified compositor PID identity (native exports via manual selection,
+    mappings, and window controls; PID-scoped AT-SPI discovery stays off).
+  - **Level C:** Manual native exporter selection (`com.canonical.dbusmenu`
+    or app-scoped `org.gtk.Menus` / `org.gtk.Actions`) bound strictly to a
+    live D-Bus sender and process lifetime, working even without compositor
+    IPC.
+  - **Level D:** No verified window tracking or live exporter selected
+    (Finder desktop menu, manual exporter discovery, and safe degradation).
 - For native menus, the application must either register with the AppMenu
   registrar (most Qt, Electron, Chromium and Firefox apps) or export a
   GTK menubar (GTK 3/4 apps). Qt applications that export a menubar but
@@ -45,7 +62,7 @@ under a » button instead of being cut off.
 
 ## Desktop troubleshooting
 
-See [Fedora and niri regression checks](DESKTOP_REGRESSIONS.md) for safe
+See [Fedora and niri regression checks](docs/reports/DESKTOP_REGRESSIONS.md) for safe
 updates, debug-on and debug-off IPC, overflow, GTK module inspection and
 optional original menu hiding. Leave the original menu visible until you
 have verified native command activation.
@@ -53,7 +70,13 @@ have verified native command activation.
 ## Usage
 
 Once enabled, open Noctalia's settings and add the **Global Menu** (`menubar`)
-widget to your bar. The widget appears only when a window is focused.
+widget to your bar. On a known empty workspace (with no focused window), the
+bar shows the **Finder** menu (*New Finder Window*, *Preferences...*,
+*Open Trash*, and manual native exporter selection when available); when a
+window is focused, it shows that application's indicator and menus. When the
+application indicator is set to `hidden`, the application menu (About,
+Compatibility Setup, native exporter selection, recovery controls, and Quit)
+stays reachable under the `»` overflow button.
 
 - Click a menu label in the bar to open the popup on that menu; click the
   same label again (or re-click the app name) to close it. Switching labels
@@ -152,26 +175,34 @@ enables or disables this whole source in the daemon.
 ## Settings
 
 Plugin-level settings are edited under Settings → Plugins (the gear on the
-plugin row); the two widget settings are edited where the widget is added.
+plugin row); widget settings are edited where the widget is added. Every key
+below matches `plugin.toml` directly (`plugin_api = 42`).
 
-| Setting | Type | Default | Description |
-| --- | --- | --- | --- |
-| `show_app_name` | `bool` | `true` | Master visibility switch for the application indicator. |
-| `app_indicator` | `select` | `icon` | Icon, name, both or hidden. |
-| `app_indicator_tooltip` | `bool` | `true` | Show the application/window title on hover. |
-| `app_icon_size` | `int` | `16` | Application icon size in logical px (12–32). |
-| `show_fallback_window` | `bool` | `false` | Show plugin-generated Window menus and controls, without hiding native menus. |
-| `show_fallback_session` | `bool` | `false` | Show the generated Session menu. |
-| `show_window_buttons` | `bool` | `false` | Show compact window controls. |
-| `window_button_maximize`, `window_button_close` | `bool` | `true` | Individual button visibility when controls are enabled. |
-| `window_buttons_position` | `select` | `after` | Place controls before or after the menu labels. |
-| `hover_navigation` | `bool` | `true` | Switch top-level menus and select rows by hovering; submenus still require click or `Right`. |
-| `shortcut_menus` | `bool` | `true` | Curated menus for apps that export none; clicks activate GTK actions or send keystrokes (`wtype`). |
-| `fallback_menus` | `bool` | `true` | Window and session actions for apps with no menu at all. |
-| `highlight_color` | `select` | `primary` | Theme color for the open menu's label and the hovered or selected row: `primary`, `secondary` or `tertiary`. |
-| `highlight_style` | `select` | `tint` | `tint` shades the highlight faintly; `solid` fills it with the color and switches the text on it to the matching `on_` color. |
-| `max_menus` | `int` (widget) | `0` | Maximum directly visible headings. Remaining menus move under ». Zero uses the size budget alone. |
-| `bar_max_width` | `int` (widget) | `0` | Maximum strip size in logical pixels including the app name and overflow arrow. `0` estimates space from the bar layout. |
+| Setting | Scope | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `show_app_name` | plugin | `bool` | `true` | Master visibility switch for the focused application indicator. |
+| `app_indicator` | plugin | `select` | `"icon"` | `"icon"`, `"name"`, `"both"`, or `"hidden"`. When hidden, the application menu (About, compatibility setup, native exporters, Quit) stays reachable under `»`. |
+| `app_indicator_tooltip` | plugin | `bool` | `true` | Show the application or window title when hovering over the indicator. |
+| `app_icon_size` | plugin | `int` | `16` | Application icon size in logical px (`12`–`32`). |
+| `show_fallback_window` | plugin | `bool` | `false` | Show plugin-generated window controls; native application `Window` menus are always preserved. |
+| `show_fallback_session` | plugin | `bool` | `false` | Show the generated `Session` menu when the application has no native menu. |
+| `show_window_buttons` | plugin | `bool` | `false` | Show compact window control buttons for the focused window when supported. |
+| `window_button_maximize` | plugin | `bool` | `true` | Include Maximize / Restore in the window controls. |
+| `window_button_close` | plugin | `bool` | `true` | Include Close Window in the window controls. |
+| `window_buttons_position` | plugin | `select` | `"after"` | Place window controls `"before"` or `"after"` menu labels. |
+| `hover_navigation` | plugin | `bool` | `true` | Switch top-level menus by hovering over their labels; submenu rows highlight but open only on click or `Right`. |
+| `shortcut_menus` | plugin | `bool` | `true` | Show curated menus for applications that export none; clicks activate GTK actions or send keystrokes (`wtype`). |
+| `accessible_menus` | plugin | `bool` | `false` | Experimental opt-in AT-SPI discovery and mapped AccessKit commands (requires verified PID provider and an enabled accessibility bus). |
+| `fallback_menus` | plugin | `bool` | `true` | Show window and session actions when the application exports no menu at all. |
+| `available_menus_only` | plugin | `bool` | `false` | Hide menu items that cannot be used right now, and menus with none left. |
+| `highlight_color` | plugin | `select` | `"primary"` | Theme color for the open menu's label and the hovered or selected row (`"primary"`, `"secondary"`, or `"tertiary"`). |
+| `highlight_style` | plugin | `select` | `"tint"` | `"tint"` shades the highlight faintly; `"solid"` fills it completely and switches text to the contrasting `on_` color. |
+| `logo_icon` | widget | `glyph` | `"brand-apple-filled"` | Icon glyph name for the left-side system logo. |
+| `logo_image` | widget | `file` | `""` | Custom image path (`.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`); leave empty to use `logo_icon`. |
+| `icon_scale` | widget | `double` | `1.0` | Scale of the logo glyph or custom image (`0.1`–`2.0`, step `0.1`). |
+| `max_menus` | widget | `int` | `0` | Maximum visible top-level labels (`0`–`60`); remaining menus stay under `»`. `0` uses the size budget alone. |
+| `bar_max_width` | widget | `int` | `0` | Maximum width in logical px (`0`–`4000`) for the app name and menu labels; `0` estimates space from the bar layout. |
+| `menu_spacing` | widget | `int` | `8` | Space in px (`0`–`40`) between the app name and each menu label. |
 
 Corner radii of the menu labels and rows follow the shell's roundness setting
 (`shell.corner_radius_scale`), so a square shell gets square menus.
@@ -276,12 +307,19 @@ intentionally disabled; a manually chosen exporter is never inferred from
 application names, titles, window counts or list order.
 
 **Accessible menus** is experimental and off by default. Enable it in plugin
-settings on niri only if you want local AT-SPI discovery. This may reveal
-menus and use wtype in the focused application. Leave Show application name
-on for progress, status and controls. The plugin installs nothing and never
-hides an application's own menu. It changes Flatpak permissions, writes a
-launcher or enables accessibility only after an explicit Compatibility Setup
-approval; enabling accessibility applies to every application and, since
+settings only if you want local AT-SPI discovery and mapped AccessKit commands.
+PID-scoped AT-SPI discovery requires a verified compositor identity adapter
+(**niri**, **Hyprland**, or **Sway**; cold Discovery Shield placement is
+currently implemented for **niri** only); universal Level B/C sessions remain
+limited to native exports, manual exporter selection, and explicit mappings.
+Discovery may reveal menus and use `wtype` in the focused application. Leave
+Show application name on (or use `»` overflow when hidden) for progress,
+status, and controls. The plugin installs nothing and never hides an
+application's own menu. It changes Flatpak permissions, writes a launcher, or
+enables accessibility only after an explicit **Compatibility Setup** approval
+(`--talk-name=org.a11y.Bus` only for Chromium/Electron Flatpaks, never
+`--talk-name=*` or `--no-sandbox`, backed by `0600` SHA-256 recovery
+journals); enabling accessibility applies to every application and, since
 at-spi2-core 2.54 on GNOME, may also be saved in your desktop settings.
 See [live checks](LIVE_CHECKS.md).
 
@@ -356,7 +394,7 @@ arbitrary buttons. Document tabs, dynamic containers and ambiguous groups are
 refused. This remains framework-independent and intentionally incomplete:
 a ribbon that exposes neither sufficient roles nor structural evidence may
 require an explicit mapping. Retry discovery once for previously failed
-applications. See [Phase 6 desktop results](PHASE6_FINAL_REPORT.md) for tested coverage.
+applications. See [Phase 6 desktop results](docs/reports/PHASE6_FINAL_REPORT.md) for earlier tested coverage, and [docs/reports/](docs/reports/) for archived Phase 6–9 reports.
 
 For an optional WordCraft mapping in the existing user mapping directory,
 use a JSON file such as wordcraft.json with both shortcut and accessible
@@ -384,7 +422,7 @@ synchronous private connections. A single supervisor passes JSON snapshots,
 checks generation and focus, and reaps cancelled helpers. No live proxy,
 service object or GLib connection crosses that boundary. This adds process
 startup cost. Run `bash tests/stress.sh` for the
-[isolated bus test and desktop checklist](DESKTOP_REGRESSIONS.md). It adapts the PID and timeout
+[isolated bus test and desktop checklist](docs/reports/DESKTOP_REGRESSIONS.md). It adapts the PID and timeout
 ideas of [Orbit #36](https://github.com/Unmade760/orbit-global-menu/commit/716011cd208014728d19df7751f5a574bae559a2)
 and immediate fallback behavior of [Orbit #35](https://github.com/Unmade760/orbit-global-menu/commit/fc2150e6e4c3275dbcb05cab4a428566f4faf62e)
 to the Python and Luau bridge. There is no GNOME extension dependency.
@@ -415,52 +453,46 @@ See the [implementation and evidence matrix](COMPATIBILITY.md).
 
 ## Wayland compositor compatibility
 
-The window tracker uses the standard wlr foreign-toplevel management
-protocol where advertised. Native D-BusMenu/GTK exports and explicit
+The window tracker uses standard Wayland protocols where advertised:
+`zwlr_foreign_toplevel_manager_v1`, `ext_workspace_manager_v1`, and
+`ext_foreign_toplevel_list_v1`. Native D-BusMenu/GTK exports and explicit
 shortcut mappings are independent of compositor-specific PID APIs.
 Accessibility discovery and PID-scoped activation require additional
-window identity proof. Providers now support niri (niri IPC), Hyprland
-(hyprctl), and Sway (swaymsg tree IPC), including floating windows.
+window identity proof. Providers support **niri** (`niri` IPC), **Hyprland**
+(`hyprctl`), and **Sway** (`swaymsg` tree IPC), including floating windows,
+plus **Umbriel** for window geometry and occupancy.
 The process start time must be readable and unchanged. Multiple windows
 with the same PID remain ambiguous for window-specific commands.
 
 On other compatible Wayland compositors (for example labwc, Wayfire,
-river, or other wlroots-derived desktops), native exports and mappings
-can work through foreign-toplevel management, but AT-SPI discovery is
-not enabled without a verified PID provider. On compositors lacking that
-protocol, the plugin cannot reliably follow focus. KDE/GNOME support
-requires a suitable compositor-side integration and is not claimed here.
+river, or other wlroots-derived desktops), Level B native exports and mappings
+can work through foreign-toplevel management, and Level C manual exporter
+selection works even without compositor IPC. AT-SPI discovery is not enabled
+without a verified PID provider. On compositors lacking foreign-toplevel
+tracking, the plugin degrades honestly to Level C/D instead of fabricating
+window or process associations. KDE/GNOME support requires suitable
+compositor-side integration and is not claimed here.
 Keyboard simulation requires compositor permission for the virtual
 keyboard protocol; no privileged uinput fallback is installed.
 
 When nested sessions expose multiple compositor socket variables, set
-GLOBAL_MENU_FOCUS_PROVIDER to niri, hyprland, or sway in the daemon
+`GLOBAL_MENU_FOCUS_PROVIDER` to `niri`, `hyprland`, or `sway` in the daemon
 environment to select the correct session. The corresponding socket
 variable must be present. Missing IPC tools fall back to the active
 foreign-toplevel handle; failed IPC reads do not switch to another
 compositor. XWayland is not used as native PID proof by the new adapters.
 
-These providers are covered by offline tests, not yet independently
-verified in live Hyprland or Sway sessions on this revision.
+IPC-less nested Niri (Level B → manual Level C D-BusMenu/GTK → Level B) is
+verified live in [Phase 8C](docs/reports/PHASE8C_REPORT.md). Hyprland and Sway
+providers are covered by offline tests and have not yet been independently
+verified in live Hyprland or Sway sessions.
 
+## Historical reports
 
-## Phase 7 integration
-
-The combined branch retains Phase 6's process and generation guarded
-activation, discovery shield, and AT-SPI cache. The HUD uses an authenticated,
-revision-bound Python index instead of walking the menu in the launcher
-callback. Deferred accessibility actions remain visible and require live
-verification.
-
-The Wayland transport advertises protocol capabilities; the existing ordered
-workspace event stream is preferred when available. Optional occupancy adapters
-supplement it without granting process identity or permission to inject keys.
-Unsupported protocols degrade conservatively. Direct binding of the generic
-workspace and foreign-toplevel-list protocols and desktop testing outside Niri
-remain follow-up work.
-
-The system logo, Finder, application menu, Window controls, icons, confirmation
-menus and available-only filter are integrated with the output-aware bar sizing.
-A clipped application-name menu remains reachable through overflow. Settings
-include logo_icon, logo_image, icon_scale, menu_spacing and available_menus_only.
-The integration requires combined desktop acceptance before release.
+All phase reports, audits, acceptance records, and benchmark logs are archived
+under [`docs/reports/`](docs/reports/), including
+[Phase 8B.4](docs/reports/PHASE8B4_REPORT.md),
+[Phase 8B.5](docs/reports/PHASE8B5_REPORT.md),
+[Phase 8C](docs/reports/PHASE8C_REPORT.md),
+[PR #15 acceptance](docs/reports/PR15_ACCEPTANCE_REPORT.md), and
+[PR #16 acceptance](docs/reports/PR16_ACCEPTANCE_REPORT.md).

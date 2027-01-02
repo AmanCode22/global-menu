@@ -207,7 +207,7 @@ gsettings set org.appmenu.gtk-module.wayland always-show-inner-menu true
 ```
 
 See [module settings](https://github.com/guiodic/appmenu-gtk-module-wayland#gsettings)
-and [the remaining desktop checks](LIVE_CHECKS.md).
+and [the remaining desktop checks](../../LIVE_CHECKS.md).
 
 
 ## Nested Niri / Noctalia test follow-up (user-provided report)

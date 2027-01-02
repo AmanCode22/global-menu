@@ -127,5 +127,5 @@ They do not establish peak CPU, unique memory or sustained-load behavior.
    Check a real second monitor, output removal, high scaling and hardware
    input. Recheck slow Notion startup and interruption cleanup under load.
 4. Internal menubar hiding remains application-controlled. See
-   [compatibility notes](COMPATIBILITY.md). No global GTK preferences
+   [compatibility notes](../../COMPATIBILITY.md). No global GTK preferences
    were changed and no automatic menu removal was introduced.
