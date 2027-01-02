@@ -38,7 +38,7 @@ local hidePending = false
 
 local function setShieldVisible(visible, output)
     if not visible then
-        if shieldOutput == nil then return true end
+        if shieldOutput == nil and not hidePending then return true end
         local ok, result = pcall(noctalia.layer.hide, "shield")
         hidePending = not ok or result == false
         if hidePending then
@@ -161,7 +161,7 @@ local function closePanelForMenu(menu)
         local appMismatch = activeDiscovery.app ~= nil and
                 activeDiscovery.app ~= "" and menu.app ~= activeDiscovery.app
         if focusChanged or windowMismatch or appMismatch or not hasVisibleBarContent(menu) then
-            postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=activeDiscovery.generation}))
+            postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=activeDiscovery.generation}), {label="cancelDiscovery", retries=1})
             clearDiscovery("focus_changed")
         end
     end
@@ -192,17 +192,40 @@ local function retireMenu()
 end
 
 -- send a command to the daemon (authenticated with the hello token)
-postCommand = function(body)
+postCommand = function(body, opts)
     if port == nil then return end
-    noctalia.http({
-        url = "http://127.0.0.1:" .. tostring(port) .. "/cmd",
-        method = "POST",
-        headers = {
-            "Content-Type: application/json",
-            "X-GlobalMenu-Token: " .. tostring(token or ""),
-        },
-        body = body,
-    }, function() end)
+    local reqStream = streamId
+    local reqPort = port
+    local retries = type(opts) == "table" and tonumber(opts.retries) or 0
+    local label = type(opts) == "table" and opts.label or nil
+    local function attempt(remaining)
+        if port == nil or port ~= reqPort or streamId ~= reqStream then return end
+        local function handleFailure(reason)
+            if port == nil or port ~= reqPort or streamId ~= reqStream then return end
+            if remaining > 0 then
+                attempt(remaining - 1)
+            elseif label then
+                log(("command %s failed (%s)"):format(tostring(label), tostring(reason)))
+            end
+        end
+        local accepted = noctalia.http({
+            url = "http://127.0.0.1:" .. tostring(reqPort) .. "/cmd",
+            method = "POST",
+            headers = {
+                "Content-Type: application/json",
+                "X-GlobalMenu-Token: " .. tostring(token or ""),
+            },
+            body = body,
+        }, function(response)
+            if type(response) == "table" and response.ok == true then return end
+            local status = type(response) == "table" and (response.status or response.error) or "no_response"
+            handleFailure("status=" .. tostring(status))
+        end)
+        if accepted == false then
+            handleFailure("rejected")
+        end
+    end
+    attempt(retries)
 end
 
 local function onLine(line)
@@ -360,7 +383,7 @@ local function onLine(line)
             activeDiscovery = snap
             if type(snap.workspaceId) ~= "number" or not setShieldVisible(true, snap.output) then
                 clearDiscovery("shield_unavailable")
-                postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=gen}))
+                postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=gen}), {label="cancelDiscovery", retries=1})
                 return
             end
             noctalia.state.set("discovery", snap)
@@ -485,10 +508,19 @@ end
 
 -- ---------------------------------------------------------------- lifecycle
 
+-- Clear any stale full-output Discovery Shield left by a prior service instance.
+if noctalia.layer and noctalia.layer.hide then
+    local ok, result = pcall(noctalia.layer.hide, "shield")
+    if not ok or result == false then
+        hidePending = true
+        log("initial shield hide failed, retrying")
+    end
+end
+
 publishAppearanceConfig()
 spawnDaemon()
 
-noctalia.setUpdateInterval(6000)
+noctalia.setUpdateInterval(hidePending and 1000 or 6000)
 
 function update()
     if hidePending then setShieldVisible(false) end
@@ -542,7 +574,7 @@ function onConfigChanged()
     if noctalia.getConfig("accessible_menus") ~= true and activeDiscovery ~= nil then
         local gen = activeDiscovery.generation
         clearDiscovery("setting_disabled")
-        postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=gen}))
+        postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=gen}), {label="cancelDiscovery", retries=1})
     end
     if port == nil then return end
     postCommand(noctalia.json.encode({
@@ -568,7 +600,7 @@ end)
 noctalia.state.watch("discoveryCancel", function(value)
     if not matchesDiscovery(value) then return end
     clearDiscovery("user_cancelled")
-    postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=value.generation}))
+    postCommand(noctalia.json.encode({cmd="cancelDiscovery", generation=value.generation}), {label="cancelDiscovery", retries=1})
 end)
 
 noctalia.state.watch("layoutDebug", function(value)
