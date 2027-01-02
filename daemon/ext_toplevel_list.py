@@ -297,11 +297,11 @@ class ExtToplevelListTracker:
 
     def _dispatch_handle(self, handle, opcode, payload):
         if opcode == TL_TITLE:
-            (title,) = parse_wl_args('s', payload)
+            (title,) = parse_wl_args('s', payload, errors='replace')
             handle.pending_title = title
             return None
         if opcode == TL_APP_ID:
-            (app_id,) = parse_wl_args('s', payload)
+            (app_id,) = parse_wl_args('s', payload, errors='replace')
             handle.pending_app_id = app_id
             return None
         if opcode == TL_IDENTIFIER:

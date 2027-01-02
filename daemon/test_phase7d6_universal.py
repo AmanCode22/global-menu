@@ -84,7 +84,7 @@ class Phase7D6UniversalTests(unittest.TestCase):
             self.assertIsNot(win_old, win_new)
 
             d.window = win_old
-            snap = _generic_snapshot('unknown-smithay-wm', life=life)
+            snap = _generic_snapshot('unknown-smithay-wm', life=life, ts=100.0)
             bridge = Mock()
             bridge.evidence_snapshot.return_value = snap
             bridge.focused_window.return_value = win_new
