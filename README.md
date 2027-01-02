@@ -21,9 +21,10 @@ under a » button instead of being cut off.
 - Noctalia with plugin API level 42 or newer. This version uses content-sized
   panels (API 42) and keyboard scroll-to-selection (API 33), as well as the
   shell's corner-radius setting (API 26).
-- `python3` with `python3-dbus` and `python3-gi` on `PATH` (the manifest
-  declares exactly these). The plugin spawns its Python companion daemon
-  automatically; you never run it by hand.
+- `python3` (**Python 3.9+** on Linux 5.3+ for `os.pidfd_open`; CI tests
+  Python 3.11–3.14) with `python3-dbus` and `python3-gi` on `PATH` (the
+  manifest declares exactly these). The plugin spawns its Python companion
+  daemon automatically; you never run it by hand.
 - `wtype` on `PATH` if you want **shortcut menus**: item clicks either
   activate a GTK action on the application's own action bus (GIMP-style
   mappings) or synthesize real keystrokes into the focused window.
@@ -35,6 +36,11 @@ under a » button instead of being cut off.
   workspace occupancy without claiming identical capabilities on every
   desktop: **niri** (`niri` IPC), **Hyprland** (`hyprctl`), **Sway**
   (`swaymsg`), and **Umbriel** (window-geometry actions and occupancy).
+  In production today, command authorization combines the protocol-first
+  snapshot (`_authorize_reconciled()`) with live compositor `_guard()`
+  focus/PID/lifetime checks; cross-protocol exact identifier joins
+  (`reconciled_view()`, `reconcile_all`) are scaffolded and test-covered
+  as follow-up work rather than on the live dispatch path.
   The daemon reports an honest **Capability Level (A–D)** at runtime:
   - **Level A:** Verified focus identity + process PID + workspace placement
     (full automatic discovery, Discovery Shield, native matching, mappings,
