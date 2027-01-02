@@ -132,8 +132,11 @@ class StdoutBridge(object):
         except (TypeError, ValueError):
             return
         with self._lock:
-            sys.stdout.write(data + '\n')
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(data + '\n')
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                return
 
     @property
     def hud_index(self):
@@ -379,6 +382,7 @@ class GlobalMenuDaemon(object):
         self._workspaces = {}
         self._niri_windows = {}
         self._niri_focused_id = None
+        self._niri_focus_tracked = False
         self._sway_associations = ()
         self._focused_space = None
         self._workspace_watch = 0
@@ -713,6 +717,7 @@ class GlobalMenuDaemon(object):
         self._workspaces.clear()
         self._niri_windows.clear()
         self._niri_focused_id = None
+        self._niri_focus_tracked = False
         self._focused_space = None
         self._workspace_epoch = getattr(self, '_workspace_epoch', 0) + 1
         self._workspace_rev = 0
@@ -790,10 +795,11 @@ class GlobalMenuDaemon(object):
             updated = {}
             for row in rows:
                 if isinstance(row, dict) and type(row.get('id')) is int and row['id'] >= 0:
-                    updated[row['id']] = row
+                    updated[row['id']] = dict(row)
             self._niri_windows = updated
             self._niri_focused_id = next(
                 (wid for wid, w in updated.items() if w.get('is_focused') is True), None)
+            self._niri_focus_tracked = True
             if self.target and self.target[0] not in self._niri_windows:
                 self.resolve()
             elif self.target:
@@ -806,9 +812,13 @@ class GlobalMenuDaemon(object):
             if isinstance(win, dict) and type(win.get('id')) is int and win['id'] >= 0:
                 wid = win['id']
                 if wid in self._niri_windows or len(self._niri_windows) < 4096:
-                    self._niri_windows[wid] = win
+                    self._niri_windows[wid] = dict(win)
                 if win.get('is_focused') is True:
                     self._niri_focused_id = wid
+                    self._niri_focus_tracked = True
+                    for other_id, other in self._niri_windows.items():
+                        if other_id != wid:
+                            other['is_focused'] = False
                 if self.target and self.target[0] == wid:
                     if (win.get('app_id'), win.get('pid')) != tuple(self.target[1:3]):
                         self.resolve()
@@ -826,6 +836,9 @@ class GlobalMenuDaemon(object):
             wid = event['WindowFocusChanged'].get('id')
             if wid is None or type(wid) is int:
                 self._niri_focused_id = wid
+                self._niri_focus_tracked = True
+                for win_id, win in self._niri_windows.items():
+                    win['is_focused'] = (wid is not None and win_id == wid)
             return
         elif 'WindowFocusTimestampChanged' in event:
             return
@@ -1255,7 +1268,10 @@ class GlobalMenuDaemon(object):
         # Successful scheduling is not a completed activation. The delayed
         # dispatcher or accessibility worker reports the actual outcome.
         # Synchronous manual-exporter failures also emit their own error.
-        deferred = ok and request.get('cmd') == 'activate' and self._manual_exporter is None
+        deferred = ok and (
+            (request.get('cmd') == 'activate' and self._manual_exporter is None)
+            or (request.get('cmd') == 'window' and request.get('action') != 'unminimize_all')
+        )
         if request_id is not None and not deferred and reported != str(request_id):
             self.out.line({
                 'type': 'command-result',
@@ -1513,8 +1529,20 @@ class GlobalMenuDaemon(object):
             token = self.generation
             target = self.target
 
+            request_id = request.get('requestId')
+
+            def emit_result(success):
+                if request_id is not None:
+                    self.out.line({
+                        'type': 'command-result',
+                        'id': str(request_id),
+                        'label': 'Menu action',
+                        'ok': bool(success),
+                    })
+
             def restored(remaining):
                 if token != self.generation or window is not self.window:
+                    emit_result(False)
                     return False
                 try:
                     if direct_revision is not None:
@@ -1528,9 +1556,13 @@ class GlobalMenuDaemon(object):
                 except (Refused, OSError, ValueError, subprocess.SubprocessError) as exc:
                     if remaining and str(exc) in ('inactive', 'No focused application', 'probe_pending', 'ipc_unavailable'):
                         GLib.timeout_add(50, restored, remaining - 1)
-                    elif request.get('requestId') is not None:
-                        self.out.line({'type': 'command-result', 'id': str(request['requestId']),
-                                       'label': 'Menu action', 'ok': False})
+                    else:
+                        emit_result(False)
+                    return False
+                except Exception:
+                    emit_result(False)
+                    return False
+                emit_result(True)
                 return False
 
             GLib.timeout_add(80, restored, 20)
@@ -2372,6 +2404,8 @@ class GlobalMenuDaemon(object):
         snapshot = self._workspace_event_snapshot()
         if snapshot and target:
             require(snapshot['active_window_id'] == target[0], 'workspace_changed')
+            if getattr(self, '_niri_focus_tracked', False):
+                require(self._niri_focused_id == target[0], 'compositor_window_changed')
             niri_win = self._niri_windows.get(target[0])
             if niri_win is not None:
                 require((niri_win.get('app_id'), niri_win.get('pid')) == tuple(target[1:3]),
@@ -2444,10 +2478,15 @@ class GlobalMenuDaemon(object):
                 time.sleep(.04)
             guard()
             request = dict(access=dict(target=target, learn=bool(cache), entry=entry))
+            def cleanup_guard():
+                require(target and unique_process_window(target), 'Ambiguous window')
+                self._guard(self.generation, target)
+
             menus = supervisor.run(request, lambda: token == self.generation
                                    and self.window is not None
                                    and self.window is self.wayland.focused_window(), guard,
-                                   on_progress=on_progress if discovery_meta else None)['menus']
+                                   on_progress=on_progress if discovery_meta else None,
+                                   cleanup_guard=cleanup_guard)['menus']
             if cache:
                 accessible.render(menus, {})
             if menus is not None:
@@ -3045,7 +3084,13 @@ def main():
     args = parser.parse_args()
 
     data = Path(args.data)
-    with private_state.stream(data / 'daemon.lock', 'a') as lock:
+    try:
+        lock_cm = private_state.stream(data / 'daemon.lock', 'a')
+        lock = lock_cm.__enter__()
+    except (OSError, ValueError) as exc:
+        print('global-menu: cannot open state directory %s: %s' % (data, exc), file=sys.stderr)
+        return 1
+    try:
         # Noctalia sends TERM asynchronously and allows three seconds to exit.
         for attempt in range(41):
             try:
@@ -3068,6 +3113,8 @@ def main():
                 daemon.shutdown()
             finally:
                 private_state.remove(pid)
+    finally:
+        lock_cm.__exit__(None, None, None)
     return 0
 
 

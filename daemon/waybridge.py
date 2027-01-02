@@ -215,6 +215,12 @@ class Toplevel(object):
         self.activation_rev = 0
         self.wm_rev = 0
 
+    def __copy__(self):
+        clone = self.__class__.__new__(self.__class__)
+        for slot in self.__slots__:
+            setattr(clone, slot, getattr(self, slot))
+        return clone
+
     def summary(self):
         return {
             'app_id': self.app_id,
@@ -1259,7 +1265,12 @@ class WaylandBridge(object):
         if self._hypr_map.dispatch_retired(obj_id, opcode, payload):
             return
         if self._hypr_map.owns_object(obj_id):
+            was_bound = self._hypr_map.bound
+            name = self._hypr_map.manager_global
             self._hypr_map.dispatch(obj_id, opcode, payload)
+            if was_bound and not self._hypr_map.bound and name is not None:
+                self._retry_manager(name)
+                self.protocols.pop(HYPR_MAP_MANAGER_IFACE, None)
             return
         if obj_id in self._retired_wlr_managers:
             if opcode == MGR_TOPLEVEL and len(payload) == 4:
@@ -1309,9 +1320,9 @@ class WaylandBridge(object):
             return
         staged = self._pending.setdefault(obj_id, {})
         if opcode == H_TITLE:
-            staged['title'] = self._parse_args('s', payload)[0]
+            staged['title'] = self._parse_args('s', payload, errors='replace')[0]
         elif opcode == H_APP_ID:
-            staged['app_id'] = self._parse_args('s', payload)[0]
+            staged['app_id'] = self._parse_args('s', payload, errors='replace')[0]
             # Revoke immediately, but publish properties only at done. A
             # second app_id in this batch must not resurrect an old pin.
             if (staged['app_id'] != win.app_id and not staged.get('_revoked')
@@ -1387,9 +1398,15 @@ class WaylandBridge(object):
     def _renew_pin(self, win):
         # A handle is still mapped, but old commands must never become current
         # again after A -> B -> A, even when GLib coalesces both notifications.
+        old_lifetime = win.lifetime
         replacement = copy(win)
-        replacement.lifetime = self._lifetimes.register(win.wid)
+        new_lifetime = self._lifetimes.register(win.wid)
+        replacement.lifetime = new_lifetime
         self.toplevels[win.wid] = replacement
+        if old_lifetime is not None:
+            self._hypr_map.retire_handle(old_lifetime)
+        if self._hypr_map.bound:
+            self._hypr_map.request_for_wlr(win.wid, new_lifetime)
         return replacement
 
     def _maybe_focus(self, win):
@@ -1406,8 +1423,8 @@ class WaylandBridge(object):
     # ------------------------------------------------------------- helpers
 
     @staticmethod
-    def _parse_args(signature, payload):
-        return parse_wl_args(signature, payload)
+    def _parse_args(signature, payload, *, errors='strict'):
+        return parse_wl_args(signature, payload, errors=errors)
 
     def _retry_manager(self, name):
         if name in self._globals:
@@ -1572,39 +1589,39 @@ class WaylandBridge(object):
                     self._umbriel_msg(UMBRIEL_GEOMETRY_ACTIONS[toggle])
                     for toggle in toggles)
         if action == 'minimize':
-            self._send(wid, REQ_SET_MINIMIZED)
+            ok = self._send(wid, REQ_SET_MINIMIZED)
         elif action == 'unminimize':
-            self._send(wid, REQ_UNSET_MINIMIZED)
+            ok = self._send(wid, REQ_UNSET_MINIMIZED)
         elif action == 'maximize':
-            self._send(wid, REQ_UNSET_MAXIMIZED if win.maximized else REQ_SET_MAXIMIZED)
+            ok = self._send(wid, REQ_UNSET_MAXIMIZED if win.maximized else REQ_SET_MAXIMIZED)
         elif action == 'unmaximize':
-            self._send(wid, REQ_UNSET_MAXIMIZED)
+            ok = self._send(wid, REQ_UNSET_MAXIMIZED)
         elif action == 'fullscreen':
             # fullscreen requests exist since protocol version 2; sending
             # them to a v1-only compositor would kill the connection
             if self.manager_version < 2:
                 return False
             if win.fullscreen:
-                self._send(wid, REQ_UNSET_FULLSCREEN)
+                ok = self._send(wid, REQ_UNSET_FULLSCREEN)
             else:
                 # null wl_output object: fullscreen on the current output
-                self._send(wid, REQ_SET_FULLSCREEN, self._pack_uint(0))
+                ok = self._send(wid, REQ_SET_FULLSCREEN, self._pack_uint(0))
         elif action == 'unset_fullscreen':
             if self.manager_version < 2:
                 return False
-            self._send(wid, REQ_UNSET_FULLSCREEN)
+            ok = self._send(wid, REQ_UNSET_FULLSCREEN)
         elif action == 'restore':
-            self._send(wid, REQ_UNSET_MAXIMIZED)
-            if self.manager_version >= 2:
-                self._send(wid, REQ_UNSET_FULLSCREEN)
+            ok = self._send(wid, REQ_UNSET_MAXIMIZED)
+            if ok and self.manager_version >= 2:
+                ok = self._send(wid, REQ_UNSET_FULLSCREEN)
         elif action == 'close':
             if (not _same_ref(win, pinned) or self.toplevels.get(wid) is not win
                     or not self._lifetimes.is_live(win.lifetime)):
                 return False
-            return self._send(wid, REQ_CLOSE)
+            return bool(self._send(wid, REQ_CLOSE))
         else:
             return False
-        return self.has_toplevels()
+        return bool(ok) and self.has_toplevels()
 
     def _umbriel_msg(self, action):
         # fire-and-forget: this runs on the GLib loop and must not block;

@@ -311,7 +311,7 @@ class Session:
         self.work = self.app.lower().replace(' ', '') == WORK
         self.guard, self.keyer = guard, keyer
         self.end = time.monotonic() + (20 if on_progress else 12)
-        self.opened = False
+        self.opened = 0
         self._progress('connecting', 'Connecting to accessibility bus')
         session = dbus.SessionBus(private=True)
         session.set_exit_on_disconnect(False)
@@ -506,17 +506,19 @@ class Session:
         if not heading:
             # A timeout can mean a dialog already owns focus. Do not
             # send cleanup input after dispatching a leaf.
-            self.opened = False
+            self.opened = 0
         require(self.call(ref, 'DoAction', dbus.Int32(indices[0]), iface=ACTION))
         return True
 
     def reveal(self):
         self.key('Alt_L')
-        self.opened = True
+        self.opened = int(self.opened) + 1
 
     def cleanup(self):
         try:
-            if self.opened:
+            levels = min(max(0, int(self.opened)), 8)
+            self.opened = 0
+            for _ in range(levels):
                 self.key('Escape')
         finally:
             self.bus.close()
@@ -567,17 +569,28 @@ class Session:
         require(depth < 10)
         rows = []
         down = 0
-        for i,child in enumerate(self.kids(ref)):
+        try:
+            children = self.kids(ref)
+        except dbus.exceptions.DBusException as exc:
+            if _is_vanished(exc):
+                return rows
+            raise
+        for i,child in enumerate(children):
             require(child[0] == self.root[0])
-            role = self.role(child)
-            if role == 50:
-                rows.append({'separator':True})
-                continue
-            if role not in ROLES:
-                continue
-            raw = self.raw_name(child)
-            label = split_label(raw)[0]
-            state = self.state(child)
+            try:
+                role = self.role(child)
+                if role == 50:
+                    rows.append({'separator':True})
+                    continue
+                if role not in ROLES:
+                    continue
+                raw = self.raw_name(child)
+                label = split_label(raw)[0]
+                state = self.state(child)
+            except dbus.exceptions.DBusException as exc:
+                if _is_vanished(exc):
+                    continue
+                raise
             if ENABLED in state and VISIBLE in state:
                 down += 1
             if not command(label) and (restricted or not safe_label(label)):
@@ -605,7 +618,7 @@ class Session:
                 (self.work and node.get('bar') and command(node['label']) in ('Edit','Help','Window')))
         require(10 not in state, 'Cancelled')
         require(self.action(ref, True))
-        self.opened = True
+        self.opened = int(self.opened) + 1
 
     def associated(self, popup, heading, label, same_branch):
         # ATSPI_RELATION_POPUP_FOR and CONTROLLED_BY override any label.
@@ -716,22 +729,27 @@ class Session:
                 continue
             seen.add(item)
             require(len(seen) <= 800 and len(path) <= 32, 'Menu too large')
-            role = self.role(item)
-            if role == 34 and path[0] != route[0] and self.name(item):
-                if SHOWING in self.state(item):
-                    yield item, path
-            elif role in (33,41):
-                if SHOWING in self.state(item):
-                    yield item, path
-            elif role in (20,23,28,30,39,46,49,69,85,99):
-                for i, child in enumerate(self.kids(item)):
-                    if child[0] == self.root[0]:
-                        queue.append((child, path+[i]))
-                require(len(queue) <= 800, 'Menu too large')
+            try:
+                role = self.role(item)
+                if role == 34 and path[0] != route[0] and self.name(item):
+                    if SHOWING in self.state(item):
+                        yield item, path
+                elif role in (33,41):
+                    if SHOWING in self.state(item):
+                        yield item, path
+                elif role in (20,23,28,30,39,46,49,69,85,99):
+                    for i, child in enumerate(self.kids(item)):
+                        if child[0] == self.root[0]:
+                            queue.append((child, path+[i]))
+                    require(len(queue) <= 800, 'Menu too large')
+            except dbus.exceptions.DBusException as exc:
+                if _is_vanished(exc):
+                    continue
+                raise
 
     def close_level(self, node, depth):
         """Release only a menu opened here. Do not advance on uncertain cleanup."""
-        self.opened = False
+        self.opened = max(0, int(self.opened) - 1)
         self.key('Escape')
 
         def closed():
@@ -754,11 +772,14 @@ class Session:
                 return True
 
         poll(closed, timeout=2.5 if 'popup' in node else .35)
-        self.opened = depth > 0
+        self.opened = max(0, int(depth))
         if node.get('hidden') and 'popup' in node:
             try:
                 bar = self.at(node['bar'])
-                self.opened = self.role(bar) == 34 and SHOWING in self.state(bar)
+                if self.role(bar) == 34 and SHOWING in self.state(bar):
+                    self.opened = max(self.opened, 1)
+                elif depth == 0:
+                    self.opened = 0
             except IndexError:
                 pass
 
@@ -1037,7 +1058,12 @@ class Session:
                 if total_surfaces:
                     self._progress('surfaces', f'Inspecting control group {idx} of {total_surfaces}',
                                    idx - 1, total_surfaces)
-                name = self.name(ref)
+                try:
+                    name = self.name(ref)
+                except dbus.exceptions.DBusException as exc:
+                    if _is_vanished(exc):
+                        continue
+                    raise
                 if role == 63:
                     candidates = [('toolbar', 'Tools')]
                 elif role == 38:
@@ -1066,20 +1092,31 @@ class Session:
                         if isinstance(exc, Refused) and str(exc) != 'Refresh required':
                             raise
                         continue
-                    if kind == 'tabs':
-                        _, explicit = self._ribbon_tabs_explicit(ref, route)
-                        group['_explicit_ribbon'] = explicit
+                    try:
+                        if kind == 'tabs':
+                            _, explicit = self._ribbon_tabs_explicit(ref, route)
+                            group['_explicit_ribbon'] = explicit
+                        kids = self.kids(ref)
+                    except dbus.exceptions.DBusException as exc:
+                        if _is_vanished(exc):
+                            continue
+                        raise
                     rows = []
-                    for i, child in enumerate(self.kids(ref)):
+                    for i, child in enumerate(kids):
                         if child[0] != self.root[0]:
                             continue
-                        child_role = self.role(child)
-                        if child_role not in CONTROL_ROLES:
-                            continue
-                        state = self.state(child)
-                        if not {SHOWING, VISIBLE} <= state:
-                            continue
-                        raw = self.raw_name(child)
+                        try:
+                            child_role = self.role(child)
+                            if child_role not in CONTROL_ROLES:
+                                continue
+                            state = self.state(child)
+                            if not {SHOWING, VISIBLE} <= state:
+                                continue
+                            raw = self.raw_name(child)
+                        except dbus.exceptions.DBusException as exc:
+                            if _is_vanished(exc):
+                                continue
+                            raise
                         label = split_label(raw)[0]
                         if not self.allowed_control(group, child_role, label):
                             continue
@@ -1362,10 +1399,10 @@ class Session:
             if wrapped and 'popup' in head:
                 self.close_level(head, 0)
                 if self.opened:
-                    self.opened = False
+                    self.opened = 0
                     self.key('Escape')
             else:
-                self.opened = False
+                self.opened = 0
                 self.key('Escape')
             self.key(accel)
             return
@@ -1389,5 +1426,5 @@ class Session:
             return {SELECTED, FOCUSED} & live and {ENABLED, SHOWING, VISIBLE} <= live
 
         poll(selected)
-        self.opened = False
+        self.opened = 0
         self.key('Return')

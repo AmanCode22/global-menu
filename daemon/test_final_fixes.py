@@ -1,3 +1,6 @@
+import io
+import os
+import providers as p
 """Regressions for the final release review of PR #13 (feature/wayland-menu-discovery).
 
 Every test exercises production code paths with the same fixtures the offline
@@ -84,7 +87,10 @@ class DirectBarControls(unittest.TestCase):
         self.assertEqual(sent, [], 'nothing is sent before the focus wait')
         self.queue.pop(0)()
         self.assertEqual(sent, [(d.window.wid, wb.REQ_SET_MAXIMIZED)])
-        self.assertFalse(any(e['type'] == 'command-result' for e in self.events))
+        results = [e for e in self.events if e['type'] == 'command-result']
+        self.assertEqual(results, [{
+            'type': 'command-result', 'id': 'bar-1-1', 'label': 'Menu action', 'ok': True,
+        }])
 
     def test_revision_fields_must_all_name_the_live_revision(self):
         d = self.d
@@ -764,6 +770,434 @@ class ManualExporterCommandResult(unittest.TestCase):
             'type': 'command-result', 'id': 'man-ok',
             'label': 'Menu action', 'ok': True,
         }])
+
+
+
+class PR13ReviewRegressions(unittest.TestCase):
+    """Regression tests for Copilot + Z.ai PR #13 review findings."""
+
+    def _window_daemon(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = gmd.GlobalMenuDaemon(tmp.name, '')
+        d._ready = True
+        events = []
+        d.out.line = lambda payload: events.append(dict(payload))
+        d.wayland = wb.WaylandBridge()
+        d.wayland._running = True
+        d.wayland.state = 'ready'
+        d.wayland.manager_id = 5
+        d.wayland.manager_version = 2
+        life = p.ObjectLifetime('wlr-foreign-toplevel', 1, 7, 1)
+        d.wayland._lifetimes.register(7)
+        win = wb.Toplevel(7, lifetime=life)
+        win.app_id = 'org.test.App'
+        win.activated = True
+        win.observed_ts = 100.0
+        d.wayland.toplevels[7] = win
+        d.wayland.focused_wid = 7
+        d.window = win
+        d.target = (7, 'org.test.App', 1000, '99999')
+        d.app_id = 'org.test.App'
+        rev = _publish(d)
+        return d, events, rev
+
+    def test_deferred_window_command_result_via_run_command_success_and_failures(self):
+        # 1. Deferred success via _run_command emits 0 before callback, 1 ok:True after.
+        d, events, rev = self._window_daemon()
+        queue = []
+        with patch.object(gmd.GLib, 'timeout_add', side_effect=lambda _ms, fn, *a: queue.append(lambda: fn(*a)) or 1),              patch.object(d, '_guard', return_value=None),              patch.object(d, '_authorize_reconciled', return_value=None),              patch.object(d.wayland, '_send', return_value=True):
+            d._run_command({
+                'cmd': 'window', 'action': 'maximize', 'windowId': 7,
+                'menuId': rev, 'requestId': 'win-ok',
+            })
+            self.assertEqual([e for e in events if e.get('type') == 'command-result'], [])
+            self.assertEqual(len(queue), 1)
+            queue.pop(0)()
+            results = [e for e in events if e.get('type') == 'command-result']
+            self.assertEqual(results, [{
+                'type': 'command-result', 'id': 'win-ok', 'label': 'Menu action', 'ok': True,
+            }])
+
+        # 2. Delayed validation failure emits exactly 1 ok:False (never 2).
+        d, events, rev = self._window_daemon()
+        queue = []
+        with patch.object(gmd.GLib, 'timeout_add', side_effect=lambda _ms, fn, *a: queue.append(lambda: fn(*a)) or 1),              patch.object(d, '_guard', side_effect=Refused('window_changed')):
+            d._run_command({
+                'cmd': 'window', 'action': 'maximize', 'windowId': 7,
+                'menuId': rev, 'requestId': 'win-fail',
+            })
+            self.assertEqual([e for e in events if e.get('type') == 'command-result'], [])
+            queue.pop(0)()
+            results = [e for e in events if e.get('type') == 'command-result']
+            self.assertEqual(results, [{
+                'type': 'command-result', 'id': 'win-fail', 'label': 'Menu action', 'ok': False,
+            }])
+
+        # 3. Stale generation before callback emits exactly 1 ok:False (never 0).
+        d, events, rev = self._window_daemon()
+        queue = []
+        with patch.object(gmd.GLib, 'timeout_add', side_effect=lambda _ms, fn, *a: queue.append(lambda: fn(*a)) or 1):
+            d._run_command({
+                'cmd': 'window', 'action': 'maximize', 'windowId': 7,
+                'menuId': rev, 'requestId': 'win-gen',
+            })
+            d.generation += 1
+            queue.pop(0)()
+            results = [e for e in events if e.get('type') == 'command-result']
+            self.assertEqual(results, [{
+                'type': 'command-result', 'id': 'win-gen', 'label': 'Menu action', 'ok': False,
+            }])
+
+        # 4. Synchronous refusal emits exactly 1 ok:False.
+        d, events, rev = self._window_daemon()
+        d._run_command({
+            'cmd': 'window', 'action': 'maximize', 'windowId': 7,
+            'menuId': rev - 1, 'requestId': 'win-stale',
+        })
+        results = [e for e in events if e.get('type') == 'command-result']
+        self.assertEqual(results, [{
+            'type': 'command-result', 'id': 'win-stale', 'label': 'Menu action', 'ok': False,
+        }])
+
+        # 5. Synchronous unminimize_all emits exactly 1 ok:True.
+        d, events, rev = self._window_daemon()
+        with patch.object(d.wayland, 'window_action', return_value=True):
+            d._run_command({
+                'cmd': 'window', 'action': 'unminimize_all',
+                'menuId': rev, 'requestId': 'win-unmin',
+            })
+        results = [e for e in events if e.get('type') == 'command-result']
+        self.assertEqual(results, [{
+            'type': 'command-result', 'id': 'win-unmin', 'label': 'Menu action', 'ok': True,
+        }])
+
+    def test_malformed_accesskit_selector_disabled_and_valid_enabled(self):
+        import shortcuts
+        mapping = {
+            'menus': [{
+                'label': 'Tools',
+                'items': [
+                    {'label': 'BoolSel', 'accesskit': True},
+                    {'label': 'StrSel', 'accesskit': 'click'},
+                    {'label': 'EmptyDict', 'accesskit': {}},
+                    {'label': 'BadRole', 'accesskit': {'role': 99, 'name': 'X'}},
+                    {'label': 'BoolRole', 'accesskit': {'role': True, 'name': 'X'}},
+                    {'label': 'EmptyName', 'accesskit': {'role': 43, 'name': '   '}},
+                    {'label': 'BadAction', 'accesskit': {'role': 43, 'name': 'Zoom', 'action': 'explode'}},
+                    {'label': 'BadParent', 'accesskit': {'role': 43, 'name': 'Zoom', 'parent': 'not-a-dict'}},
+                    {'label': 'ValidBtn', 'accesskit': {'role': 43, 'name': 'Zoom In'}},
+                    {'label': 'ValidParent', 'accesskit': {
+                        'role': 62, 'name': 'Show Outline',
+                        'parent': {'role': 63, 'name': 'Toolbar'},
+                    }},
+                ],
+            }],
+        }
+        tree, actions = shortcuts.ShortcutStore.build_tree(mapping)
+        rows = {c['label']: c for c in tree[0]['children']}
+        for bad in ('BoolSel', 'StrSel', 'EmptyDict', 'BadRole', 'BoolRole',
+                    'EmptyName', 'BadAction', 'BadParent'):
+            self.assertFalse(rows[bad]['enabled'], bad)
+            self.assertNotIn(rows[bad]['key'], actions, bad)
+        for good in ('ValidBtn', 'ValidParent'):
+            self.assertTrue(rows[good]['enabled'], good)
+            self.assertIn(rows[good]['key'], actions, good)
+
+    def test_window_focus_changed_updates_flags_and_enforces_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = gmd.GlobalMenuDaemon(tmp, '')
+            d._workspace_watch = 1
+            d._workspace_since = 90.0
+            d._workspaces = {1: {'id': 1, 'is_focused': True, 'active_window_id': 2, 'output': 'eDP-1'}}
+            d._focused_space = 1
+            life = p.ObjectLifetime('wlr-foreign-toplevel', 1, 10, 1)
+            win = wb.Toplevel(10, lifetime=life)
+            win.app_id = 'org.test.App'
+            win.activated = True
+            d.window = win
+            bridge = Mock()
+            bridge.focused_window.return_value = win
+            d.wayland = bridge
+
+            d._workspace_event({'WindowsChanged': {'windows': [
+                {'id': 2, 'app_id': 'org.test.App', 'pid': 2001, 'is_focused': True},
+                {'id': 3, 'app_id': 'org.test.Other', 'pid': 2002, 'is_focused': False},
+            ]}})
+            self.assertTrue(d._niri_windows[2]['is_focused'])
+            self.assertFalse(d._niri_windows[3]['is_focused'])
+
+            # Focus switches to window 3 before WorkspaceActiveWindowChanged arrives.
+            d._workspace_event({'WindowFocusChanged': {'id': 3}})
+            self.assertFalse(d._niri_windows[2]['is_focused'])
+            self.assertTrue(d._niri_windows[3]['is_focused'])
+            with self.assertRaisesRegex(p.Refused, '^compositor_window_changed$'):
+                d._guard(d.generation, (2, 'org.test.App', 2001, '11111'))
+
+            # Focus cleared (id: None) clears all is_focused flags and refuses guard.
+            d._workspace_event({'WindowFocusChanged': {'id': None}})
+            self.assertFalse(d._niri_windows[2]['is_focused'])
+            self.assertFalse(d._niri_windows[3]['is_focused'])
+            with self.assertRaisesRegex(p.Refused, '^compositor_window_changed$'):
+                d._guard(d.generation, (2, 'org.test.App', 2001, '11111'))
+
+    def test_stdout_bridge_ignores_broken_pipe_and_oserror(self):
+        bridge = gmd.StdoutBridge()
+        for exc in (BrokenPipeError('pipe closed'), OSError('closed')):
+            fake_out = Mock()
+            fake_out.write.side_effect = exc
+            with patch.object(gmd.sys, 'stdout', fake_out):
+                bridge.line({'type': 'pong'})
+
+    def test_private_state_allows_symlinked_ancestor_but_refuses_symlinked_leaf(self):
+        import private_state
+        with tempfile.TemporaryDirectory() as tmp:
+            real_base = Path(tmp) / 'real_home'
+            real_base.mkdir(mode=0o700)
+            link_home = Path(tmp) / 'home_link'
+            link_home.symlink_to(real_base)
+
+            # Symlinked ancestor succeeds.
+            target_dir = link_home / '.local' / 'share' / 'global-menu'
+            private_state.replace(target_dir / 'state.json', b'{"ok":true}')
+            self.assertEqual(private_state.read(target_dir / 'state.json', 1024), b'{"ok":true}')
+
+            # Symlinked final directory is still refused.
+            real_leaf = Path(tmp) / 'real_leaf'
+            real_leaf.mkdir(mode=0o700)
+            link_leaf = Path(tmp) / 'leaf_link'
+            link_leaf.symlink_to(real_leaf)
+            with self.assertRaises(OSError):
+                with private_state.folder(link_leaf):
+                    pass
+
+            # main() reports a diagnostic instead of an unhandled traceback.
+            err = io.StringIO()
+            with patch.object(gmd.sys, 'argv', ['globalmenu_daemon.py', '--data', str(link_leaf), '--shortcuts', '']),                  patch.object(gmd.sys, 'stderr', err):
+                rc = gmd.main()
+            self.assertEqual(rc, 1)
+            self.assertIn('cannot open state directory', err.getvalue())
+
+    def test_non_utf8_title_and_app_id_stay_connected(self):
+        import struct
+        from ext_workspace import parse_wl_args
+        bridge = wb.WaylandBridge()
+        bridge.manager_id = 5
+        bridge.manager_version = 2
+        bridge._lifetimes.register(10)
+        win = wb.Toplevel(10, lifetime=p.ObjectLifetime('wlr-foreign-toplevel', 1, 10, 1))
+        bridge.toplevels[10] = win
+
+        def wl_str(raw_bytes):
+            raw = raw_bytes + b'\x00'
+            pad = (-len(raw)) % 4
+            return struct.pack('<I', len(raw)) + raw + b'\x00' * pad
+
+        bridge._dispatch(10, wb.H_TITLE, wl_str(b'Caf\xe9'))
+        bridge._dispatch(10, wb.H_APP_ID, wl_str(b'legacy\xffapp'))
+        bridge._dispatch(10, wb.H_DONE, b'')
+        self.assertIn(10, bridge.toplevels)
+        self.assertEqual(bridge.toplevels[10].title, 'Caf\ufffd')
+        self.assertEqual(bridge.toplevels[10].app_id, 'legacy\ufffdapp')
+
+        # Strict decoding for structural protocol strings still raises UnicodeDecodeError.
+        with self.assertRaises(UnicodeDecodeError):
+            parse_wl_args('s', wl_str(b'bad\xffid'))
+
+    def test_supervisor_sigterm_cleanup_and_sigkill_escalation(self):
+        import supervisor
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Graceful SIGTERM handler runs cleanup + guard handshake and writes marker.
+            marker = Path(tmp) / 'cleaned'
+            graceful_script = Path(tmp) / 'graceful_worker.py'
+            graceful_script.write_text(
+                'import json, signal, sys, time\n'
+                'from pathlib import Path\n'
+                'def on_term(_s, _f):\n'
+                '    raise SystemExit(0)\n'
+                'signal.signal(signal.SIGTERM, on_term)\n'
+                'sys.stdin.readline()\n'
+                'print(json.dumps({"progress": {"stage": "ready"}}), flush=True)\n'
+                'try:\n'
+                '    while True:\n'
+                '        time.sleep(0.05)\n'
+                'finally:\n'
+                '    print("guard", flush=True)\n'
+                '    if sys.stdin.readline() == "ok\\n":\n'
+                '        Path(%r).write_text("escape-sent")\n' % str(marker)
+            )
+            ready_seen = [False]
+            guard_called = []
+            with patch.object(supervisor.os.path, 'join', return_value=str(graceful_script)), \
+                 patch.object(supervisor, 'TERM_TIMEOUT', 1.0):
+                with self.assertRaisesRegex(Refused, '^Cancelled$'):
+                    supervisor.run({'access': {'learn': False}},
+                                   lambda: not ready_seen[0],
+                                   on_progress=lambda _info: ready_seen.__setitem__(0, True),
+                                   cleanup_guard=lambda: guard_called.append(True))
+            self.assertTrue(guard_called)
+            self.assertEqual(marker.read_text(), 'escape-sent')
+
+            # 2. Hung child ignoring SIGTERM escalates to SIGKILL within TERM_TIMEOUT.
+            hung_script = Path(tmp) / 'hung_worker.py'
+            hung_script.write_text(
+                'import signal, sys, time\n'
+                'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                'sys.stdin.readline()\n'
+                'while True:\n'
+                '    time.sleep(0.5)\n'
+            )
+            calls2 = [0]
+            def current2():
+                calls2[0] += 1
+                return calls2[0] <= 2
+            t0 = time.monotonic()
+            with patch.object(supervisor.os.path, 'join', return_value=str(hung_script)),                  patch.object(supervisor, 'TERM_TIMEOUT', 0.2):
+                with self.assertRaisesRegex(Refused, '^Cancelled$'):
+                    supervisor.run({'access': {'learn': False}}, current2)
+            self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_bare_flatpak_launcher_accepted_and_relative_rejected(self):
+        import compat_setup
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / 'flatpak'
+            fake_bin.write_text('#!/bin/sh\n')
+            fake_bin.chmod(0o755)
+            env = {'PATH': tmp}
+            bare = ['flatpak', 'run', '--branch=stable', '--arch=x86_64', 'com.example.App']
+            self.assertEqual(compat_setup._flatpak_run_app_index(bare, env=env), 4)
+            rel = ['./flatpak', 'run', '--branch=stable', 'com.example.App']
+            self.assertIsNone(compat_setup._flatpak_run_app_index(rel, env=env))
+
+            desktop = (
+                b'[Desktop Entry]\n'
+                b'Type=Application\n'
+                b'Name=Example\n'
+                b'Exec=flatpak run --branch=stable --command=app com.example.App @@u %U @@\n'
+            )
+            rewritten, changed = compat_setup.rewrite_flatpak_desktop_entry(
+                desktop, 'com.example.App', enable_bus=True, renderer=True, env=env)
+            self.assertIn(b'--talk-name=org.a11y.Bus', rewritten)
+            self.assertIn(b'--force-renderer-accessibility', rewritten)
+
+    def test_hyprland_mapping_renew_pin_retires_old_and_requests_new(self):
+        import struct
+        bridge = wb.WaylandBridge()
+        bridge.manager_id = 5
+        bridge.manager_version = 2
+        bridge._send = Mock(return_value=True)
+        bridge._hypr_map.bind_manager(1, 99, 1)
+        # Register initial toplevel 10
+        life1 = bridge._lifetimes.register(10)
+        win1 = wb.Toplevel(10, lifetime=life1)
+        win1.app_id = 'org.test.A'
+        win1.activated = True
+        win1.observed_ts = 10.0
+        bridge.toplevels[10] = win1
+        bridge.focused_wid = 10
+        self.assertTrue(bridge._hypr_map.request_for_wlr(10, life1))
+        hid1 = next(iter(bridge._hypr_map._pending))
+        bridge._hypr_map.dispatch(hid1, 0, struct.pack('<II', 0, 0x1234))
+        self.assertIsNotNone(bridge._hypr_map.snapshot().by_lifetime(life1))
+
+        # Renew pin (e.g. focus switch or app_id change): old retired, new requested
+        win2 = bridge._renew_pin(win1)
+        self.assertIsNot(win2.lifetime, life1)
+        self.assertIsNone(bridge._hypr_map.snapshot().by_lifetime(life1))
+        self.assertEqual(len(bridge._hypr_map._pending), 1)
+        hid2 = next(iter(bridge._hypr_map._pending))
+        # Address reuse (0x1234) succeeds cleanly without false conflict
+        bridge._hypr_map.dispatch(hid2, 0, struct.pack('<II', 0, 0x1234))
+        snap = bridge._hypr_map.snapshot()
+        self.assertIsNotNone(snap.by_lifetime(win2.lifetime))
+        self.assertEqual(snap.by_lifetime(win2.lifetime).address, 0x1234)
+        self.assertEqual(len(bridge._hypr_map._conflicted_addrs), 0)
+
+        # Malformed window_address disconnects manager and schedules _retry_manager
+        bridge._globals[99] = (99, 'hyprland_toplevel_mapping_manager_v1', 1)
+        bridge._hypr_map.request_for_wlr(11, bridge._lifetimes.register(11))
+        hid3 = next(iter(bridge._hypr_map._pending))
+        with patch.object(bridge, '_retry_manager') as retry_mock:
+            bridge._dispatch(hid3, 0, b'\x00')  # truncated payload -> ValueError -> disconnect
+            retry_mock.assert_called_once_with(99)
+        self.assertFalse(bridge._hypr_map.bound)
+
+    def test_stale_foreign_socket_coexistence_and_vanished_sole_socket(self):
+        import compatibility as c
+        with tempfile.TemporaryDirectory() as tmp:
+            live_niri = Path(tmp) / 'niri.sock'
+            live_niri.touch()
+            stale_sway = Path(tmp) / 'missing-sway.sock'
+            with patch.dict(os.environ, {'NIRI_SOCKET': str(live_niri), 'SWAYSOCK': str(stale_sway)}, clear=True):
+                self.assertEqual(c.focus_provider(), 'niri')
+            # Vanished sole socket fails closed instead of returning None.
+            with patch.dict(os.environ, {'NIRI_SOCKET': str(stale_sway)}, clear=True):
+                with self.assertRaisesRegex(p.Refused, '^ipc_unavailable$'):
+                    c.focus_provider()
+
+    def test_toplevel_shallow_copy_preserves_all_slots(self):
+        from copy import copy
+        life = p.ObjectLifetime('wlr-foreign-toplevel', 1, 15, 2)
+        win = wb.Toplevel(15, lifetime=life)
+        win.app_id = 'org.demo.App'
+        win.title = 'Demo'
+        win.maximized = True
+        win.activated = True
+        win.wm_rev = 42
+        cloned = copy(win)
+        self.assertIsNot(cloned, win)
+        for slot in wb.Toplevel.__slots__:
+            self.assertEqual(getattr(cloned, slot), getattr(win, slot))
+
+    def test_nits_accessible_depth_vanished_keyer_native_probe_window_action(self):
+        import accessible
+        import keyer
+        import native_probe
+        import dbus
+
+        # Nit 1: cleanup sends Escape matching opened depth (bounded).
+        sess = accessible.Session.__new__(accessible.Session)
+        sess.opened = 2
+        sess.bus = Mock()
+        sent_keys = []
+        sess.key = lambda k: sent_keys.append(k)
+        sess.cleanup()
+        self.assertEqual(sent_keys, ['Escape', 'Escape'])
+        self.assertEqual(sess.opened, 0)
+
+        # Nit 2: rows() skips vanished-node DBusException without failing.
+        sess2 = accessible.Session.__new__(accessible.Session)
+        sess2.root = (':1.1', '/root')
+        sess2.kids = lambda _ref: [(':1.1', '/vanished')]
+        vanished = dbus.exceptions.DBusException('org.freedesktop.DBus.Error.UnknownObject')
+        vanished.get_dbus_name = lambda: 'org.freedesktop.DBus.Error.UnknownObject'
+        sess2.role = Mock(side_effect=vanished)
+        self.assertEqual(sess2.rows(sess2.root, []), [])
+
+        # Nit 3: Keyer.activate_action re-raises Refused instead of masking it.
+        k = keyer.Keyer()
+        fake_gi = Mock()
+        with patch.dict('sys.modules', {'gi': fake_gi, 'gi.repository': fake_gi}):
+            with self.assertRaisesRegex(Refused, '^focus_changed$'):
+                k.activate_action(':1.1', '/app', 'quit', guard=Mock(side_effect=Refused('focus_changed')))
+
+        # Nit 4: native_probe._interfaces rejects non-string XML cleanly.
+        fake_bus = Mock()
+        fake_obj = Mock()
+        fake_obj.Introspect.return_value = 12345
+        fake_bus.get_object.return_value = fake_obj
+        with self.assertRaises(Refused):
+            native_probe._interfaces(fake_bus, ':1.1', '/', time.monotonic() + 2.0)
+
+        # Nit 6: _window_action checks _send() result.
+        bridge = wb.WaylandBridge()
+        bridge.manager_id = 5
+        bridge.manager_version = 2
+        win = wb.Toplevel(10, lifetime=bridge._lifetimes.register(10))
+        bridge.toplevels[10] = win
+        bridge.focused_wid = 10
+        bridge._send = Mock(return_value=False)
+        self.assertFalse(bridge.window_action('minimize', expected=win))
 
 
 if __name__ == '__main__':

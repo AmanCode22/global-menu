@@ -1966,6 +1966,13 @@ def select_adapter(capability=None, *, env=None, exists=os.path.exists,
         if strict:
             raise Refused('ipc_unavailable')
         return None
+    if not active and strict and require_exists:
+        configured = [
+            spec.name for spec in candidates
+            if _adapter_present(spec, environ, exists, False, which)
+        ]
+        if configured:
+            raise Refused('ipc_unavailable')
     return active[0] if active else None
 
 

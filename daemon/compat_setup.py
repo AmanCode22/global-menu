@@ -854,8 +854,18 @@ def _flatpak_run_app_index(tokens, env=None):
         return None
     environ = os.environ if env is None else env
     flatpak_path = shutil.which('flatpak', path=environ.get('PATH'))
-    if (not flatpak_path or not os.path.isabs(tokens[0])
-            or os.path.realpath(tokens[0]) != os.path.realpath(flatpak_path)):
+    if not flatpak_path:
+        return None
+    cmd = tokens[0]
+    if os.path.isabs(cmd):
+        resolved_cmd = cmd
+    elif '/' not in cmd and os.sep not in cmd and (not os.altsep or os.altsep not in cmd):
+        # Accept bare `flatpak run ...` exported by Flathub/Debian/Arch/Ubuntu/Mint.
+        resolved_cmd = flatpak_path
+    else:
+        # Reject relative paths such as `./flatpak`.
+        return None
+    if os.path.realpath(resolved_cmd) != os.path.realpath(flatpak_path):
         return None
     if len(tokens) < 3 or tokens[1] != 'run':
         return None
@@ -1258,6 +1268,11 @@ def assess_compatibility(data_dir, target, *, has_native_menu=False, has_menu=Fa
             'Configure the verified Flatpak launcher for accessibility; restart and verify its menu'
             if pkg['packaging'] == 'flatpak' else
             'Add the accessibility flag to the verified user launcher')
+    elif toolkit == 'chromium_electron' and pkg['packaging'] != 'flatpak' and not launcher:
+        status, reason = 'unsupported', (
+            'Launcher executable could not be matched to the running process '
+            '(wrapper scripts, AppImages, and Snaps are not modified automatically)'
+        )
     else:
         status, reason = 'unsupported', 'No verified automatic compatibility setup is available'
 

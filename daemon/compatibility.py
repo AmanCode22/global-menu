@@ -41,7 +41,7 @@ PROVIDERS = dict(FOCUS_ADAPTER_ENV)
 def focus_provider():
     return select_adapter(
         capability=Capability.PROCESS_IDENTITY,
-        require_exists=False,
+        require_exists=True,
         strict=True,
     )
 

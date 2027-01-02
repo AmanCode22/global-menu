@@ -96,8 +96,18 @@ class AmbiguousProviders(unittest.TestCase):
         self.assertEqual(p.hyprland_socket_path(env=env, exists=lambda x: x == expected), expected)
         fallback = '/tmp/hypr/sig1/.socket.sock'
         self.assertEqual(p.hyprland_socket_path(env=env, exists=lambda x: x == fallback), fallback)
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_dir = Path(tmp) / 'hypr' / 'sig1'
+            sock_dir.mkdir(parents=True)
+            sock_file = sock_dir / '.socket.sock'
+            sock_file.touch()
+            live_env = {'HYPRLAND_INSTANCE_SIGNATURE': 'sig1', 'XDG_RUNTIME_DIR': tmp}
+            with patch.dict(os.environ, live_env, clear=True):
+                self.assertEqual(c.focus_provider(), 'hyprland')
+            sock_file.unlink()
+            with patch.dict(os.environ, live_env, clear=True):
+                self.assertRaises(p.Refused, c.focus_provider)
         with patch.dict(os.environ, env, clear=True):
-            self.assertEqual(c.focus_provider(), 'hyprland')
             self.assertEqual(wb.detect_workspace_provider(exists=lambda x: x == expected), 'hyprland')
             self.assertIsNone(wb.detect_workspace_provider(exists=lambda _: False))
 

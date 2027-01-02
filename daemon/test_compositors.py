@@ -1,3 +1,6 @@
+import os
+import tempfile
+from pathlib import Path
 """Compositor adapters and reviewed imported regressions."""
 import json
 import unittest
@@ -61,10 +64,15 @@ class FocusProviders(unittest.TestCase):
             self.assertFalse(c.unique_process_window((1,'editor',42,'12345')))
 
     def test_multiple_sessions_need_explicit_selection(self):
-        with patch.dict(c.os.environ,{'NIRI_SOCKET':'n','SWAYSOCK':'s'},clear=True):
-            self.assertRaises(c.Refused,c.focus_provider)
-            c.os.environ['GLOBAL_MENU_FOCUS_PROVIDER']='sway'
-            self.assertEqual(c.focus_provider(),'sway')
+        with tempfile.TemporaryDirectory() as tmp:
+            niri_sock = os.path.join(tmp, 'niri.sock')
+            sway_sock = os.path.join(tmp, 'sway.sock')
+            Path(niri_sock).touch()
+            Path(sway_sock).touch()
+            with patch.dict(c.os.environ, {'NIRI_SOCKET': niri_sock, 'SWAYSOCK': sway_sock}, clear=True):
+                self.assertRaises(c.Refused, c.focus_provider)
+                c.os.environ['GLOBAL_MENU_FOCUS_PROVIDER'] = 'sway'
+                self.assertEqual(c.focus_provider(), 'sway')
 
     def test_hyprland_xwayland_not_pid_proof(self):
         with self.adapter('hyprland',dict(address='0x10',mapped=True,
